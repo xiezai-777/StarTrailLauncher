@@ -1,0 +1,63 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+.npm/
+.npmrc.local
+
+# Build / packaging outputs
+dist/
+dist-electron/
+dist-renderer/
+release/
+out/
+.cache/
+.npm-cache/
+.builder-cache/
+.vite/
+*.asar
+*.asar.unpacked/
+*.dmg
+*.exe
+*.msi
+*.AppImage
+*.deb
+*.rpm
+*.appx
+*.zip
+*.7z
+*.tar.gz
+pack-win-*-failure.log
+
+# Local environment & secrets (never commit real keys or tokens)
+.env
+.env.*
+!.env.example
+secrets.json
+*.key
+*.pem
+*.pfx
+*.p12
+*.snk
+*.csc
+*credential*
+*token*.json
+auth*.json
+
+# Test / runtime data
+coverage/
+.vitest/
+tests/.tmp/
+tests/tmp/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.startrail-data/
+startrail-data/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,115 @@
+name: Windows CI (unsigned build)
+
+# 仅执行验证与未签名打包；不访问任何 secrets / token，不发布 Release。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build:
+    name: npm ci / test / test:ui / build / Windows x64 portable + NSIS (unsigned)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Cache electron-builder toolsets
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/electron
+            .cache/electron-builder
+          key: electron-builder-win-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-builder-win-${{ runner.os }}-
+
+      - name: Install dependencies (npm ci)
+        run: npm ci
+
+      - name: Test (Vitest unit + renderer UI)
+        run: npm test
+
+      # Explicit UI smoke entry: offline Vitest + JSDOM renderer interaction tests,
+      # subset of npm test, no Playwright / real browser / real Windows GUI claim.
+      - name: UI smoke (renderer-ui JSDOM tests)
+        run: npm run test:ui
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build (renderer + main)
+        run: npm run build
+
+      # One electron-builder invocation for dir + portable + nsis, so the win32
+      # Electron binary is downloaded only once. No signing, no publish.
+      # Compiled output is verified (ZIP CRC + StarTrail.exe presence, PE headers).
+      - name: Package Windows x64 (dir ZIP + portable + NSIS, unsigned)
+        run: npm run pack:win
+
+      # Explicitly verify the three independent deliverables before uploading.
+      - name: Verify three independent artifacts
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $expected = @(
+            "release/StarTrail-Portable-$version.exe",
+            "release/StarTrail-$version-win-x64-unpacked.zip",
+            "release/StarTrail-Setup-$version.exe"
+          )
+          foreach ($rel in $expected) {
+            $item = Get-Item -LiteralPath $rel -ErrorAction Stop
+            if ($item.Length -le 0) { throw "Empty artifact: $rel" }
+            Write-Host "Verified: $rel ($($item.Length) bytes)"
+          }
+          if ((Resolve-Path $expected[0]).Path -eq (Resolve-Path $expected[2]).Path) {
+            throw 'Portable and NSIS outputs resolve to the same file'
+          }
+
+      - name: Upload portable exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarTrail-win-x64-portable
+          path: release/StarTrail-Portable-*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload unpacked ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarTrail-win-x64-unpacked-zip
+          path: release/StarTrail-*-win-x64-unpacked.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarTrail-win-x64-nsis
+          path: release/StarTrail-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # Only the sanitized failure log (URLs/queries/tokens stripped) is uploaded.
+      - name: Upload packaging failure log (only on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarTrail-pack-failure-log
+          path: release/pack-win-*-failure.log
+          if-no-files-found: ignore
+          retention-days: 7
