@@ -37,6 +37,8 @@ pub struct FrameCapture {
     pub shape_rects: Vec<Rect>,
     shape_kinds: Vec<&'static str>,
     shape_text_idx: Vec<Option<usize>>,
+    // The original clip belongs to this exact shape; tessellation may discard fully culled shapes.
+    shape_clip_rects: Vec<Rect>,
     pub primitives: Vec<ClippedPrimitive>,
     pub stats: GeometryStats,
     geometry_errors: Vec<String>,
@@ -48,6 +50,22 @@ fn rect_finite(r: Rect) -> bool {
 
 fn pos_finite(p: egui::Pos2) -> bool {
     p.x.is_finite() && p.y.is_finite()
+}
+
+/// Recognize geometry that is wholly outside the viewport and culled by *its own*
+/// original painter clip, before tessellation. egui can remove such shapes entirely
+/// (so no clipped primitive exists for them). This does not exempt any shape with a
+/// visible viewport intersection, nor an invalid/out-of-viewport original clip.
+fn fully_culled_offscreen(shape: Rect, clip: Rect, screen: Rect) -> bool {
+    rect_finite(shape)
+        && rect_finite(clip)
+        && rect_finite(screen)
+        && clip.min.x >= screen.min.x - CLIP_TOL
+        && clip.min.y >= screen.min.y - CLIP_TOL
+        && clip.max.x <= screen.max.x + CLIP_TOL
+        && clip.max.y <= screen.max.y + CLIP_TOL
+        && !shape.intersect(screen).is_positive()
+        && !shape.intersect(clip).is_positive()
 }
 
 fn shape_kind(s: &Shape) -> &'static str {
@@ -100,6 +118,20 @@ pub fn capture_with_scale(
     label: &str,
     events: Vec<egui::Event>,
 ) -> FrameCapture {
+    capture_with_scale_at_time(ctx, size, pixels_per_point, app, label, events, 0.0)
+}
+
+/// Input time is explicit for deterministic animated interactions (e.g. wheel
+/// smoothing). Existing static captures continue to use the fixed 0.0 clock.
+pub fn capture_with_scale_at_time(
+    ctx: &Context,
+    size: [f32; 2],
+    pixels_per_point: f32,
+    app: &mut StarTrailApp,
+    label: &str,
+    events: Vec<egui::Event>,
+    time: f64,
+) -> FrameCapture {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point
     } else {
@@ -115,7 +147,7 @@ pub fn capture_with_scale(
     };
     let mut input = RawInput {
         screen_rect: Some(logical),
-        time: Some(0.0),
+        time: Some(time),
         max_texture_side: Some(4096),
         events,
         ..Default::default()
@@ -136,6 +168,7 @@ pub fn capture_with_scale(
     let mut shape_rects = Vec::with_capacity(output.shapes.len());
     let mut shape_kinds = Vec::with_capacity(output.shapes.len());
     let mut shape_text_idx = Vec::with_capacity(output.shapes.len());
+    let mut shape_clip_rects = Vec::with_capacity(output.shapes.len());
     for cs in &output.shapes {
         let mut rect = cs.shape.visual_bounding_rect();
         let text_idx = if let Shape::Text(t) = &cs.shape {
@@ -154,6 +187,7 @@ pub fn capture_with_scale(
         shape_rects.push(scale_rect(rect));
         shape_kinds.push(shape_kind(&cs.shape));
         shape_text_idx.push(text_idx);
+        shape_clip_rects.push(scale_rect(cs.clip_rect));
     }
     let mut primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
     if (ppp - 1.0).abs() > f32::EPSILON {
@@ -182,6 +216,7 @@ pub fn capture_with_scale(
         shape_rects,
         shape_kinds,
         shape_text_idx,
+        shape_clip_rects,
         primitives,
         stats,
         geometry_errors,
@@ -380,6 +415,15 @@ impl FrameCapture {
                 egui::pos2(r.min.x.max(screen.min.x), r.min.y.max(screen.min.y)),
                 egui::pos2(r.max.x.min(screen.max.x), r.max.y.min(screen.max.y)),
             );
+            // Fully culled shapes can be absent from `primitives`, because tessellation
+            // removes them. In particular a scroll area's offscreen frame can have a
+            // horizontal overhang even though none of it is visible. Validate the exact
+            // original shape clip here; retain strict existing visible-geometry checks
+            // below for every shape that intersects the viewport.
+            if self.shape_clip_rects.get(i).is_some_and(|c| fully_culled_offscreen(*r, *c, screen)) {
+                offscreen_scroll += 1;
+                continue;
+            }
             let clipped = clips.iter().any(|c| {
                 if c.min.x < -CLIP_TOL
                     || c.max.x > screen.max.x + CLIP_TOL
@@ -395,8 +439,9 @@ impl FrameCapture {
                         && c.max.x >= inside_screen.max.x - LAYOUT_TOL
                         && c.max.y >= inside_screen.max.y - LAYOUT_TOL
                 } else {
-                    // 完全离屏（典型为滚动区下方内容）：UI 文本/控件横向仍须在 clip 内。
-                    !is_ui || (c.min.x <= r.min.x + LAYOUT_TOL && c.max.x >= r.max.x - LAYOUT_TOL)
+                    // Completely offscreen shapes require their original clip above;
+                    // an unrelated rasterized primitive cannot establish their clipping.
+                    false
                 }
             });
             if clipped {
@@ -452,5 +497,24 @@ impl FrameCapture {
             }
         }
         h
+    }
+}
+
+#[cfg(test)]
+mod offscreen_culling_tests {
+    use super::*;
+
+    #[test]
+    fn fully_culled_scroll_rect_uses_its_own_original_clip() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 520.0));
+        let scroll_clip = Rect::from_min_max(egui::pos2(8.0, 56.0), egui::pos2(792.0, 512.0));
+        let offscreen = Rect::from_min_max(egui::pos2(-9.0, 657.0), egui::pos2(812.0, 688.0));
+        assert!(fully_culled_offscreen(offscreen, scroll_clip, screen));
+        let visibly_overflowing = offscreen.translate(egui::vec2(0.0, -500.0));
+        // Visible horizontal overflows still proceed through assert_layout's strict checks.
+        assert!(!fully_culled_offscreen(visibly_overflowing, scroll_clip, screen));
+        assert!(!fully_culled_offscreen(offscreen, Rect::EVERYTHING, screen));
+        let out_of_viewport_clip = Rect::from_min_max(egui::pos2(-25.0, 0.0), egui::pos2(800.0, 800.0));
+        assert!(!fully_culled_offscreen(offscreen, out_of_viewport_clip, screen));
     }
 }
