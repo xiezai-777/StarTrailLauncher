@@ -4,11 +4,12 @@ use super::art;
 use super::helpers::{format_bytes, loader_label};
 use super::icons::{self, Icon};
 use super::theme;
+use super::theme::typography::TextToken;
 use super::widgets::{self, BannerLevel, MenuAction};
 use super::worker::{Payload, RequestKind};
 use super::StarTrailApp;
 use egui::{
-    Align, Align2, CornerRadius, CursorIcon, FontId, Id, Layout, Rect, RichText, Role,
+    Align, Align2, CornerRadius, CursorIcon, Id, Layout, Rect, Role,
     Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use startrail_core::constants::PLACEHOLDER_MS_CLIENT_ID;
@@ -469,17 +470,18 @@ impl StarTrailApp {
                 format_memory_short(inst.memory_mb),
             );
             let spec_budget = (width - if running { 76.0 } else { 22.0 }).max(60.0);
-            let shown_spec = widgets::elide_string(ui, &spec, FontId::proportional(theme::fonts::AUX_SIZE), spec_budget);
+            let spec_font = TextToken::Aux.font_id(ui.ctx());
+            let shown_spec = widgets::elide_string(ui, &spec, spec_font, spec_budget);
             widgets::muted(ui, &p, shown_spec);
             if running {
                 let (dot_r, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
                 ui.painter().circle_filled(dot_r.center(), 3.0, p.ok);
-                ui.label(RichText::new("运行中").size(theme::fonts::AUX_SIZE).color(p.ok));
+                ui.label(TextToken::Badge.rich_text(ui.ctx(), "运行中").color(p.ok));
             }
         });
 
         ui.add_space(4.0);
-        widgets::elided_label(ui, &p, &inst.name, theme::fonts::HERO_TITLE_SIZE, width);
+        widgets::elided_label(ui, &p, &inst.name, TextToken::HeroTitle.size(), width);
     }
 
     fn hero_action(&self, inst: &Instance) -> HeroAction {
@@ -551,7 +553,7 @@ impl StarTrailApp {
             self.account.display_name(),
         );
         if step.needs_attention() {
-            ui.label(RichText::new(hint).size(theme::fonts::AUX_SIZE).color(p.warn));
+            ui.label(TextToken::Aux.rich_text(ctx, hint).color(p.warn));
         } else {
             widgets::muted(ui, &p, hint);
         }
@@ -631,10 +633,7 @@ impl StarTrailApp {
         // 预先测量并截断文本，避免与 painter 借用冲突
         let pad_x = 14.0_f32;
         let text_w = (tile_rect.width() - pad_x * 2.0).max(40.0);
-        let title_font = FontId {
-            size: theme::fonts::CARD_TITLE_SIZE,
-            family: theme::fonts::bold_family_for(ctx),
-        };
+        let title_font = TextToken::CardTitle.font_id(ctx);
         let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_w);
         let name_elided = shown_name != inst.name;
         let spec = format!(
@@ -643,76 +642,42 @@ impl StarTrailApp {
             loader_label(inst.loader),
             format_memory_short(inst.memory_mb),
         );
-        let spec_font = FontId::proportional(theme::fonts::AUX_SIZE);
+        let spec_font = TextToken::Aux.font_id(ctx);
         let shown_spec = widgets::elide_string(ui, &spec, spec_font.clone(), text_w);
 
-        // 1) 整卡底层表面：以柔和色调抬升与细微印记区分选中态，告别粗重边框
+        // 1) 稳定交互区域：只过渡色调，不改变网格坐标或鼠标命中区域；减少动效立即响应。
         let radius = CornerRadius::same(p.radius.clamp(6.0, 14.0) as u8);
-        let base_fill = if selected {
-            theme::blend(
-                if p.is_dark { p.surface_elevated } else { p.surface },
-                p.accent,
-                if p.is_dark { 0.09 } else { 0.05 },
-            )
-        } else if tile_hovered {
-            p.surface_elevated
+        let hover = if self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced {
+            if tile_hovered { 1.0 } else { 0.0 }
         } else {
-            p.surface
+            ctx.animate_bool_with_time(tile_id.with("hover-tone"), tile_hovered, 0.15)
         };
+        let resting_fill = if selected {
+            theme::blend(p.surface, p.accent, if p.is_dark { 0.075 } else { 0.040 })
+        } else { p.surface };
+        let base_fill = theme::blend(resting_fill, p.surface_elevated, hover * 0.68);
         let border_stroke = if selected {
-            Stroke::new(1.0, theme::blend(p.border_subtle, p.accent, 0.52))
+            Stroke::new(0.8, theme::blend(p.border_subtle, p.accent, 0.28))
         } else if p.is_dark {
             Stroke::NONE
         } else {
-            Stroke::new(0.8, p.border_subtle)
+            Stroke::new(0.7, theme::blend(p.border_subtle, p.surface, 0.29))
         };
         let painter = ui.painter();
         painter.rect_filled(tile_rect, radius, base_fill);
 
-        // 2) 顶部微景观封面带（含原创星轨与等轴测体素剪影 + 左侧加载器纹章）
+        // 2) 顶部微景观封面带（含原创星轨与等轴测体素剪影 + 左侧加载器纹章，不遮挡封面画幅）
         let cover_h = (card_h * 0.36).clamp(44.0, 54.0);
         let cover_rect = Rect::from_min_size(tile_rect.min, vec2(tile_rect.width(), cover_h));
         art::draw_instance_motif(painter, cover_rect, &inst.id, inst.loader, custom_accent, selected, &p);
 
         let emblem_r = Rect::from_min_size(
-            pos2(cover_rect.left() + 14.0, cover_rect.center().y - 13.0),
-            vec2(26.0, 26.0),
+            pos2(cover_rect.left() + 12.0, cover_rect.center().y - 16.0),
+            vec2(32.0, 32.0),
         );
-        let loader_tint = custom_accent.unwrap_or_else(|| icons::loader_color(inst.loader, &p));
-        let emblem_bg = theme::blend(p.surface, loader_tint, if p.is_dark { 0.22 } else { 0.14 });
-        painter.rect_filled(emblem_r, CornerRadius::same(7), emblem_bg);
-        icons::paint(
-            painter,
-            emblem_r.shrink(5.5),
-            icons::loader_icon(inst.loader),
-            theme::readable_on(emblem_bg, loader_tint),
-        );
+        icons::loader_emblem(painter, emblem_r, inst.loader, custom_accent, &p);
 
-        // 选中轻标记：封面右上角小圆点 + “当前”字标（留出右侧菜单按钮位）
         let menu_w = 28.0_f32;
-        if selected {
-            let mark_right = cover_rect.right() - 10.0 - menu_w - 6.0;
-            let mark_font = FontId {
-                size: 11.0,
-                family: theme::fonts::bold_family_for(ctx),
-            };
-            let mark_col = theme::readable_on(
-                theme::blend(p.surface_alt, loader_tint, if p.is_dark { 0.16 } else { 0.12 }),
-                p.accent,
-            );
-            painter.text(
-                pos2(mark_right, cover_rect.center().y),
-                Align2::RIGHT_CENTER,
-                "当前",
-                mark_font,
-                mark_col,
-            );
-            let dot_x = mark_right - 26.0;
-            if dot_x > emblem_r.right() + 8.0 {
-                painter.circle_filled(pos2(dot_x, cover_rect.center().y), 2.8, mark_col);
-            }
-        }
-
         if border_stroke != Stroke::NONE {
             painter.rect_stroke(tile_rect, radius, border_stroke, StrokeKind::Inside);
         }
@@ -723,7 +688,7 @@ impl StarTrailApp {
             StrokeKind::Outside,
         );
 
-        // 3) 卡片正文区：克制标题 + 单行精炼规格 + 无框轻状态指示
+        // 3) 卡片正文区：克制标题 + 单行精炼规格 + 底行左右平衡的状态与选中微标
         let title_y = cover_rect.bottom() + 19.0;
         painter.text(
             pos2(tile_rect.left() + pad_x, title_y),
@@ -756,9 +721,25 @@ impl StarTrailApp {
             pos2(dot_c.x + 7.5, status_y),
             Align2::LEFT_CENTER,
             status_label,
-            FontId::proportional(11.5),
+            TextToken::Caption.font_id(ctx),
             status_fg,
         );
+        if selected {
+            let mark_right = tile_rect.right() - pad_x;
+            let mark_col = theme::readable_on(base_fill, p.accent);
+            let mark_font = TextToken::Badge.font_id(ctx);
+            painter.text(
+                pos2(mark_right, status_y),
+                Align2::RIGHT_CENTER,
+                "当前",
+                mark_font,
+                mark_col,
+            );
+            let dot_x = mark_right - 28.0;
+            if dot_x > dot_c.x + 52.0 {
+                painter.circle_filled(pos2(dot_x, status_y), 2.5, mark_col);
+            }
+        }
 
         // 4) 整卡点击选中与右键上下文菜单；无障碍标签始终包含完整实例名
         tile_resp.widget_info(|| {
@@ -945,7 +926,7 @@ impl StarTrailApp {
                                 };
                                 ui.horizontal_wrapped(|ui| {
                                     widgets::badge(ui, &p, super::helpers::task_kind_label(task.kind), Some(color));
-                                    ui.label(RichText::new(&task.title).strong().color(p.text));
+                                    ui.label(TextToken::BodyStrong.rich_text(ui.ctx(), &task.title).color(p.text));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         widgets::badge(ui, &p, super::helpers::task_status_label(task.status), Some(color));
                                     });

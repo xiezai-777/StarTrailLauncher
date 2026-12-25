@@ -8,12 +8,18 @@
 |---|---|
 | 正式目标 | `x86_64-pc-windows-msvc`（Windows 10/11 x64），单个 `StarTrail.exe` |
 | GUI | egui / eframe 0.38 + `glow`（OpenGL），禁用 `wgpu`、`default_fonts`、web/browser/clipboard/persistence 特性 |
-| 字体 | 从 Windows 系统字体目录按需读取（微软雅黑、等线、黑体、宋体、Segoe UI 等默认语言字体），**不嵌入大体积中文字库**，缺失时优雅降级 |
+| 字体 | 优先从本机加载 Inter（英文与数字）和 MiSans / HarmonyOS Sans SC（中文），真实 400/500/600 字重，缺失时使用系统字体回退；**不嵌入字体文件** |
 | CRT | `.cargo/config.toml` 对 `x86_64-pc-windows-msvc` 使用 `-C target-feature=+crt-static`，静态链接 MSVC CRT；系统图形/网络 DLL 仍由 Windows 提供 |
 | Release 配置 | `strip = true`、`opt-level = "s"`、`lto = true`、`codegen-units = 1`、`panic = "abort"`；发布版启用 `windows_subsystem = "windows"` |
 | 数据目录 | Windows `%APPDATA%\StarTrail\startrail-data`（可用环境变量覆盖） |
 
 体积预算（Windows CI 实测门限）：ZIP stretch ≤ 5 MiB、硬上限 ≤ 10 MiB；EXE ≤ 15 MiB。Linux 本地构建仅作尺寸参考，**不代表 Windows MSVC 实测值**。
+
+
+### 排版与字体
+R7 统一语义 Typography 令牌、冷调墨色、DPI 对齐和真实中英文回退。可在 Windows 为当前用户安装官方 MiSans / HarmonyOS Sans SC 与 Inter 的 Regular、Medium、SemiBold 静态字体，重新启动即可使用，也可通过 `STARTRAIL_FONT_DIR` 指向自选本地字体目录。设置页「存储与关于」显示实际解析的字体与字重状态。没有安装时不会自动下载或伪造字重。
+
+官方字体来源：[Inter（SIL OFL 1.1）](https://rsms.me/inter/)、[MiSans（小米）](https://hyperos.mi.com/font/)、[HarmonyOS Sans（华为）](https://github.com/huawei-fonts/HarmonyOS-Sans)。字体权利归各自权利人；StarTrail 不分发这些字库。
 
 ## 自行合法配置（必须）
 

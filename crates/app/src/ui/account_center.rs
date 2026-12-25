@@ -20,6 +20,7 @@
 //!    - 启动实例时，若 `account_mode == AccountMode::Offline`，宿主必须传 `auth_token = None`。
 
 use super::theme::{self, Palette};
+use super::theme::typography::TextToken;
 use egui::epaint::PathShape;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Painter,
@@ -397,7 +398,7 @@ impl AccountCenterUi {
                     ui.set_max_width(info_w);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("当前启动身份").size(10.5).strong().color(p.faint));
+                        ui.label(TextToken::Badge.rich_text_static("当前启动身份").color(p.faint));
                         let (pill_text, pill_color) = if is_official {
                             ("微软正版 · 已登录", p.ok)
                         } else if is_offline {
@@ -459,8 +460,7 @@ impl AccountCenterUi {
             if is_offline && !props.compact_embed {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("离线档案未正版登录，仅用于单人本地游玩与离线服；资源下载与版本校验均照常运行，正版联机请切回微软账号。")
-                        .size(11.0)
+                    TextToken::Caption.rich_text_static("离线档案未正版登录，仅用于单人本地游玩与离线服；资源下载与版本校验均照常运行，正版联机请切回微软账号。")
                         .color(p.faint),
                 );
             }
@@ -589,7 +589,7 @@ impl AccountCenterUi {
                 ui.set_max_width(inner_w);
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("微软正版账号").size(13.5).strong().color(p.text));
+                    ui.label(TextToken::BodyStrong.rich_text_static("微软正版账号").color(p.text));
                     draw_status_pill(
                         ui,
                         p,
@@ -616,15 +616,14 @@ impl AccountCenterUi {
                     );
                     u_resp.on_hover_text(format!("完整 UUID：{uuid}"));
                     if !ms.message.is_empty() && !props.compact_embed {
-                        ui.label(RichText::new(&ms.message).size(11.5).color(p.faint));
+                        ui.label(TextToken::Caption.rich_text_static(&ms.message).color(p.faint));
                     }
                 } else {
                     if !props.compact_embed {
                         ui.label(
-                            RichText::new(
+                            TextToken::Aux.rich_text_static(
                                 "通过微软官方 OAuth 2.0 设备码登录已拥有 Minecraft Java 版的账号，可正常加入正版在线服务器；绝不绕过正版所有权。",
                             )
-                            .size(12.0)
                             .color(p.muted),
                         );
                     }
@@ -674,8 +673,7 @@ impl AccountCenterUi {
                 if !props.compact_embed {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("提示：离线档案与微软加密凭据完全隔离保存，随时可在「本地离线登录」与「微软正版账号」之间无损切换。")
-                            .size(11.0)
+                        TextToken::Caption.rich_text_static("提示：离线档案与微软加密凭据完全隔离保存，随时可在「本地离线登录」与「微软正版账号」之间无损切换。")
                             .color(p.faint),
                     );
                 }
@@ -711,7 +709,7 @@ impl AccountCenterUi {
                 let char_len = self.nickname_input.chars().count();
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("新建离线档案").size(13.5).strong().color(p.text));
+                    ui.label(TextToken::BodyStrong.rich_text_static("新建离线档案").color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let count_color = if char_len == 0 {
                             p.faint
@@ -721,8 +719,7 @@ impl AccountCenterUi {
                             p.danger
                         };
                         ui.label(
-                            RichText::new(format!("{char_len}/16"))
-                                .size(11.0)
+                            TextToken::Caption.rich_text_static(format!("{char_len}/16"))
                                 .monospace()
                                 .color(count_color),
                         );
@@ -775,7 +772,7 @@ impl AccountCenterUi {
                 // 实时校验提示与确定性离线头像 + UUID 预览
                 match &validation {
                     NicknameValidation::Empty => {
-                        ui.label(RichText::new(validation.message()).size(11.0).color(p.faint));
+                        ui.label(TextToken::Caption.rich_text_static(validation.message()).color(p.faint));
                     }
                     NicknameValidation::Valid { preview_uuid } => {
                         ui.horizontal(|ui| {
@@ -813,7 +810,7 @@ impl AccountCenterUi {
                         ui.horizontal_wrapped(|ui| {
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
                             paint_warn_icon(ui.painter(), ir, p.danger);
-                            ui.label(RichText::new(validation.message()).size(11.5).color(p.danger));
+                            ui.label(TextToken::Caption.rich_text_static(validation.message()).color(p.danger));
                         });
                     }
                 }
@@ -834,16 +831,13 @@ impl AccountCenterUi {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("本地离线档案 ({})", snap.offline_profiles.len()))
-                            .size(13.5)
-                            .strong()
+                        TextToken::BodyStrong.rich_text_static(format!("本地离线档案 ({})", snap.offline_profiles.len()))
                             .color(p.text),
                     );
                     if snap.mode == AccountMode::Microsoft && !snap.offline_profiles.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new("点击档案即可切换离线")
-                                    .size(11.0)
+                                TextToken::Caption.rich_text_static("点击档案即可切换离线")
                                     .color(p.faint),
                             );
                         });
@@ -905,12 +899,12 @@ pub fn draw_account_badge_card(
     busy: bool,
 ) -> Response {
     let width = ui.available_width().max(120.0);
-    let height = 58.0;
+    let height = 52.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let radius = CornerRadius::same(p.radius.clamp(4.0, 12.0) as u8);
-    let name_font = FontId::proportional(13.0);
-    let sub_font = FontId::proportional(11.0);
-    let av_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 18.0), vec2(36.0, 36.0));
+    let name_font = TextToken::BodyStrong.font_id(ui.ctx());
+    let sub_font = TextToken::Caption.font_id(ui.ctx());
+    let av_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 17.0), vec2(34.0, 34.0));
     let text_left = av_rect.right() + 9.0;
     let chevron_w = 14.0;
     let text_budget = (rect.right() - text_left - chevron_w - 8.0).max(40.0);
@@ -936,20 +930,10 @@ pub fn draw_account_badge_card(
     let shown_sub = elide_string(ui, subtitle, &sub_font, (text_budget - 11.0).max(24.0));
 
     let painter = ui.painter();
-    let fill = if resp.hovered() {
-        p.accent_soft
-    } else {
-        p.surface_alt
-    };
-    let stroke_color = if resp.hovered() {
-        p.accent
-    } else if is_offline {
-        theme::blend(p.border, p.accent, 0.45)
-    } else {
-        p.border
-    };
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke_color), StrokeKind::Inside);
+    if resp.hovered() { painter.rect_filled(rect, radius, p.surface_elevated); }
+    if resp.has_focus() {
+        painter.rect_stroke(rect, radius, Stroke::new(1.6, p.accent), StrokeKind::Inside);
+    }
 
     match (snapshot.mode, &snapshot.active_offline) {
         (AccountMode::Offline, Some(prof)) => {
@@ -969,22 +953,22 @@ pub fn draw_account_badge_card(
     };
 
     painter.text(
-        pos2(text_left, rect.top() + 19.0),
+        pos2(text_left, rect.top() + 17.0),
         Align2::LEFT_CENTER,
         &shown_name,
         name_font,
-        if resp.hovered() { p.accent_soft_text } else { p.text },
+        p.text,
     );
 
-    let dot_pos = pos2(text_left + 3.5, rect.top() + 39.0);
+    let dot_pos = pos2(text_left + 3.5, rect.top() + 34.0);
     painter.circle_filled(dot_pos, 3.2, dot_color);
 
     painter.text(
-        pos2(text_left + 10.0, rect.top() + 39.0),
+        pos2(text_left + 10.0, rect.top() + 34.0),
         Align2::LEFT_CENTER,
         &shown_sub,
         sub_font,
-        if resp.hovered() { p.accent_soft_text } else { p.faint },
+        p.faint,
     );
 
     // 右侧小箭头
@@ -1349,7 +1333,7 @@ fn draw_offline_profile_card(
                         } else {
                             format!("确认删除本地离线档案「{}」？仅移除档案，不删除游戏存档。", prof.name)
                         };
-                        ui.label(RichText::new(msg).size(11.5).color(warn_fg));
+                        ui.label(TextToken::Caption.rich_text_static(msg).color(warn_fg));
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1372,10 +1356,9 @@ fn draw_empty_offline_state(ui: &mut Ui, p: &Palette, compact: bool) {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
         paint_empty_profile_emblem(ui.painter(), r, p);
         ui.add_space(4.0);
-        ui.label(RichText::new("还没有本地离线档案").size(13.5).strong().color(p.text));
+        ui.label(TextToken::BodyStrong.rich_text_static("还没有本地离线档案").color(p.text));
         ui.label(
-            RichText::new("在上方输入 3–16 位昵称即可创建离线档案，支持正常单人游玩并随时切回微软正版。")
-                .size(11.5)
+            TextToken::Caption.rich_text_static("在上方输入 3–16 位昵称即可创建离线档案，支持正常单人游玩并随时切回微软正版。")
                 .color(p.faint),
         );
         ui.add_space(if compact { 6.0 } else { 12.0 });
@@ -1405,7 +1388,7 @@ fn draw_busy_strip(ui: &mut Ui, p: &Palette, text: &str) {
                         p.accent.gamma_multiply(alpha),
                     );
                 }
-                ui.label(RichText::new(text).size(12.0).color(fg));
+                ui.label(TextToken::Aux.rich_text_static(text).color(fg));
             });
         });
 }
@@ -1434,8 +1417,8 @@ fn draw_feedback_strip(ui: &mut Ui, p: &Palette, fb: &InlineFeedback) -> bool {
                 let text_w = (ui.available_width() - close_reserve).max(80.0);
                 ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tag).size(12.0).strong().color(fg));
-                        ui.label(RichText::new(&fb.message).size(12.0).color(body_fg));
+                        ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
+                        ui.label(TextToken::Aux.rich_text_static(&fb.message).color(body_fg));
                     });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1479,7 +1462,7 @@ fn draw_inline_notice(ui: &mut Ui, p: &Palette, kind: FeedbackKind, text: &str) 
             ui.horizontal_wrapped(|ui| {
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
                 paint_warn_icon(ui.painter(), ir, fg);
-                ui.label(RichText::new(text).size(11.5).color(body));
+                ui.label(TextToken::Caption.rich_text_static(text).color(body));
             });
         });
 }
@@ -1503,7 +1486,7 @@ fn draw_segment_btn(
     dot_color: Color32,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let font_id = FontId::proportional(12.5);
+    let font_id = TextToken::Aux.font_id_static();
     let icon_w = 13.0;
     let dot_w = if is_current_mode { 10.0 } else { 0.0 };
     let text_budget = (rect.width() - icon_w - dot_w - 22.0).max(24.0);
@@ -1584,7 +1567,7 @@ fn draw_btn(ui: &mut Ui, p: &Palette, label: &str, style: BtnStyle, enabled: boo
     };
     let r = (p.radius.max(3.0) - 2.0) as u8;
     let rich = if matches!(style, BtnStyle::Primary | BtnStyle::DangerSolid) {
-        RichText::new(label).strong().color(text_color)
+        TextToken::BodyStrong.rich_text_static(label).color(text_color)
     } else {
         RichText::new(label).color(text_color)
     };
@@ -1599,7 +1582,7 @@ fn draw_status_pill(ui: &mut Ui, p: &Palette, text: &str, accent: Color32) {
     let fill = theme::blend(p.surface, accent, if p.is_dark { 0.22 } else { 0.12 });
     let fg = theme::readable_on(fill, accent);
     let border = theme::blend(p.border, fg, if p.is_dark { 0.45 } else { 0.50 });
-    let font_id = FontId::proportional(10.5);
+    let font_id = TextToken::Caption.font_id_static();
     let text_w = measure_text(ui, text, &font_id);
     let size = vec2((text_w + 12.0).ceil(), 18.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1621,13 +1604,11 @@ fn draw_elided_text(
     color: Color32,
     max_width: f32,
 ) -> Response {
-    let font_id = FontId::proportional(size);
+    let token = TextToken::for_legacy_size(size, strong);
+    let font_id = token.font_id(ui.ctx());
     let shown = elide_string(ui, text, &font_id, max_width);
     let elided = shown != text;
-    let mut rt = RichText::new(shown).size(size).color(color);
-    if strong {
-        rt = rt.strong();
-    }
+    let rt = token.rich_text_colored(ui.ctx(), shown, color);
     let resp = ui.add(egui::Label::new(rt).selectable(false));
     if elided {
         resp.on_hover_text(text.to_owned())
@@ -1644,13 +1625,11 @@ fn draw_clickable_elided_text(
     color: Color32,
     max_width: f32,
 ) -> Response {
-    let font_id = FontId::proportional(size);
+    let token = TextToken::for_legacy_size(size, strong);
+    let font_id = token.font_id(ui.ctx());
     let shown = elide_string(ui, text, &font_id, max_width);
     let elided = shown != text;
-    let mut rt = RichText::new(shown).size(size).color(color);
-    if strong {
-        rt = rt.strong();
-    }
+    let rt = token.rich_text_colored(ui.ctx(), shown, color);
     let resp = ui.add(egui::Label::new(rt).sense(Sense::click()));
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text.to_owned()));
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);

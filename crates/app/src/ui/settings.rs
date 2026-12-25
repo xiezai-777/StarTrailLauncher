@@ -2,6 +2,7 @@
 //! 外观预设本地安全 JSON 导入/导出（纯数据、无路径/凭据、有界读取、先预览再应用）、
 //! Java 管理、CurseForge 密钥、微软 Client ID、下载与启动行为及存储信息。
 
+use super::theme::typography::TextToken;
 use super::art;
 use super::background;
 use super::helpers::cf_key_is_placeholder;
@@ -724,7 +725,7 @@ impl StarTrailApp {
                 let cols = if avail >= 360.0 { 4 } else { 2 };
                 let card_w = ((avail - card_gap * (cols - 1) as f32) / cols as f32).floor().max(80.0);
                 let card_h = 74.0_f32;
-                let font_id = egui::FontId::proportional(12.2);
+                let font_id = TextToken::Aux.font_id_static();
 
                 for row in AppearancePreset::ALL.chunks(cols) {
                     ui.horizontal(|ui| {
@@ -1021,7 +1022,7 @@ impl StarTrailApp {
             pos2(accent_pill.right() + 7.0, card.center().y),
             egui::Align2::LEFT_CENTER,
             "实时预览",
-            egui::FontId::proportional(11.0),
+            TextToken::Caption.font_id_static(),
             p.text,
         );
         painter.rect_stroke(rect, r, Stroke::new(1.0, p.border), StrokeKind::Inside);
@@ -1342,6 +1343,14 @@ impl StarTrailApp {
                     &p,
                     "原创原生 Rust 界面；不嵌入 WebView/Chromium/Node/.NET，不下载字库，不复制任何专有资产。",
                 );
+                let font_report = theme::fonts::system_font_report();
+                let latin = font_report.latin_regular.as_ref().map(|f| f.family_name.as_str()).unwrap_or("系统回退");
+                let cjk = font_report.cjk_regular.as_ref().map(|f| f.family_name.as_str()).unwrap_or("系统回退");
+                let exact = [theme::fonts::FontWeight::Regular, theme::fonts::FontWeight::Medium, theme::fonts::FontWeight::SemiBold]
+                    .iter().all(|w| font_report.has_genuine_weight(theme::fonts::FontScript::Latin, *w)
+                        && font_report.has_genuine_weight(theme::fonts::FontScript::Cjk, *w));
+                widgets::faint(ui, &p, format!("当前字体：{latin} / {cjk} · {}", if exact { "真实字重 400/500/600" } else { "缺失字重自动回退" }));
+                widgets::faint(ui, &p, "优先使用本机 Inter 与 MiSans / HarmonyOS Sans SC，不随启动器分发字库。");
             },
         );
     }

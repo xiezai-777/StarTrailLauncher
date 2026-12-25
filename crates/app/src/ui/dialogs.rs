@@ -1,5 +1,6 @@
 //! 原生模态弹窗：实例创建/编辑、克隆、安全删除、路径浏览、设备码登录、整合包确认与本地外观 JSON 预览。
 
+use super::theme::typography::TextToken;
 use super::art;
 use super::helpers::{format_bytes, loader_label, task_status_label};
 use super::icons::{self, Icon};
@@ -599,7 +600,7 @@ impl StarTrailApp {
         art::draw_preset_preview(ui.painter(), preview_rect, &preview_pal);
         ui.add_space(8.0);
 
-        ui.label(RichText::new(&bundle.name).size(15.5).strong().color(p.text));
+        ui.label(TextToken::CardTitle.rich_text_static(&bundle.name).color(p.text));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             widgets::badge(ui, p, if bundle.theme == ThemeMode::Dark { "深色主题" } else { "浅色主题" }, Some(preview_pal.accent));
@@ -1008,7 +1009,7 @@ impl StarTrailApp {
             widgets::section_panel(ui, p, "设备验证码", |ui| {
                 ui.vertical_centered(|ui| {
                     widgets::section_label(ui, p, "请在微软验证页面输入以下验证码");
-                    ui.label(RichText::new(&code.user_code).size(28.0).strong().color(p.accent));
+                    ui.label(TextToken::HeroTitle.rich_text_static(&code.user_code).color(p.accent));
                     widgets::faint(ui, p, format!("验证地址：{}", code.verification_uri));
                     widgets::faint(ui, p, format!("有效期约 {} 分钟 · 轮询间隔 {} 秒", code.expires_in / 60, code.interval));
                     if !code.message.is_empty() {

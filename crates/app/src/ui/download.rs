@@ -1,6 +1,7 @@
 //! 下载中心：CurseForge / Modrinth 统一分栏检索、本地模组管理、整合包导入与后台任务追踪。
 //! 所有网络/provider 调用均经后台 Worker；不猜测 CF CDN 地址，不提前宣称下载或导入完成。
 
+use super::theme::typography::TextToken;
 use super::helpers::{
     base_mc_version, cf_class_id, cf_download_url_is_valid, cf_key_is_placeholder, cf_str,
     cf_strings, cf_u64, format_bytes, json_str, json_u64, modrinth_hit_project_id,
@@ -289,7 +290,7 @@ impl StarTrailApp {
                     let downloads = cf_u64(item, "downloadCount");
                     widgets::card_frame(p, false).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&name).size(14.0).strong().color(p.text));
+                            ui.label(TextToken::BodyStrong.rich_text_static(&name).color(p.text));
                             widgets::badge(ui, p, format!("ID {id}"), Some(p.accent));
                             widgets::faint(ui, p, format!("{} 次下载", format_bytes(downloads)));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -425,7 +426,7 @@ impl StarTrailApp {
                     let pid = modrinth_hit_project_id(hit);
                     widgets::card_frame(p, false).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&title).size(14.0).strong().color(p.text));
+                            ui.label(TextToken::BodyStrong.rich_text_static(&title).color(p.text));
                             widgets::badge(ui, p, format!("{} 次下载", format_bytes(downloads)), Some(p.accent));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icons::compact_button(ui, Icon::Versions, "选择并加载版本", p, true, !pid.is_empty()) {
@@ -531,7 +532,7 @@ impl StarTrailApp {
                 for v in visible_versions {
                     widgets::card_frame(p, false).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&v.name).strong().color(p.text));
+                            ui.label(TextToken::BodyStrong.rich_text_static(&v.name).color(p.text));
                             widgets::badge(ui, p, &v.version_number, Some(p.accent));
                             widgets::badge(ui, p, &v.release_type, None);
                             widgets::faint(ui, p, v.game_versions.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
@@ -1039,7 +1040,7 @@ impl StarTrailApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&f.display_name).strong().color(p.text));
+                                ui.label(TextToken::BodyStrong.rich_text_static(&f.display_name).color(p.text));
                                 widgets::faint(
                                     ui,
                                     p,

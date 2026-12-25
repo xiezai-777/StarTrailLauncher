@@ -1,12 +1,13 @@
 //! 版本管理：官方清单分段筛选、已安装版本加载器图形标记与校验/删除、加载器元数据与安装。
 
+use super::theme::typography::TextToken;
 use super::helpers::{filter_manifest, format_time_ms, loader_label};
 use super::icons::{self, Icon};
 use super::theme::Palette;
 use super::widgets::{self, BannerLevel};
 use super::worker::{Payload, RequestKind};
 use super::StarTrailApp;
-use egui::{RichText, Sense, Ui, vec2};
+use egui::{Sense, Ui, vec2};
 use startrail_core::model::{LoaderListResult, LoaderType};
 
 #[derive(Default)]
@@ -89,7 +90,7 @@ impl StarTrailApp {
                         widgets::card_frame(&p, false).show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&v.id).size(14.0).strong().color(p.text));
+                                ui.label(TextToken::BodyStrong.rich_text_static(&v.id).color(p.text));
                                 widgets::badge(
                                     ui,
                                     &p,
@@ -160,7 +161,7 @@ impl StarTrailApp {
                                 ui.set_width(ui.available_width());
                                 let (er, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                                 icons::loader_emblem(ui.painter(), er, v.loader, None, &p);
-                                ui.label(RichText::new(&v.id).size(14.0).strong().color(p.text));
+                                ui.label(TextToken::BodyStrong.rich_text_static(&v.id).color(p.text));
                                 widgets::badge(ui, &p, loader_label(v.loader), Some(loader_col));
                                 if let Some(lv) = &v.loader_version {
                                     widgets::badge(ui, &p, lv, None);

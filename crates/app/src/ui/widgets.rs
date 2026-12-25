@@ -4,45 +4,22 @@
 
 use super::icons::{self, Icon};
 use super::theme::{self, Palette};
+use super::theme::typography::TextToken;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Rect, RichText, Role, Sense,
     Shadow, Stroke, StrokeKind, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 pub fn font_id(size: f32, bold: bool) -> egui::FontId {
-    egui::FontId {
-        size,
-        family: if bold {
-            theme::fonts::bold_family()
-        } else {
-            egui::FontFamily::Proportional
-        },
-    }
+    TextToken::for_legacy_size(size, bold).font_id_static()
 }
 
-pub fn body_text(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(theme::fonts::BODY_SIZE)
-}
-
-pub fn aux_text(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(theme::fonts::AUX_SIZE)
-}
-
-pub fn bold_text(text: impl Into<String>) -> RichText {
-    RichText::new(text).family(theme::fonts::bold_family())
-}
-
-pub fn hero_title_text(text: impl Into<String>) -> RichText {
-    bold_text(text).size(theme::fonts::HERO_TITLE_SIZE)
-}
-
-pub fn section_title_text(text: impl Into<String>) -> RichText {
-    bold_text(text).size(theme::fonts::SECTION_TITLE_SIZE)
-}
-
-pub fn card_title_text(text: impl Into<String>) -> RichText {
-    bold_text(text).size(theme::fonts::CARD_TITLE_SIZE)
-}
+pub fn body_text(text: impl Into<String>) -> RichText { TextToken::Body.rich_text_static(text) }
+pub fn aux_text(text: impl Into<String>) -> RichText { TextToken::Aux.rich_text_static(text) }
+pub fn bold_text(text: impl Into<String>) -> RichText { TextToken::BodyStrong.rich_text_static(text) }
+pub fn hero_title_text(text: impl Into<String>) -> RichText { TextToken::HeroTitle.rich_text_static(text) }
+pub fn section_title_text(text: impl Into<String>) -> RichText { TextToken::SectionTitle.rich_text_static(text) }
+pub fn card_title_text(text: impl Into<String>) -> RichText { TextToken::CardTitle.rich_text_static(text) }
 
 /// 键盘焦点可见描边：与侧栏导航保持同一视觉强度，未聚焦时不绘制。
 pub fn focus_stroke(p: &Palette, resp: &egui::Response) -> Stroke {
@@ -70,19 +47,11 @@ pub fn card_frame(p: &Palette, selected: bool) -> Frame {
     } else {
         Stroke::new(0.8, p.border_subtle)
     };
-    let mut frame = Frame::default()
+    let frame = Frame::default()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(p.radius as u8))
         .inner_margin(Margin::symmetric(14, 12));
-    if !p.is_dark {
-        frame = frame.shadow(Shadow {
-            offset: [0, 1],
-            blur: 4,
-            spread: 0,
-            color: Color32::from_black_alpha(if selected { 14 } else { 8 }),
-        });
-    }
     frame
 }
 
@@ -124,7 +93,7 @@ pub fn title(ui: &mut Ui, p: &Palette, text: &str) {
 }
 
 pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.label(bold_text(text).size(theme::fonts::AUX_SIZE).color(p.muted));
+    ui.label(TextToken::Badge.rich_text_static(text).color(p.muted));
 }
 
 pub fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
@@ -132,7 +101,7 @@ pub fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
 }
 
 pub fn faint(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(12.0).color(p.faint));
+    ui.label(TextToken::Aux.rich_text_static(text).color(p.faint));
 }
 
 /// 轻量化无边框色调胶囊徽章：柔和色调底板 + 极小状态点 + 清晰文本；
@@ -140,7 +109,7 @@ pub fn faint(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
 pub fn badge(ui: &mut Ui, p: &Palette, text: impl Into<String>, color: Option<Color32>) {
     let tone = color.unwrap_or(p.muted);
     let text = text.into();
-    let font_id = egui::FontId::proportional(11.5);
+    let font_id = TextToken::Caption.font_id_static();
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), tone));
     let dot_r = 2.3_f32;
     let pad_x = 7.0_f32;
@@ -227,8 +196,8 @@ pub fn launch_cta(
     let gap = 9.0_f32;
     let pad_x = 18.0_f32;
     let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(20.0);
-    let head_font = egui::FontId { size: 15.0, family: theme::fonts::bold_family_for(ui.ctx()) };
-    let sub_font = egui::FontId::proportional(11.5);
+    let head_font = TextToken::CardTitle.font_id(ui.ctx());
+    let sub_font = TextToken::Caption.font_id_static();
     let head_shown = elide_string(ui, heading, head_font.clone(), text_budget);
     let head_w = ui.fonts_mut(|f| f.layout_no_wrap(head_shown.clone(), head_font.clone(), fg).size().x);
     let sub_shown = if subtitle.is_empty() {
@@ -275,7 +244,7 @@ pub fn launch_cta(
 }
 
 pub fn primary_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(bold_text(label).size(theme::fonts::BUTTON_SIZE).color(if enabled { p.accent_text } else { p.faint }))
+    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { p.accent_text } else { p.faint }))
         .fill(if enabled { p.accent } else { p.surface_alt })
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
@@ -283,7 +252,7 @@ pub fn primary_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool
 }
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(bold_text(label).size(theme::fonts::BUTTON_SIZE).color(if enabled { theme::readable_text_on(p.danger) } else { p.faint }))
+    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { theme::readable_text_on(p.danger) } else { p.faint }))
         .fill(if enabled { p.danger } else { p.surface_alt })
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
@@ -291,7 +260,7 @@ pub fn danger_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool 
 }
 
 pub fn ghost_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(RichText::new(label).size(theme::fonts::BUTTON_SIZE).color(if enabled { p.text } else { p.faint }))
+    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { p.text } else { p.faint }))
         .fill(p.surface_alt)
         .stroke(if p.is_dark { Stroke::NONE } else { Stroke::new(0.8, p.border_subtle) })
         .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
@@ -308,9 +277,9 @@ pub fn choice_btn(ui: &mut Ui, p: &Palette, label: &str, active: bool, enabled: 
         p.faint
     };
     let text = if active {
-        bold_text(label).size(theme::fonts::BUTTON_SIZE).color(fg)
+        TextToken::Button.rich_text_static(label).color(fg)
     } else {
-        RichText::new(label).size(theme::fonts::BUTTON_SIZE).color(fg)
+        TextToken::Button.rich_text_static(label).color(fg)
     };
     let btn = egui::Button::new(text)
         .fill(if active { p.accent_soft } else { p.surface_alt })
@@ -341,10 +310,7 @@ pub fn segmented_tabs<'a>(
                 for &(key, label) in items {
                     let active = current == key;
                     let item_font = if active {
-                        egui::FontId {
-                            size: font_id.size,
-                            family: theme::fonts::bold_family_for(ui.ctx()),
-                        }
+                        TextToken::Button.font_id(ui.ctx())
                     } else {
                         font_id.clone()
                     };
@@ -405,13 +371,11 @@ pub fn elide_string(ui: &mut Ui, text: &str, font_id: egui::FontId, available: f
 /// 按实际字体度量截断单行文本（CJK 全角字符按真实字宽计算），避免长实例名/路径撑破布局；
 /// 可点击选中，悬停显示完整原文，并向辅助技术暴露完整可访问名称。
 pub fn elided_label(ui: &mut Ui, p: &Palette, text: &str, size: f32, available: f32) -> egui::Response {
-    let font_id = egui::FontId {
-        size,
-        family: theme::fonts::bold_family_for(ui.ctx()),
-    };
-    let shown = elide_string(ui, text, font_id.clone(), available);
+    let token = TextToken::for_legacy_size(size, true);
+    let font_id = token.font_id(ui.ctx());
+    let shown = elide_string(ui, text, font_id, available);
     let elided = shown != text;
-    let label = egui::Label::new(RichText::new(shown).font(font_id).color(p.text))
+    let label = egui::Label::new(token.rich_text_colored(ui.ctx(), shown, p.text))
         .sense(Sense::click());
     let resp = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
     ui.painter().rect_stroke(
@@ -437,7 +401,7 @@ pub fn form_row(ui: &mut Ui, p: &Palette, label: &str, label_w: f32, content: im
             pos2(lrect.left(), lrect.center().y),
             Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(12.5),
+            TextToken::Aux.font_id_static(),
             p.muted,
         );
         content(ui);
@@ -472,8 +436,8 @@ pub fn banner(ui: &mut Ui, p: &Palette, level: BannerLevel, text: &str) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 icons::icon(ui, icon, 14.0, fg);
-                ui.label(bold_text(tag).size(12.2).color(fg));
-                ui.label(RichText::new(text).size(12.2).color(p.text));
+                ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
+                ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
             });
         });
     let bar = Rect::from_min_max(
@@ -514,8 +478,8 @@ pub fn action_banner(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     icons::icon(ui, icon, 14.0, fg);
-                    ui.label(bold_text(tag).size(12.2).color(fg));
-                    ui.label(RichText::new(text).size(12.2).color(p.text));
+                    ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
+                    ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
                 });
                 ui.add_space(6.0);
                 if ghost_btn(ui, p, action_label, true) {
@@ -533,8 +497,8 @@ pub fn action_banner(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 icons::icon(ui, icon, 14.0, fg);
-                                ui.label(bold_text(tag).size(12.2).color(fg));
-                                ui.label(RichText::new(text).size(12.2).color(p.text));
+                                ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
+                                ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
                             });
                         },
                     );
@@ -576,7 +540,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, ok: bool, label: &str) {
     let fill = if ok { p.ok_soft } else { p.warn_soft };
     let tone = if ok { p.ok } else { p.warn };
     let fg = theme::readable_on(fill, tone);
-    let font_id = egui::FontId::proportional(11.8);
+    let font_id = TextToken::Caption.font_id_static();
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), fg).size().x);
     let icon_s = 11.0_f32;
     let pad_x = 9.0_f32;
@@ -751,7 +715,7 @@ pub fn overflow_menu_accessible<'a>(
     let label = button_label;
     let icon_size = 14.5_f32;
     let pad = vec2(if label.is_empty() { 6.5 } else { 8.0 }, 5.0);
-    let font_id = egui::FontId::proportional(theme::fonts::BUTTON_SIZE - 0.5);
+    let font_id = TextToken::Button.font_id(ui.ctx());
     let text_w = if label.is_empty() {
         0.0
     } else {
@@ -869,7 +833,7 @@ pub fn overflow_menu_accessible<'a>(
                             pos2(ir.right() + 8.0, r.center().y),
                             Align2::LEFT_CENTER,
                             item.label,
-                            egui::FontId::proportional(12.5),
+                            TextToken::Aux.font_id_static(),
                             row_fg,
                         );
                         b.widget_info(|| WidgetInfo::labeled(Role::Button, item.enabled, item.label.to_owned()));
@@ -1026,7 +990,7 @@ mod tests {
         let shown = &texts[0];
         assert!(shown.ends_with('…'), "long CJK name must be elided: {shown}");
         assert!(name.starts_with(shown.trim_end_matches('…')));
-        let w = ctx.fonts_mut(|f| f.layout_no_wrap(shown.clone(), FontId::proportional(14.0), Color32::WHITE).size().x);
+        let w = ctx.fonts_mut(|f| f.layout_no_wrap(shown.clone(), TextToken::Body.font_id_static(), Color32::WHITE).size().x);
         assert!(w <= 160.5, "elided text width {w} exceeds 160");
 
         let mut short = ctx.run_ui(
@@ -1215,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn typography_helpers_use_body_size_and_real_bold_family() {
+    fn typography_helpers_use_semantic_sizes_weights_and_line_heights() {
         let ctx = test_ctx();
         let p = theme::for_mode(ThemeMode::Light);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
@@ -1230,39 +1194,22 @@ mod tests {
         let mut found = 0;
         for cs in &out.shapes {
             if let Shape::Text(t) = &cs.shape {
+                let token = match t.galley.job.text.as_str() {
+                    "正文内容" => TextToken::Body,
+                    "辅助说明" => TextToken::Aux,
+                    "铸星协议 · 测试实例" => TextToken::HeroTitle,
+                    "当前选中实例" => TextToken::SectionTitle,
+                    "实例卡片" => TextToken::CardTitle,
+                    _ => continue,
+                };
                 let first = t.galley.job.sections.first().unwrap();
-                match t.galley.job.text.as_str() {
-                    "正文内容" => {
-                        assert_eq!(first.format.font_id.size, theme::fonts::BODY_SIZE);
-                        assert_eq!(first.format.font_id.family, egui::FontFamily::Proportional);
-                        found += 1;
-                    }
-                    "辅助说明" => {
-                        assert_eq!(first.format.font_id.size, theme::fonts::AUX_SIZE);
-                        found += 1;
-                    }
-                    "铸星协议 · 测试实例" => {
-                        assert_eq!(first.format.font_id.size, theme::fonts::HERO_TITLE_SIZE);
-                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
-                        found += 1;
-                    }
-                    "当前选中实例" => {
-                        assert_eq!(first.format.font_id.size, theme::fonts::SECTION_TITLE_SIZE);
-                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
-                        found += 1;
-                    }
-                    "实例卡片" => {
-                        assert_eq!(first.format.font_id.size, theme::fonts::CARD_TITLE_SIZE);
-                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
-                        found += 1;
-                    }
-                    _ => {}
-                }
+                assert_eq!(first.format.font_id, token.font_id(&ctx));
+                assert_eq!(first.format.line_height, Some(token.line_height()));
+                found += 1;
             }
         }
         assert_eq!(found, 5);
-        let bold_id = font_id(theme::fonts::CARD_TITLE_SIZE, true);
-        assert_eq!(bold_id.family, theme::fonts::bold_family());
+        assert_eq!(font_id(theme::fonts::CARD_TITLE_SIZE, true), TextToken::CardTitle.font_id(&ctx));
         assert_eq!(font_id(theme::fonts::BODY_SIZE, false).family, egui::FontFamily::Proportional);
     }
 }

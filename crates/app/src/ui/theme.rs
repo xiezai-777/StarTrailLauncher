@@ -3,13 +3,23 @@
 //! 所有颜色与美术色板均为原创程序化配置，不引用任何第三方图像或标志。
 
 use egui::{
-    Color32, CornerRadius, FontData, FontFamily, FontId, FontInsert, FontPriority,
-    InsertFontFamily, Spacing, Stroke, Style, TextStyle, Theme, ThemePreference, Visuals,
+    Color32, CornerRadius, FontData, FontFamily, FontInsert, FontPriority, InsertFontFamily,
+    Spacing, Stroke, Style, Theme, ThemePreference, Visuals,
 };
 use startrail_core::model::{AppearancePreset, AppearanceSettings, LayoutDensity, ThemeMode};
 
 #[path = "fonts.rs"]
 pub mod fonts;
+
+#[path = "typography.rs"]
+pub mod typography;
+
+/// 略带冷色调的深灰主墨色（避免浅色界面大面积使用纯黑 `#000000`）。
+const COOL_INK_DARK: Color32 = Color32::from_rgb(0x18, 0x1e, 0x29);
+/// 极端中灰底色下的冷黑曜石兜底墨色（保证任意底色仍满足 WCAG 4.5:1）。
+const COOL_INK_DEEP: Color32 = Color32::from_rgb(0x0d, 0x11, 0x17);
+/// 深色界面柔和冷白墨色。
+const COOL_INK_LIGHT: Color32 = Color32::from_rgb(0xf6, 0xf8, 0xfc);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -114,10 +124,10 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
     match preset {
         AppearancePreset::Starport => PresetColors {
             dark: PresetSide {
-                bg: rgb(0x11, 0x13, 0x17),
+                bg: rgb(0x10, 0x14, 0x1b),
                 sidebar_bg: rgb(0x14, 0x17, 0x1d),
-                surface: rgb(0x17, 0x1a, 0x20),
-                surface_elevated: rgb(0x1e, 0x22, 0x2a),
+                surface: rgb(0x19, 0x1e, 0x27),
+                surface_elevated: rgb(0x21, 0x28, 0x34),
                 surface_alt: rgb(0x21, 0x25, 0x2e),
                 border: rgb(0x37, 0x3e, 0x4c),
                 border_subtle: rgb(0x24, 0x29, 0x33),
@@ -129,16 +139,16 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
                 danger: common_danger_dark,
             },
             light: PresetSide {
-                bg: rgb(0xf5, 0xf6, 0xf8),
-                sidebar_bg: rgb(0xef, 0xf1, 0xf5),
+                bg: rgb(0xf7, 0xf8, 0xfb),
+                sidebar_bg: rgb(0xf2, 0xf4, 0xf8),
                 surface: rgb(0xff, 0xff, 0xff),
                 surface_elevated: rgb(0xf0, 0xf3, 0xf8),
                 surface_alt: rgb(0xec, 0xef, 0xf4),
                 border: rgb(0xc4, 0xcb, 0xd6),
                 border_subtle: rgb(0xe4, 0xe8, 0xef),
-                text: rgb(0x16, 0x19, 0x22),
-                muted: rgb(0x55, 0x5e, 0x6e),
-                faint: rgb(0x67, 0x71, 0x82),
+                text: rgb(0x1e, 0x24, 0x30),
+                muted: rgb(0x4d, 0x59, 0x69),
+                faint: rgb(0x60, 0x6d, 0x7f),
                 ok: common_ok_light,
                 warn: common_warn_light,
                 danger: common_danger_light,
@@ -394,14 +404,24 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// 在给定底色上自动选择纯白/深墨可读文字；对任意底色均保证对比度 >= 4.5:1。
+/// 在给定底色上自动选择柔和冷白或冷调深灰可读文字；避免大面积纯黑，同时对任意底色均保证对比度 >= 4.5:1。
 pub fn readable_text_on(bg: Color32) -> Color32 {
-    let light = Color32::WHITE;
-    let dark = rgb(0x0b, 0x10, 0x1a);
-    if contrast_ratio(light, bg) >= contrast_ratio(dark, bg) {
-        light
+    let light_ratio = contrast_ratio(COOL_INK_LIGHT, bg);
+    let dark_ratio = contrast_ratio(COOL_INK_DARK, bg);
+    if light_ratio >= dark_ratio {
+        if light_ratio >= 4.5 {
+            COOL_INK_LIGHT
+        } else {
+            Color32::WHITE
+        }
+    } else if dark_ratio >= 4.5 {
+        COOL_INK_DARK
+    } else if contrast_ratio(COOL_INK_DEEP, bg) >= 4.5 {
+        COOL_INK_DEEP
+    } else if contrast_ratio(Color32::WHITE, bg) >= contrast_ratio(Color32::BLACK, bg) {
+        Color32::WHITE
     } else {
-        dark
+        Color32::BLACK
     }
 }
 
@@ -577,6 +597,7 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
     visuals.error_fg_color = p.danger;
     visuals.warn_fg_color = p.warn;
     visuals.slider_trailing_fill = true;
+    visuals.text_options = typography::text_options_for_mode(p.is_dark);
 
     ctx.set_visuals_of(Theme::Dark, visuals.clone());
     ctx.set_visuals_of(Theme::Light, visuals);
@@ -585,7 +606,8 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
         ThemeMode::Light => ThemePreference::Light,
     });
     let (item_spacing, button_padding) = density_spacing(appearance.density);
-    let heading_family = fonts::bold_family_for(ctx);
+    // 必须在进入 style_mut_of 写锁前读取已注册字体族，避免 egui Context RwLock 重入死锁。
+    let resolved_families = fonts::ResolvedFontFamilies::for_ctx(ctx);
     for theme in [Theme::Dark, Theme::Light] {
         ctx.style_mut_of(theme, |style: &mut Style| {
             style.spacing = Spacing {
@@ -594,21 +616,7 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
                 slider_width: 148.0,
                 ..Spacing::default()
             };
-            style.text_styles.insert(
-                TextStyle::Body,
-                FontId::proportional(fonts::BODY_SIZE),
-            );
-            style.text_styles.insert(
-                TextStyle::Button,
-                FontId::proportional(fonts::BUTTON_SIZE),
-            );
-            style.text_styles.insert(
-                TextStyle::Heading,
-                FontId {
-                    size: fonts::SECTION_TITLE_SIZE,
-                    family: heading_family.clone(),
-                },
-            );
+            typography::apply_text_styles_with_families(&resolved_families, style);
         });
     }
 }
@@ -624,7 +632,8 @@ pub fn load_system_font() -> Option<(String, Vec<u8>)> {
 
 #[allow(dead_code)]
 pub fn install_font_bytes(ctx: &egui::Context, name: &str, bytes: Vec<u8>) -> bool {
-    if bytes.len() <= 1024 {
+    let len = bytes.len() as u64;
+    if !(fonts::MIN_FONT_BYTES..=fonts::MAX_FONT_BYTES).contains(&len) {
         return false;
     }
     let insert = FontInsert::new(
@@ -649,15 +658,185 @@ pub fn install_system_font(ctx: &egui::Context) -> bool {
     fonts::install_system_fonts(ctx)
 }
 
+#[allow(dead_code)]
+pub fn install_system_font_with_report(ctx: &egui::Context) -> fonts::FontInstallReport {
+    fonts::install_system_fonts_with_report(ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::epaint::FontColorTransferFunction;
+    use egui::TextStyle;
+    use fonts::{
+        FontScript, FontSearchDir, FontWeight, WeightResolution, BOLD_FAMILY_NAME,
+        MEDIUM_FAMILY_NAME, SEMIBOLD_FAMILY_NAME,
+    };
+    use typography::{
+        TextToken, TextTone, TokenCategory, BODY_LINE_HEIGHT_MAX_RATIO, BODY_LINE_HEIGHT_MIN_RATIO,
+        SUPPORTS_OPENTYPE_TNUM, TITLE_LINE_HEIGHT_MAX_RATIO, TITLE_LINE_HEIGHT_MIN_RATIO,
+    };
+
+    /// 构造合法的最小 SFNT 测试字体二进制（含 head / hhea / OS/2 / name 及可选 fvar wght 轴），
+    /// 仅用于单测验证 OpenType 元数据解析、字重分族与目录发现安全边界。
+    fn build_synthetic_sfnt(
+        family: &str,
+        subfamily: &str,
+        postscript: &str,
+        weight_class: u16,
+        width_class: u16,
+        italic: bool,
+        wght_axis: Option<(f32, f32, f32)>,
+        pad_to_min_size: bool,
+    ) -> Vec<u8> {
+        // head (54 bytes)
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mac_style: u16 = if italic { 0x0002 } else { 0 };
+        head[44..46].copy_from_slice(&mac_style.to_be_bytes());
+
+        // hhea (36 bytes)
+        let mut hhea = vec![0u8; 36];
+        hhea[4..6].copy_from_slice(&900i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-220i16).to_be_bytes());
+
+        // OS/2 (64 bytes)
+        let mut os2 = vec![0u8; 64];
+        os2[4..6].copy_from_slice(&weight_class.to_be_bytes());
+        os2[6..8].copy_from_slice(&width_class.to_be_bytes());
+        let fs_sel: u16 = if italic { 0x0001 } else { 0x0040 };
+        os2[62..64].copy_from_slice(&fs_sel.to_be_bytes());
+
+        // name table (Windows UTF-16BE en-US: nameID 1, 2, 4, 6, 16, 17)
+        let full = format!("{family} {subfamily}");
+        let entries: &[(u16, &str)] = &[
+            (1, family),
+            (2, subfamily),
+            (4, &full),
+            (6, postscript),
+            (16, family),
+            (17, subfamily),
+        ];
+        let storage_off = 6 + entries.len() * 12;
+        let mut name_tbl = Vec::new();
+        name_tbl.extend_from_slice(&0u16.to_be_bytes());
+        name_tbl.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        name_tbl.extend_from_slice(&(storage_off as u16).to_be_bytes());
+        let mut string_buf = Vec::new();
+        for &(nid, text) in entries {
+            let encoded: Vec<u8> = text
+                .encode_utf16()
+                .flat_map(|u| u.to_be_bytes())
+                .collect();
+            let off = string_buf.len() as u16;
+            let len = encoded.len() as u16;
+            string_buf.extend_from_slice(&encoded);
+            name_tbl.extend_from_slice(&3u16.to_be_bytes()); // platform Windows
+            name_tbl.extend_from_slice(&1u16.to_be_bytes()); // encoding Unicode BMP
+            name_tbl.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+            name_tbl.extend_from_slice(&nid.to_be_bytes());
+            name_tbl.extend_from_slice(&len.to_be_bytes());
+            name_tbl.extend_from_slice(&off.to_be_bytes());
+        }
+        name_tbl.extend_from_slice(&string_buf);
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"OS/2", os2),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"name", name_tbl),
+        ];
+        if let Some((min_v, def_v, max_v)) = wght_axis {
+            let mut fvar = vec![0u8; 36];
+            fvar[0..2].copy_from_slice(&1u16.to_be_bytes());
+            fvar[4..6].copy_from_slice(&16u16.to_be_bytes()); // axesArrayOffset
+            fvar[8..10].copy_from_slice(&1u16.to_be_bytes()); // axisCount
+            fvar[10..12].copy_from_slice(&20u16.to_be_bytes()); // axisSize
+            fvar[16..20].copy_from_slice(b"wght");
+            fvar[20..24].copy_from_slice(&((min_v * 65536.0) as i32).to_be_bytes());
+            fvar[24..28].copy_from_slice(&((def_v * 65536.0) as i32).to_be_bytes());
+            fvar[28..32].copy_from_slice(&((max_v * 65536.0) as i32).to_be_bytes());
+            tables.push((*b"fvar", fvar));
+        }
+        tables.sort_by_key(|(t, _)| *t);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        let mut cursor = 12 + tables.len() * 16;
+        let mut payload = Vec::new();
+        for (tag, data) in tables {
+            let len = data.len() as u32;
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(cursor as u32).to_be_bytes());
+            out.extend_from_slice(&len.to_be_bytes());
+            payload.extend_from_slice(&data);
+            cursor += data.len();
+            while cursor % 4 != 0 {
+                payload.push(0);
+                cursor += 1;
+            }
+        }
+        out.extend_from_slice(&payload);
+        if pad_to_min_size && out.len() < 2048 {
+            out.resize(2048, 0);
+        }
+        out
+    }
+
+    /// 构造合法的多字面 TTC 容器（各字面独立表偏移），用于验证按真实元数据定位 SC 字面索引。
+    fn build_synthetic_ttc(faces: &[(&str, &str, &str, u16)]) -> Vec<u8> {
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&1u16.to_be_bytes());
+        ttc.extend_from_slice(&0u16.to_be_bytes());
+        ttc.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let header_size = 12 + faces.len() * 4;
+        let mut offsets = Vec::with_capacity(faces.len());
+        let mut blobs = Vec::with_capacity(faces.len());
+        let mut cursor = header_size;
+        for &(fam, sub, ps, w) in faces {
+            let mut sfnt = build_synthetic_sfnt(fam, sub, ps, w, 5, false, None, false);
+            // 调整表偏移使其相对于 TTC 文件起点。
+            let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+            for i in 0..num_tables {
+                let rec = 12 + i * 16;
+                let rel_off = u32::from_be_bytes([
+                    sfnt[rec + 8],
+                    sfnt[rec + 9],
+                    sfnt[rec + 10],
+                    sfnt[rec + 11],
+                ]);
+                let abs_off = rel_off + cursor as u32;
+                sfnt[rec + 8..rec + 12].copy_from_slice(&abs_off.to_be_bytes());
+            }
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+            offsets.push(cursor as u32);
+            cursor += sfnt.len();
+            blobs.push(sfnt);
+        }
+        for off in offsets {
+            ttc.extend_from_slice(&off.to_be_bytes());
+        }
+        for blob in blobs {
+            ttc.extend_from_slice(&blob);
+        }
+        if ttc.len() < 2048 {
+            ttc.resize(2048, 0);
+        }
+        ttc
+    }
 
     #[test]
     fn presets_and_custom_accent_keep_contrast() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             for preset in AppearancePreset::ALL {
                 let p = palette_for(mode, &AppearanceSettings::with_preset(preset));
+                assert_ne!(p.text, Color32::BLACK, "避免大面积纯黑文字: {mode:?} {preset:?}");
                 assert!(contrast_ratio(p.text, p.surface) >= 7.0, "text contrast low for {mode:?} {preset:?}");
                 assert!(contrast_ratio(p.muted, p.surface) >= 4.5, "muted contrast low for {mode:?} {preset:?}");
                 assert!(contrast_ratio(p.faint, p.surface) >= 4.5, "faint contrast low for {mode:?} {preset:?}");
@@ -673,6 +852,13 @@ mod tests {
                 assert!(contrast_ratio(p.border, p.bg) >= 1.35, "border contrast on bg too faint for {mode:?} {preset:?}");
             }
         }
+        // 默认 Starport 浅色主题文字需为略带冷色调的深灰（蓝通道略高于红通道，而非纯黑）。
+        let starport_light = palette_for(ThemeMode::Light, &AppearanceSettings::with_preset(AppearancePreset::Starport));
+        assert!(starport_light.text.b() > starport_light.text.r());
+        assert!(starport_light.text.r() >= 0x14 && starport_light.text.b() <= 0x40);
+        assert_ne!(readable_text_on(Color32::WHITE), Color32::BLACK);
+        assert!(contrast_ratio(readable_text_on(Color32::WHITE), Color32::WHITE) >= 15.0);
+
         for hex in ["#ffffff", "#000000", "#111111", "#808080", "#7f7f7f"] {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 let mut custom = AppearanceSettings::default();
@@ -761,28 +947,459 @@ mod tests {
     }
 
     #[test]
-    fn install_system_font_registers_bold_family_and_body_sizes() {
+    fn explicit_misans_inter_preview_resolves_real_three_weights() {
+        let Some(dir) = std::env::var_os("STARTRAIL_FONT_DIR").map(std::path::PathBuf::from) else { return; };
+        let weights = [(FontWeight::Regular, "Regular", 400), (FontWeight::Medium, "Medium", 500),
+            (FontWeight::SemiBold, "SemiBold", 600)];
+        if !["Inter", "MiSans"].iter().all(|family| weights.iter().all(|(_, suffix, _)|
+            dir.join(format!("{family}-{suffix}.ttf")).is_file())) { return; }
         let ctx = egui::Context::default();
-        let installed = install_system_font(&ctx);
+        let report = install_system_font_with_report(&ctx);
+        assert!(report.installed && report.has_preferred_latin() && report.has_preferred_cjk());
+        for (script, family) in [(FontScript::Latin, "Inter"), (FontScript::Cjk, "MiSans")] {
+            for (weight, _, class) in weights {
+                let face = report.face_for(script, weight).expect("preferred static face missing");
+                assert!(face.family_name.starts_with(family), "expected {family}, actual {}", face.family_name);
+                assert_eq!(face.weight_class, class);
+                assert_eq!(face.resolution, WeightResolution::ExactStatic);
+                assert!(report.has_genuine_weight(script, weight));
+            }
+        }
+    }
+
+    #[test]
+    fn install_system_font_registers_weight_families_order_and_styles() {
+        let ctx = egui::Context::default();
+        let report = install_system_font_with_report(&ctx);
+
         #[cfg(target_os = "linux")]
-        if std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists() {
-            assert!(installed);
+        {
+            if std::path::Path::new("/usr/share/fonts/truetype/artifacts/inter/Inter_400Regular.ttf").exists() {
+                assert!(report.installed);
+                assert!(report.has_preferred_latin(), "本机存在 Inter 静态体时应优先命中 Inter");
+                let lat = report.latin_regular.as_ref().unwrap();
+                assert_eq!(lat.family_name, "Inter");
+                assert_eq!(lat.weight_class, 400);
+                assert_eq!(lat.resolution, WeightResolution::ExactStatic);
+            }
+            if std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists() {
+                assert!(report.installed);
+                let cjk = report.cjk_regular.as_ref().unwrap();
+                if !report.has_preferred_cjk() {
+                    assert_eq!(cjk.family_name, "Noto Sans CJK SC");
+                    assert_eq!(cjk.face_index, 2, "NotoSansCJK TTC 必须通过元数据命中简体中文 SC face_index=2");
+                    assert_eq!(cjk.weight_class, 400);
+                }
+            }
+        }
+
+        if report.installed {
             assert!(fonts::has_bold_face());
+            assert_eq!(
+                fonts::bold_family(),
+                FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY_NAME))
+            );
+            assert_eq!(
+                fonts::medium_family_for(&ctx),
+                FontFamily::Name(std::sync::Arc::from(MEDIUM_FAMILY_NAME))
+            );
+            assert_eq!(
+                fonts::semibold_family_for(&ctx),
+                FontFamily::Name(std::sync::Arc::from(SEMIBOLD_FAMILY_NAME))
+            );
+
+            // Each actual selected weight must occupy its own matching stack, not the
+            // Regular filename in all three slots. Check exact materialized face keys.
+            if report.latin_regular.is_some() && report.cjk_regular.is_some() {
+                ctx.fonts(|f| {
+                    let defs = f.definitions();
+                    let key = |face: &fonts::ResolvedFaceInfo| format!("st:{}:{}:{}{}", face.file_name,
+                        face.face_index, face.weight_class, face.applied_var_weight.map(|w| format!(":w{w}")).unwrap_or_default());
+                    for (fam, weight) in [
+                        (FontFamily::Proportional, FontWeight::Regular),
+                        (FontFamily::Name(std::sync::Arc::from(MEDIUM_FAMILY_NAME)), FontWeight::Medium),
+                        (FontFamily::Name(std::sync::Arc::from(SEMIBOLD_FAMILY_NAME)), FontWeight::SemiBold),
+                        (FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY_NAME)), FontWeight::SemiBold),
+                    ] {
+                        let lat = report.face_for(FontScript::Latin, weight).unwrap();
+                        let cjk = report.face_for(FontScript::Cjk, weight).unwrap();
+                        let list = defs.families.get(&fam).expect("字重族应已注册");
+                        assert_eq!(list.first(), Some(&key(lat)), "{fam:?} 拉丁字重必须精确匹配");
+                        assert!(list.iter().skip(1).any(|k| k == &key(cjk)), "{fam:?} 中文字重必须精确匹配");
+                        assert!(defs.font_data.contains_key(&key(lat)) && defs.font_data.contains_key(&key(cjk)));
+                    }
+                    let mono = defs.families.get(&FontFamily::Monospace).unwrap();
+                    assert!(mono.iter().any(|k| k == &key(report.cjk_regular.as_ref().unwrap())));
+                });
+            }
         }
-        if fonts::has_bold_face() {
-            assert_eq!(fonts::bold_family(), FontFamily::Name(std::sync::Arc::from(fonts::BOLD_FAMILY_NAME)));
-        } else if !installed {
-            assert_eq!(fonts::bold_family(), FontFamily::Proportional);
-        }
+
+        // 验证深色与浅色模式下的样式与抗锯齿配置。
         apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
-        let style = ctx.style_of(ctx.theme());
-        assert_eq!(style.text_styles[&TextStyle::Body].size, fonts::BODY_SIZE);
-        assert_eq!(style.text_styles[&TextStyle::Button].size, fonts::BUTTON_SIZE);
-        assert_eq!(style.text_styles[&TextStyle::Heading].size, fonts::SECTION_TITLE_SIZE);
-        assert_eq!(style.text_styles[&TextStyle::Heading].family, fonts::bold_family());
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.label(egui::RichText::new("星轨").family(fonts::bold_family()).size(fonts::HERO_TITLE_SIZE));
-        });
-        out.textures_delta.clear();
+        let light_style = ctx.style_of(ctx.theme());
+        assert_eq!(light_style.text_styles[&TextStyle::Body].size, fonts::BODY_SIZE);
+        assert_eq!(light_style.text_styles[&TextStyle::Button].size, fonts::BUTTON_SIZE);
+        assert_eq!(light_style.text_styles[&TextStyle::Heading].size, fonts::SECTION_TITLE_SIZE);
+        assert_eq!(
+            light_style.text_styles[&TextStyle::Heading].family,
+            fonts::semibold_family_for(&ctx)
+        );
+        assert_eq!(
+            light_style.text_styles[&TextStyle::Button].family,
+            fonts::medium_family_for(&ctx)
+        );
+        assert!(light_style.visuals.text_options.font_hinting);
+        assert!(light_style.visuals.text_options.subpixel_binning);
+        assert_eq!(
+            light_style.visuals.text_options.color_transfer_function,
+            FontColorTransferFunction::LIGHT_MODE_DEFAULT
+        );
+
+        apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        let dark_style = ctx.style_of(ctx.theme());
+        assert_eq!(
+            dark_style.visuals.text_options.color_transfer_function,
+            FontColorTransferFunction::DARK_MODE_DEFAULT
+        );
+    }
+
+    #[test]
+    fn typography_tokens_enforce_scale_weights_and_line_height_ratios() {
+        for token in TextToken::ALL {
+            let spec = token.spec();
+            assert!(
+                matches!(spec.weight, FontWeight::Regular | FontWeight::Medium | FontWeight::SemiBold),
+                "令牌 {token:?} 只能使用 400/500/600 三档字重"
+            );
+            let ratio = spec.line_height_ratio();
+            match spec.category {
+                TokenCategory::Title => {
+                    assert!(
+                        (TITLE_LINE_HEIGHT_MIN_RATIO..=TITLE_LINE_HEIGHT_MAX_RATIO).contains(&ratio),
+                        "标题令牌 {token:?} 行高比 {ratio:.3} 超出 1.20..=1.35 规范"
+                    );
+                }
+                TokenCategory::Body | TokenCategory::Control | TokenCategory::Numeric => {
+                    assert!(
+                        (BODY_LINE_HEIGHT_MIN_RATIO..=BODY_LINE_HEIGHT_MAX_RATIO).contains(&ratio),
+                        "正文/控件令牌 {token:?} 行高比 {ratio:.3} 超出 1.45..=1.60 规范"
+                    );
+                }
+            }
+            // 验证多档 DPI 下的行高像素对齐。
+            for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                let lh = token.line_height_for_dpi(ppp);
+                assert!(lh.is_finite() && lh >= spec.size);
+                let rounded_ratio = lh / spec.size;
+                match spec.category {
+                    TokenCategory::Title => {
+                        assert!((1.18..=1.37).contains(&rounded_ratio), "{token:?}@{ppp}x -> {rounded_ratio}");
+                    }
+                    _ => {
+                        assert!((1.43..=1.62).contains(&rounded_ratio), "{token:?}@{ppp}x -> {rounded_ratio}");
+                    }
+                }
+            }
+        }
+
+        // 层级单调递减校验 + 顶部实例标题克制降重 + 卡片标题与辅助信息明确区分。
+        assert!(TextToken::HeroTitle.size() < 30.0, "顶部实例标题应降低视觉重量");
+        assert_eq!(TextToken::HeroTitle.weight(), FontWeight::SemiBold);
+        assert!(TextToken::HeroTitle.size() > TextToken::PageTitle.size());
+        assert!(TextToken::PageTitle.size() > TextToken::SectionTitle.size());
+        assert!(TextToken::SectionTitle.size() > TextToken::CardTitle.size());
+        assert!(TextToken::CardTitle.size() > TextToken::Body.size());
+        assert!(TextToken::Body.size() > TextToken::Aux.size());
+        assert!(TextToken::Aux.size() > TextToken::Caption.size());
+        assert_eq!(TextToken::CardTitle.weight(), FontWeight::Medium);
+        assert_eq!(TextToken::Aux.weight(), FontWeight::Regular);
+        assert!(!SUPPORTS_OPENTYPE_TNUM, "epaint 0.38.1 不暴露 harfrust OpenType tnum 开关，不得虚报");
+    }
+
+    #[test]
+    fn mixed_cjk_latin_layout_baseline_and_dpi_scaling() {
+        let ctx = egui::Context::default();
+        let report = install_system_font_with_report(&ctx);
+        if !report.installed {
+            return;
+        }
+        let p = for_mode(ThemeMode::Light);
+
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0))),
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(ppp),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.label(typography::hero_title(ui.ctx(), "铸星协议 · Minecraft 1.21.4", &p));
+                ui.label(typography::card_title(ui.ctx(), "实例卡片 · Fabric 0.16.9", &p));
+                ui.label(typography::aux(ui.ctx(), "最近运行 2026-12-25 · 4096 MiB", &p));
+            });
+            out.textures_delta.clear();
+
+            // 真实 Galley 校验：先在锁外构造 LayoutJob，再进入 fonts_mut 排版，避免 egui Context RwLock 重入。
+            let body_job = TextToken::Body.layout_job(
+                &ctx,
+                "星轨启动器 Minecraft 1.21.4 Fabric 混合排版基线校验\n第二行正文 2026 稳定行高测试",
+                p.text,
+                500.0,
+            );
+            let expected_lh = TextToken::Body.line_height_for_dpi(ppp);
+            let tab_job_0 = TextToken::TabularNumeric.elided_job(&ctx, "0000.00", p.text, 200.0);
+            let tab_job_1 = TextToken::TabularNumeric.elided_job(&ctx, "1111.11", p.text, 200.0);
+
+            ctx.fonts_mut(|fonts| {
+                let galley = fonts.layout_job(body_job);
+                assert_eq!(galley.rows.len(), 2);
+                assert!(galley.rect.width() > 0.0 && galley.rect.height() > 0.0);
+
+                let row_delta = galley.rows[1].pos.y - galley.rows[0].pos.y;
+                assert!(
+                    (row_delta - expected_lh).abs() <= (1.0 / ppp) + 0.05,
+                    "DPI {ppp}x 下行高应与令牌一致: actual={row_delta}, expected={expected_lh}"
+                );
+
+                // 同行内汉字与拉丁/数字字符必须严格落在同一条基线上。
+                let row0 = &galley.rows[0].row;
+                let cjk_glyph = row0.glyphs.iter().find(|g| g.chr == '星').unwrap();
+                let latin_glyph = row0.glyphs.iter().find(|g| g.chr == 'M').unwrap();
+                let digit_glyph = row0.glyphs.iter().find(|g| g.chr == '1').unwrap();
+                assert_eq!(cjk_glyph.pos.y, latin_glyph.pos.y, "中英文基线必须一致");
+                assert_eq!(latin_glyph.pos.y, digit_glyph.pos.y, "英文与数字基线必须一致");
+
+                // TabularNumeric（等宽族）下不同数字序列宽度完全一致，避免进度/速率抖动。
+                if report.mono_regular.is_some() {
+                    let w0 = fonts.layout_job(tab_job_0).rect.width();
+                    let w1 = fonts.layout_job(tab_job_1).rect.width();
+                    assert!(
+                        (w0 - w1).abs() <= 0.5,
+                        "TabularNumeric 数字列宽应保持一致: w0={w0}, w1={w1}"
+                    );
+                }
+            });
+        }
+
+        // Compare the actual mixed stack against the exact registered Inter face at
+        // the same DPI. A fixed width gap versus MiSans is not a reliable face test.
+        if report.has_preferred_latin() && report.cjk_regular.is_some() {
+            let mut defs = ctx.fonts(|f| f.definitions().clone());
+            let stack = defs.families[&FontFamily::Proportional].clone();
+            assert!(stack[0].contains(&report.latin_regular.as_ref().unwrap().file_name));
+            let only = FontFamily::Name(std::sync::Arc::from("test-inter-only"));
+            defs.families.insert(only.clone(), vec![stack[0].clone()]);
+            ctx.set_fonts(defs);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+            out.textures_delta.clear();
+            let actual = TextToken::Body.elided_job(&ctx, "1111111111 Minecraft 4096", p.text, 400.0);
+            let mut expected = actual.clone();
+            for section in &mut expected.sections { section.format.font_id.family = only.clone(); }
+            ctx.fonts_mut(|f| {
+                let a = f.layout_job(actual);
+                let b = f.layout_job(expected);
+                assert!((a.rect.width() - b.rect.width()).abs() <= 0.1,
+                    "Inter 首选栈与独立 Inter 的字形宽度必须一致");
+                assert_eq!(a.rows[0].row.glyphs.len(), b.rows[0].row.glyphs.len());
+                for (ga, gb) in a.rows[0].row.glyphs.iter().zip(b.rows[0].row.glyphs.iter()) {
+                    assert!((ga.pos.x - gb.pos.x).abs() <= 0.1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn multi_context_and_headless_never_panic_on_missing_named_families() {
+        let installed_ctx = egui::Context::default();
+        let _ = install_system_font(&installed_ctx);
+
+        // 裸 Context 从未安装字体，绝不可返回未注册命名族或 panic。
+        let bare_ctx = egui::Context::default();
+        assert_eq!(fonts::family_for(&bare_ctx, FontWeight::Regular), FontFamily::Proportional);
+        assert_eq!(fonts::family_for(&bare_ctx, FontWeight::Medium), FontFamily::Proportional);
+        assert_eq!(fonts::family_for(&bare_ctx, FontWeight::SemiBold), FontFamily::Proportional);
+        assert_eq!(fonts::bold_family_for(&bare_ctx), FontFamily::Proportional);
+
+        // 空目录隔离安装，不应污染全局状态也不得 panic。
+        let empty_ctx = egui::Context::default();
+        let empty_report = fonts::install_fonts_from_dirs(&empty_ctx, &[]);
+        assert!(!empty_report.installed);
+        assert_eq!(fonts::family_for(&empty_ctx, FontWeight::SemiBold), FontFamily::Proportional);
+
+        let p = for_mode(ThemeMode::Dark);
+        for c in [&installed_ctx, &bare_ctx, &empty_ctx] {
+            apply_visuals(c, ThemeMode::Dark, &AppearanceSettings::default());
+            let mut out = c.run_ui(egui::RawInput::default(), |ui| {
+                for token in TextToken::ALL {
+                    ui.label(token.rich_text_toned(ui.ctx(), "星轨 StarTrail 1.21.4", &p, TextTone::Primary));
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn opentype_metadata_discovery_priority_weights_and_security_bounds() {
+        // 1. 损坏、截断、超小字节必须安全忽略且不 panic。
+        assert!(fonts::inspect_font_bytes(&[]).is_empty());
+        assert!(fonts::inspect_font_bytes(b"not a font file at all").is_empty());
+        assert!(fonts::inspect_font_bytes(b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff").is_empty());
+
+        // 2. 合成 TTC：将 SC 放在非默认 face_index=3，验证按真实元数据精确定位 SC，绝不误选 JP/TC/Mono。
+        let ttc = build_synthetic_ttc(&[
+            ("Noto Sans CJK JP", "Regular", "NotoSansCJKjp-Regular", 400),
+            ("Noto Sans CJK TC", "Regular", "NotoSansCJKtc-Regular", 400),
+            ("Noto Sans Mono CJK SC", "Regular", "NotoSansMonoCJKsc-Regular", 400),
+            ("Noto Sans CJK SC", "Regular", "NotoSansCJKsc-Regular", 400),
+        ]);
+        let parsed_ttc = fonts::inspect_font_bytes(&ttc);
+        assert_eq!(parsed_ttc.len(), 4);
+        assert_eq!(parsed_ttc[3].family_name, "Noto Sans CJK SC");
+
+        let root = std::env::temp_dir().join(format!(
+            "startrail-font-discovery-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let user_dir = root.join("user_fonts");
+        let sys_dir = root.join("sys_fonts");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+
+        // 放入非字体文件、过小文件与损坏文件，验证严格过滤。
+        std::fs::write(user_dir.join("notes.txt"), vec![b'a'; 4096]).unwrap();
+        std::fs::write(user_dir.join("Inter.woff2"), vec![0u8; 4096]).unwrap();
+        std::fs::write(user_dir.join("tiny.ttf"), vec![0u8; 128]).unwrap();
+        std::fs::write(user_dir.join("corrupt.ttf"), vec![0xDE; 4096]).unwrap();
+        assert!(!fonts::is_allowed_font_extension(&user_dir.join("notes.txt")));
+        assert!(!fonts::is_allowed_font_extension(&user_dir.join("Inter.woff2")));
+        assert!(fonts::is_allowed_font_extension(&user_dir.join("Inter.ttf")));
+
+        // 场景 A：系统目录有 NotoSansCJK (SC 在 index=3) + InterVariable (wght 100..900) + Inter Bold 700 + Inter Italic；
+        // 用户目录有静态 Inter Regular (400) + 静态 HarmonyOS Sans SC Regular (400) & Medium (500) + Bold (700)。
+        std::fs::write(sys_dir.join("NotoSansCJK-Regular.ttc"), &ttc).unwrap();
+        std::fs::write(
+            sys_dir.join("InterVariable.ttf"),
+            build_synthetic_sfnt("Inter", "Regular", "InterVariable", 400, 5, false, Some((100.0, 400.0, 900.0)), true),
+        ).unwrap();
+        std::fs::write(
+            sys_dir.join("Inter-Italic.ttf"),
+            build_synthetic_sfnt("Inter", "Italic", "Inter-Italic", 400, 5, true, None, true),
+        ).unwrap();
+        std::fs::write(
+            sys_dir.join("Inter-Bold.ttf"),
+            build_synthetic_sfnt("Inter", "Bold", "Inter-Bold", 700, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("Inter-Regular.ttf"),
+            build_synthetic_sfnt("Inter", "Regular", "Inter-Regular", 400, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("HarmonyOS_Sans_SC_Regular.ttf"),
+            build_synthetic_sfnt("HarmonyOS Sans SC", "Regular", "HarmonyOS_Sans_SC_Regular", 400, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("HarmonyOS_Sans_SC_Medium.ttf"),
+            build_synthetic_sfnt("HarmonyOS Sans SC", "Medium", "HarmonyOS_Sans_SC_Medium", 500, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("HarmonyOS_Sans_SC_Bold.ttf"),
+            build_synthetic_sfnt("HarmonyOS Sans SC", "Bold", "HarmonyOS_Sans_SC_Bold", 700, 5, false, None, true),
+        ).unwrap();
+
+        let dirs = vec![
+            FontSearchDir { path: user_dir.clone(), user_local: true, inspect_all_font_files: true },
+            FontSearchDir { path: sys_dir.clone(), user_local: false, inspect_all_font_files: false },
+        ];
+        let ctx = egui::Context::default();
+        let report = fonts::install_fonts_from_dirs(&ctx, &dirs);
+        assert!(report.installed);
+        assert!(report.has_preferred_latin());
+        assert!(report.has_preferred_cjk());
+
+        // 场景 A：Inter 400 应优先选中静态 Inter-Regular.ttf；500/600 应通过 InterVariable 的真实 wght 轴解析（绝不用 700 Bold）。
+        let lr = report.latin_regular.as_ref().unwrap();
+        let lm = report.latin_medium.as_ref().unwrap();
+        let ls = report.latin_semibold.as_ref().unwrap();
+        assert_eq!(lr.file_name, "Inter-Regular.ttf");
+        assert_eq!(lr.resolution, WeightResolution::ExactStatic);
+        assert_eq!(lm.file_name, "InterVariable.ttf");
+        assert_eq!(lm.resolution, WeightResolution::VariableAxis(500));
+        assert_eq!(ls.file_name, "InterVariable.ttf");
+        assert_eq!(ls.resolution, WeightResolution::VariableAxis(600));
+        assert!(report.has_genuine_weight(FontScript::Latin, FontWeight::Medium));
+        assert!(report.has_genuine_weight(FontScript::Latin, FontWeight::SemiBold));
+        assert!(report.has_genuine_weight(FontScript::Cjk, FontWeight::Medium));
+        assert!(!report.has_genuine_weight(FontScript::Cjk, FontWeight::SemiBold));
+
+        // HarmonyOS Sans SC 400/500 命中静态文件，缺 600 时优雅降级到同族真实 500 Medium（绝不用 700 Bold）。
+        let cr = report.cjk_regular.as_ref().unwrap();
+        let cm = report.cjk_medium.as_ref().unwrap();
+        let cs = report.cjk_semibold.as_ref().unwrap();
+        assert_eq!(cr.family_name, "HarmonyOS Sans SC");
+        assert_eq!(cr.resolution, WeightResolution::ExactStatic);
+        assert_eq!(cm.resolution, WeightResolution::ExactStatic);
+        assert_eq!(cm.weight_class, 500);
+        assert_eq!(cs.resolution, WeightResolution::FallbackMedium);
+        assert_eq!(cs.weight_class, 500);
+
+        // 场景 B：再放入 MiSans 静态 400/500/600，验证 MiSans 400/500/600 全部精准静态命中且排除 MiSans TC/L3。
+        std::fs::write(
+            user_dir.join("MiSans-Regular.ttf"),
+            build_synthetic_sfnt("MiSans", "Regular", "MiSans-Regular", 400, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("MiSans-Medium.ttf"),
+            build_synthetic_sfnt("MiSans", "Medium", "MiSans-Medium", 500, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("MiSans-Semibold.ttf"),
+            build_synthetic_sfnt("MiSans", "Semibold", "MiSans-Semibold", 600, 5, false, None, true),
+        ).unwrap();
+        std::fs::write(
+            user_dir.join("MiSansTC-Regular.ttf"),
+            build_synthetic_sfnt("MiSans TC", "Regular", "MiSansTC-Regular", 400, 5, false, None, true),
+        ).unwrap();
+        let ctx2 = egui::Context::default();
+        let report2 = fonts::install_fonts_from_dirs(&ctx2, &dirs);
+        assert_eq!(report2.cjk_regular.as_ref().unwrap().family_name, "MiSans");
+        assert_eq!(report2.cjk_regular.as_ref().unwrap().resolution, WeightResolution::ExactStatic);
+        assert_eq!(report2.cjk_medium.as_ref().unwrap().resolution, WeightResolution::ExactStatic);
+        assert_eq!(report2.cjk_semibold.as_ref().unwrap().resolution, WeightResolution::ExactStatic);
+
+        // 场景 C：仅保留系统目录（移走 InterVariable 与用户目录），验证缺失 500/600 时全部优雅降级到 Regular，
+        // 且合成 TTC 的 SC index=3 正确命中。
+        let _ = std::fs::remove_file(sys_dir.join("InterVariable.ttf"));
+        std::fs::write(
+            sys_dir.join("Inter-Regular.ttf"),
+            build_synthetic_sfnt("Inter", "Regular", "Inter-Regular", 400, 5, false, None, true),
+        ).unwrap();
+        let ctx3 = egui::Context::default();
+        let report3 = fonts::install_fonts_from_dirs(
+            &ctx3,
+            &[FontSearchDir { path: sys_dir.clone(), user_local: false, inspect_all_font_files: false }],
+        );
+        assert!(!report3.has_preferred_cjk());
+        assert_eq!(report3.cjk_regular.as_ref().unwrap().face_index, 3);
+        assert_eq!(report3.cjk_medium.as_ref().unwrap().resolution, WeightResolution::FallbackRegular);
+        assert_eq!(report3.cjk_semibold.as_ref().unwrap().resolution, WeightResolution::FallbackRegular);
+        assert_eq!(report3.latin_medium.as_ref().unwrap().resolution, WeightResolution::FallbackRegular);
+        assert_eq!(report3.latin_semibold.as_ref().unwrap().resolution, WeightResolution::FallbackRegular);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn autospace_cjk_latin_inserts_thin_space_only_at_boundaries() {
+        let already = typography::autospace_cjk_latin("星轨 StarTrail 1.21.4");
+        assert!(matches!(already, std::borrow::Cow::Borrowed(_)));
+        let spaced = typography::autospace_cjk_latin("已安装12个Fabric模组");
+        assert_eq!(spaced, "已安装\u{2009}12\u{2009}个\u{2009}Fabric\u{2009}模组");
     }
 }

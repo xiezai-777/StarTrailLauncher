@@ -1,11 +1,12 @@
 //! 运行日志与进程状态视图：进程实时卡片 + 嵌入式深色/高对比终端日志流。
 
+use super::theme::typography::TextToken;
 use super::helpers::format_time_ms;
 use super::icons::{self, Icon};
 use super::widgets::{self, BannerLevel};
 use super::worker::RequestKind;
 use super::StarTrailApp;
-use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
+use egui::{CornerRadius, Frame, Margin, Stroke, Ui};
 
 #[derive(Default)]
 pub struct LogsUi {
@@ -59,7 +60,7 @@ impl StarTrailApp {
                                     .find(|i| i.id == proc.instance_id)
                                     .map(|i| i.name.clone())
                                     .unwrap_or_else(|| proc.instance_id.clone());
-                                ui.label(RichText::new(name).size(14.0).strong().color(p.text));
+                                ui.label(TextToken::BodyStrong.rich_text_static(name).color(p.text));
                                 if !proc.running {
                                     widgets::badge(ui, &p, "已退出", None);
                                 }
@@ -166,22 +167,15 @@ impl StarTrailApp {
                                     };
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            RichText::new(format_time_ms(e.timestamp))
-                                                .monospace()
-                                                .size(11.0)
+                                            TextToken::Code.rich_text_static(format_time_ms(e.timestamp))
                                                 .color(p.faint),
                                         );
                                         ui.label(
-                                            RichText::new(format!("[{}]", e.source))
-                                                .monospace()
-                                                .size(11.0)
-                                                .strong()
+                                            TextToken::Code.rich_text_static(format!("[{}]", e.source))
                                                 .color(lvl_color),
                                         );
                                         ui.label(
-                                            RichText::new(&e.text)
-                                                .monospace()
-                                                .size(11.8)
+                                            TextToken::Code.rich_text_static(&e.text)
                                                 .color(text_color),
                                         );
                                     });

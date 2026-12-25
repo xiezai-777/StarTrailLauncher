@@ -2,10 +2,11 @@
 //! 不使用 Unicode 符号、图标字体或外部资源；坐标归一化至 0..1，保证 12..36 px 锐利可读。
 
 use crate::ui::theme::{self, Palette};
+use crate::ui::theme::typography::TextToken;
 use egui::epaint::PathShape;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Role, Sense, Shape, Stroke,
-    StrokeKind, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
+    StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use startrail_core::model::LoaderType;
 use std::sync::Arc;
@@ -83,7 +84,7 @@ struct G {
 impl G {
     fn new(painter: &Painter, rect: Rect, color: Color32) -> Self {
         let side = rect.width().min(rect.height()).max(1.0);
-        let sw = (side * 0.082).clamp(1.4, 2.2);
+        let sw = (side * 0.081).clamp(1.35, 2.0);
         let origin = pos2(rect.center().x - side * 0.5, rect.center().y - side * 0.5);
         Self {
             painter: painter.clone(),
@@ -384,12 +385,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Cube => iso_cube(&g),
         Icon::Fabric => {
             // 原创几何编织卷轴纹章
-            g.polygon(&[(0.24, 0.18), (0.78, 0.18), (0.72, 0.74), (0.18, 0.74)], color.gamma_multiply(0.28));
-            g.path(&[(0.24, 0.18), (0.78, 0.18), (0.72, 0.74), (0.18, 0.74)], true);
-            g.line((0.34, 0.34), (0.66, 0.34));
-            g.line((0.31, 0.50), (0.63, 0.50));
-            g.line((0.46, 0.22), (0.41, 0.70));
-            g.path(&[(0.18, 0.74), (0.26, 0.84), (0.80, 0.84), (0.72, 0.74)], false);
+            g.polygon(&[(0.24, 0.16), (0.80, 0.16), (0.72, 0.76), (0.16, 0.76)], color.gamma_multiply(0.18));
+            g.path(&[(0.24, 0.16), (0.80, 0.16), (0.72, 0.76), (0.16, 0.76)], true);
+            g.line((0.30, 0.36), (0.70, 0.36));
+            g.line((0.28, 0.56), (0.68, 0.56));
+            g.line((0.49, 0.24), (0.44, 0.68));
+            g.path(&[(0.16, 0.76), (0.26, 0.86), (0.80, 0.86), (0.72, 0.76)], false);
         }
         Icon::Anvil => {
             // 原创几何锻砧纹章
@@ -467,6 +468,20 @@ pub fn loader_color(loader: LoaderType, p: &Palette) -> Color32 {
     }
 }
 
+/// 低饱和度插画色：区分加载器主题而不把高对比文字色铺满封面。
+pub fn loader_art_tint(loader: LoaderType, p: &Palette) -> Color32 {
+    match (loader, p.is_dark) {
+        (LoaderType::Vanilla, true) => theme::rgb(0x77,0xa8,0x95),
+        (LoaderType::Vanilla, false) => theme::rgb(0x98,0xbb,0xaa),
+        (LoaderType::Fabric, true) => theme::rgb(0xb3,0xa1,0x81),
+        (LoaderType::Fabric, false) => theme::rgb(0xcd,0xb6,0x90),
+        (LoaderType::Forge, true) => theme::rgb(0x88,0xa3,0xc4),
+        (LoaderType::Forge, false) => theme::rgb(0xa0,0xb3,0xd0),
+        (LoaderType::NeoForge, true) => theme::rgb(0xc0,0x91,0x7e),
+        (LoaderType::NeoForge, false) => theme::rgb(0xd1,0xa3,0x92),
+    }
+}
+
 /// 绘制实例/版本的加载器身份图形徽章（无外框柔和色调底卡 + 专属几何纹章）。
 pub fn loader_emblem(
     painter: &Painter,
@@ -479,11 +494,11 @@ pub fn loader_emblem(
         return;
     }
     let tint = custom_accent.unwrap_or_else(|| loader_color(loader, p));
-    let bg = theme::blend(p.surface_alt, tint, if p.is_dark { 0.16 } else { 0.11 });
+    let bg = theme::blend(p.surface, loader_art_tint(loader, p), if p.is_dark { 0.21 } else { 0.22 });
     let fg = theme::readable_on(bg, tint);
     let r = CornerRadius::same((p.radius.clamp(4.0, 12.0) * 0.8).round() as u8);
     painter.rect_filled(rect, r, bg);
-    paint(painter, rect.shrink(rect.width().min(rect.height()) * 0.22), loader_icon(loader), fg);
+    paint(painter, rect.shrink(rect.width().min(rect.height()) * 0.13), loader_icon(loader), fg);
 }
 
 /// Allocates `size` x `size` and paints the icon; returns the Response.
@@ -502,9 +517,9 @@ pub fn quiet_button(
     enabled: bool,
 ) -> bool {
     let icon_size = 14.0_f32;
-    let gap = if label.is_empty() { 0.0 } else { 6.0 };
-    let pad = vec2(if label.is_empty() { 6.0 } else { 8.0 }, 5.0);
-    let font_id = egui::FontId::proportional(theme::fonts::BUTTON_SIZE - 0.5);
+    let gap = if label.is_empty() { 0.0 } else { 5.5 };
+    let pad = vec2(if label.is_empty() { 6.0 } else { 6.5 }, 5.0);
+    let font_id = TextToken::Button.font_id(ui.ctx());
     let text_w = if label.is_empty() {
         0.0
     } else {
@@ -601,15 +616,7 @@ fn button_sized(
 ) -> bool {
     let gap = if label.is_empty() { 0.0 } else { 6.0 };
     let pad = compact_pad.unwrap_or_else(|| ui.style().spacing.button_padding);
-    let base_font = TextStyle::Button.resolve(ui.style());
-    let font_id = egui::FontId {
-        size: if compact_pad.is_some() { base_font.size * 0.94 } else { base_font.size },
-        family: if primary {
-            theme::fonts::bold_family_for(ui.ctx())
-        } else {
-            base_font.family
-        },
-    };
+    let font_id = TextToken::Button.font_id(ui.ctx());
     let text_w = if label.is_empty() {
         0.0
     } else {
