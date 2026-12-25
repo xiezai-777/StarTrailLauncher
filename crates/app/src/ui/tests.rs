@@ -1,0 +1,598 @@
+//! UI 层独立单测：仅使用 mock/core 契约，不访问真实第三方账号或网络。
+
+use super::platform::{safe_local_dir, valid_https_url};
+use super::theme::{load_system_font, system_font_candidates, Palette};
+use super::widgets::BannerLevel;
+use super::worker::{Payload, RequestKind, Worker};
+use super::{Page, StarTrailApp};
+use egui::Context;
+use startrail_core::config::{default_data_dir, InstanceCreate, Store};
+use startrail_core::contracts::mock_service;
+use startrail_core::error::{CoreError, Result};
+use startrail_core::model::{TaskKind, ThemeMode};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn render(ctx: &Context, app: &mut StarTrailApp) {
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+    out.textures_delta.clear();
+}
+
+fn temp_store(name: &str) -> (std::path::PathBuf, Arc<Store>) {
+    let root = std::env::temp_dir().join(format!("startrail-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = Arc::new(Store::open(&root).unwrap());
+    (root, store)
+}
+
+#[test]
+fn theme_and_system_font_candidates() {
+    assert_eq!(Palette::for_mode(ThemeMode::Dark).bg, Palette::for_mode(ThemeMode::Dark).bg);
+    assert_ne!(Palette::for_mode(ThemeMode::Dark).bg, Palette::for_mode(ThemeMode::Light).bg);
+    assert!(!system_font_candidates().is_empty());
+    // 允许本机无候选系统字体（优雅降级），但不得崩溃或返回假数据。
+    if let Some((name, bytes)) = load_system_font() {
+        assert!(bytes.len() > 1024);
+        assert!(!name.is_empty());
+    }
+}
+
+#[test]
+fn platform_url_and_local_dir_guards() {
+    assert!(valid_https_url("https://login.microsoftonline.com/device"));
+    assert!(!valid_https_url("http://login.microsoftonline.com/device"));
+    assert!(!valid_https_url("https://example.com/a b"));
+    assert!(!valid_https_url("javascript:alert(1)"));
+
+    let (root, store) = temp_store("platform");
+    let p = store.paths();
+    assert!(safe_local_dir(p.root(), p.root()).is_ok());
+    assert!(safe_local_dir(p.root(), std::path::Path::new("/")).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = default_data_dir();
+}
+
+#[test]
+fn worker_single_flight_and_stale_results() {
+    let ctx = Context::default();
+    let closing = Arc::new(AtomicBool::new(false));
+    let mut worker = Worker::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let first = worker.start(RequestKind::CfSearch, &ctx, &closing, move || {
+        c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(Payload::CfSearch(Vec::new()))
+    });
+    assert!(first.is_some());
+    assert!(worker.start(RequestKind::CfSearch, &ctx, &closing, || {
+        Ok(Payload::CfSearch(Vec::new()))
+    }).is_none());
+    let first = first.unwrap();
+    for _ in 0..100 {
+        if !worker.drain().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 模拟过期结果：把 busy 的 seq 换成新请求，旧事件必须被丢弃。
+    worker.busy.insert(RequestKind::CfSearch, first + 99);
+    worker.tx.send(super::worker::UiEvent {
+        seq: first,
+        kind: Some(RequestKind::CfSearch),
+        payload: Ok(Payload::CfSearch(Vec::new())),
+    }).unwrap();
+    assert!(worker.drain().is_empty());
+
+    closing.store(true, Ordering::SeqCst);
+    assert!(worker.start(RequestKind::CfSearch, &ctx, &closing, || Ok(Payload::Unit("x".into()))).is_none());
+}
+
+#[test]
+fn app_boots_draws_and_uses_real_store_contract() {
+    let (root, store) = temp_store("boot");
+    let inst = store.create_instance(InstanceCreate {
+        name: "真实实例".into(),
+        version_id: "1.21.4".into(),
+        ..Default::default()
+    }).unwrap();
+    let svc = Arc::new(mock_service(store.clone()));
+    let ctx = Context::default();
+    let mut app = StarTrailApp::from_ctx(&ctx, svc.clone());
+
+    for _ in 0..200 {
+        app.tick(&ctx);
+        if app.instances.len() == 1 && !app.worker.busy.values().any(|_| true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.instances.len(), 1);
+    assert_eq!(app.selected_instance.as_deref(), Some(inst.id.as_str()));
+
+    for page in Page::ALL {
+        app.page = page;
+        render(&ctx, &mut app);
+    }
+    // 打开所有对话框也不应 panic，且明确显示 provider 的真实不支持错误。
+    app.dialogs.open_instance_editor(Some(&inst));
+    render(&ctx, &mut app);
+    app.dialogs.instance_editor = None;
+    app.dialogs.ms_login = true;
+    render(&ctx, &mut app);
+
+    // CF 占位符拒绝由 Store/ModProvider 契约真实返回错误，不伪造请求。
+    assert!(svc.mods.set_cf_key(startrail_core::constants::PLACEHOLDER_CF_KEY).is_err());
+    assert!(!svc.auth.status().signed_in);
+
+    app.tick(&ctx);
+    assert!(!app.toasts.is_empty() || app.auth.message.is_empty());
+    let _ = BannerLevel::Info;
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn task_manager_listener_updates_ui_and_honors_cancel() {
+    let (root, store) = temp_store("tasks");
+    let svc = Arc::new(mock_service(store.clone()));
+    let ctx = Context::default();
+    let mut app = StarTrailApp::from_ctx(&ctx, svc.clone());
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    let task = svc.tasks.create(TaskKind::Mod, "测试任务", None, Arc::new(move |_ctx| {
+        while !f.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }));
+    for _ in 0..100 {
+        app.tick(&ctx);
+        if app.tasks.iter().any(|t| t.id == task.id) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.tasks.iter().any(|t| t.id == task.id));
+    assert!(svc.tasks.cancel(&task.id));
+    flag.store(true, Ordering::Relaxed);
+    for _ in 0..100 {
+        app.tick(&ctx);
+        if app.tasks.iter().any(|t| t.id == task.id && t.status == startrail_core::model::TaskStatus::Cancelled) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.tasks.iter().any(|t| t.id == task.id && t.status == startrail_core::model::TaskStatus::Cancelled));
+    assert_eq!(svc.tasks.cancel(&task.id), false); // core 拒绝重复取消
+    assert!(matches!(svc.mods.cf_search(&Default::default()), Err(CoreError::Unsupported(_))));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---- 本轮新接口的 mock provider + 临时 fixture（不访问真实账号/API key/网络） ----
+
+use super::helpers::{json_str, json_u64, modrinth_version_compatible};
+use super::worker::UiEvent;
+use serde_json::{json, Value};
+use startrail_core::contracts::{AppService, MockModProvider, ModProvider};
+use startrail_core::model::{
+    CFFile, CFKeyStatus, CFMod, LocalMod, ModpackMeta, ModrinthVersion, MrpackPickSummary,
+    RequiredFile, SearchQuery, TaskInfo, TaskStatus,
+};
+use startrail_core::model::Page as CorePage;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Clone)]
+struct FixtureCfg {
+    key_configured: bool,
+    mr_search: std::result::Result<CorePage<Value>, String>,
+    mr_versions: Vec<ModrinthVersion>,
+    cf_file: std::result::Result<CFFile, String>,
+    cf_url: std::result::Result<String, String>,
+    zip_meta: ModpackMeta,
+    import_result: std::result::Result<TaskInfo, String>,
+}
+
+impl Default for FixtureCfg {
+    fn default() -> Self {
+        Self {
+            key_configured: true,
+            mr_search: Ok(CorePage::default()),
+            mr_versions: Vec::new(),
+            cf_file: Ok(CFFile::default()),
+            cf_url: Ok(String::new()),
+            zip_meta: ModpackMeta::default(),
+            import_result: Ok(TaskInfo::default()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FixtureCalls {
+    mr_queries: Vec<SearchQuery>,
+    mr_projects: Vec<String>,
+    cf_get_file: Vec<(u64, u64)>,
+    cf_download_url: Vec<(u64, u64)>,
+    downloads: Vec<(String, String, Option<String>, Option<u64>, Option<String>)>,
+    zip_previews: Vec<PathBuf>,
+    zip_imports: Vec<(PathBuf, Option<String>)>,
+}
+
+struct FixtureModProvider {
+    cfg: Arc<Mutex<FixtureCfg>>,
+    calls: Arc<Mutex<FixtureCalls>>,
+}
+
+impl ModProvider for FixtureModProvider {
+    fn cf_key_status(&self) -> CFKeyStatus {
+        CFKeyStatus { configured: self.cfg.lock().unwrap().key_configured, ..Default::default() }
+    }
+    fn set_cf_key(&self, _key: &str) -> Result<CFKeyStatus> {
+        Err(AppService::unsupported("fixture set_cf_key"))
+    }
+    fn clear_cf_key(&self) -> Result<CFKeyStatus> { Ok(CFKeyStatus::default()) }
+    fn cf_search(&self, _query: &SearchQuery) -> Result<Vec<CFMod>> { Ok(Vec::new()) }
+    fn cf_get_files(&self, _mod_id: u64, _game_version: Option<&str>) -> Result<Vec<CFFile>> {
+        Ok(Vec::new())
+    }
+    fn modrinth_versions(&self, project_id: &str) -> Result<Vec<ModrinthVersion>> {
+        self.calls.lock().unwrap().mr_projects.push(project_id.to_owned());
+        Ok(self.cfg.lock().unwrap().mr_versions.clone())
+    }
+    fn list_mods(&self, _store: &Store, _instance_id: &str) -> Result<Vec<LocalMod>> {
+        Ok(Vec::new())
+    }
+    fn toggle_mod(&self, _s: &Store, _id: &str, _f: &str, _e: bool) -> Result<()> {
+        Err(AppService::unsupported("fixture toggle_mod"))
+    }
+    fn delete_mod(&self, _s: &Store, _id: &str, _f: &str) -> Result<()> {
+        Err(AppService::unsupported("fixture delete_mod"))
+    }
+    fn download_file(
+        &self,
+        _store: &Store,
+        url: &str,
+        file_name: &str,
+        sha1: Option<&str>,
+        size: Option<u64>,
+        instance_id: Option<&str>,
+    ) -> Result<TaskInfo> {
+        self.calls.lock().unwrap().downloads.push((
+            url.to_owned(), file_name.to_owned(), sha1.map(str::to_owned), size,
+            instance_id.map(str::to_owned),
+        ));
+        Ok(TaskInfo {
+            id: "fixture-download-task".into(),
+            kind: TaskKind::Mod,
+            title: format!("下载 {file_name}"),
+            status: TaskStatus::Queued,
+            ..Default::default()
+        })
+    }
+    fn pick_modpack_zip(&self, path: PathBuf) -> Result<ModpackMeta> {
+        self.calls.lock().unwrap().zip_previews.push(path);
+        Ok(self.cfg.lock().unwrap().zip_meta.clone())
+    }
+    fn pick_mrpack(&self, _path: PathBuf) -> Result<MrpackPickSummary> {
+        Err(AppService::unsupported("fixture pick_mrpack"))
+    }
+    fn import_mrpack(&self, _token: &str, _selected: Vec<String>) -> Result<TaskInfo> {
+        Err(AppService::unsupported("fixture import_mrpack"))
+    }
+    fn modrinth_search(&self, query: &SearchQuery) -> Result<CorePage<Value>> {
+        self.calls.lock().unwrap().mr_queries.push(query.clone());
+        self.cfg.lock().unwrap().mr_search.clone().map_err(CoreError::Http)
+    }
+    fn cf_get_file(&self, mod_id: u64, file_id: u64) -> Result<CFFile> {
+        self.calls.lock().unwrap().cf_get_file.push((mod_id, file_id));
+        self.cfg.lock().unwrap().cf_file.clone().map_err(CoreError::Http)
+    }
+    fn cf_download_url(&self, mod_id: u64, file_id: u64) -> Result<String> {
+        self.calls.lock().unwrap().cf_download_url.push((mod_id, file_id));
+        self.cfg.lock().unwrap().cf_url.clone().map_err(CoreError::Http)
+    }
+    fn import_cf_zip(&self, path: PathBuf, instance_name: Option<String>) -> Result<TaskInfo> {
+        self.calls.lock().unwrap().zip_imports.push((path, instance_name));
+        self.cfg.lock().unwrap().import_result.clone().map_err(CoreError::Http)
+    }
+}
+
+fn fixture_app(
+    store: Arc<Store>,
+    cfg: FixtureCfg,
+) -> (Context, StarTrailApp, Arc<Mutex<FixtureCfg>>, Arc<Mutex<FixtureCalls>>) {
+    let cfg = Arc::new(Mutex::new(cfg));
+    let calls = Arc::new(Mutex::new(FixtureCalls::default()));
+    let provider = FixtureModProvider { cfg: cfg.clone(), calls: calls.clone() };
+    let base = mock_service(store.clone());
+    let svc = Arc::new(AppService::new(
+        base.store.clone(), base.tasks.clone(), base.http.clone(),
+        base.manifests.clone(), base.auth.clone(), base.java.clone(),
+        base.loaders.clone(), base.launcher.clone(), Arc::new(provider),
+    ));
+    let ctx = Context::default();
+    let mut app = StarTrailApp::from_ctx(&ctx, svc);
+    wait_until(&ctx, &mut app, |a| !a.worker.busy.values().any(|_| true));
+    (ctx, app, cfg, calls)
+}
+
+fn wait_until(ctx: &Context, app: &mut StarTrailApp, cond: impl Fn(&StarTrailApp) -> bool) {
+    for _ in 0..300 {
+        app.tick(ctx);
+        if cond(app) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(cond(app), "后台结果等待超时");
+}
+
+#[test]
+fn new_contract_defaults_report_unsupported_for_old_mocks() {
+    let (_root, store) = temp_store("contract-defaults");
+    let svc = mock_service(store);
+    assert!(matches!(svc.mods.modrinth_search(&Default::default()), Err(CoreError::Unsupported(_))));
+    assert!(matches!(svc.mods.cf_get_file(1, 2), Err(CoreError::Unsupported(_))));
+    assert!(matches!(svc.mods.cf_download_url(1, 2), Err(CoreError::Unsupported(_))));
+    assert!(matches!(svc.mods.import_cf_zip(PathBuf::from("x.zip"), None), Err(CoreError::Unsupported(_))));
+    // MockModProvider 本身也仍可直接构造与编译。
+    let _ = MockModProvider;
+    std::fs::remove_dir_all(&_root).unwrap();
+}
+
+#[test]
+fn modrinth_search_query_hits_selection_and_compat_versions() {
+    let (root, store) = temp_store("mr-search");
+    let cfg = FixtureCfg {
+        mr_search: Ok(CorePage {
+            items: vec![
+                json!({"project_id": "jei", "title": "Just Enough Items",
+                       "description": "Item viewer", "author": "mezz", "downloads": 98765u64}),
+                json!({"slug": "sparse", "downloads": "12"}),
+            ],
+            total_items: 2,
+            page: 0,
+            page_size: 20,
+            total_pages: 1,
+        }),
+        mr_versions: vec![
+            ModrinthVersion {
+                id: "v1".into(), name: "Fabric 1.20.1".into(),
+                game_versions: vec!["1.20.1".into()], loaders: vec!["fabric".into()],
+                ..Default::default()
+            },
+            ModrinthVersion {
+                id: "v2".into(), name: "Forge 1.21.4".into(),
+                game_versions: vec!["1.21.4".into()], loaders: vec!["forge".into()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let (ctx, mut app, _cfg, calls) = fixture_app(store, cfg);
+    app.page = Page::Download;
+    app.download.mr_query = "jei".into();
+    app.download.mr_class = "mods".into();
+    app.download.mr_game_version = "1.20.1".into();
+    app.download.mr_loader = "fabric".into();
+    app.start_mr_search(&ctx);
+    wait_until(&ctx, &mut app, |a| a.download.mr_searched);
+    {
+        let calls = calls.lock().unwrap();
+        let q = calls.mr_queries.last().unwrap();
+        assert_eq!(q.source, "modrinth");
+        assert_eq!(q.text, "jei");
+        assert_eq!(q.class_id, Some(6));
+        assert_eq!(q.game_version.as_deref(), Some("1.20.1"));
+        assert_eq!(q.loader.as_deref(), Some("fabric"));
+        assert_eq!(q.sort.as_deref(), Some("downloads"));
+        assert_eq!((q.page, q.page_size), (0, 20));
+    }
+    assert_eq!(app.download.mr_search.items.len(), 2);
+    assert_eq!(super::helpers::modrinth_hit_title(&app.download.mr_search.items[0]), "Just Enough Items");
+    assert_eq!(json_str(&app.download.mr_search.items[0], "author"), "mezz");
+    assert_eq!(json_u64(&app.download.mr_search.items[0], "downloads"), 98765);
+    assert_eq!(json_str(&app.download.mr_search.items[1], "description"), "");
+    render(&ctx, &mut app);
+
+    app.select_mr_project(&ctx, "jei".into());
+    wait_until(&ctx, &mut app, |a| a.download.mr_versions.len() == 2);
+    assert_eq!(app.download.mr_project_id, "jei");
+    assert_eq!(calls.lock().unwrap().mr_projects.last().map(|s| s.as_str()), Some("jei"));
+    assert!(app.download.mr_compat_only);
+    let compatible: Vec<_> = app.download.mr_versions.iter()
+        .filter(|v| modrinth_version_compatible(v, "1.20.1", "fabric"))
+        .collect();
+    assert_eq!(compatible.len(), 1);
+    assert_eq!(compatible[0].id, "v1");
+    render(&ctx, &mut app);
+    app.download.mr_compat_only = false;
+    render(&ctx, &mut app);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn modrinth_search_error_and_stale_result_are_handled() {
+    let (root, store) = temp_store("mr-stale");
+    let (ctx, mut app, cfg, _calls) = fixture_app(store, FixtureCfg::default());
+    app.page = Page::Download;
+    app.start_mr_search(&ctx);
+    wait_until(&ctx, &mut app, |a| a.download.mr_searched);
+
+    // 过期结果即使被投递也不得覆盖当前状态。
+    app.download.mr_search_seq = Some(999);
+    app.worker.tx.send(UiEvent {
+        seq: 1,
+        kind: Some(RequestKind::ModrinthSearch),
+        payload: Ok(Payload::ModrinthSearch(CorePage {
+            items: vec![json!({"project_id": "stale"})],
+            ..Default::default()
+        })),
+    }).unwrap();
+    app.tick(&ctx);
+    assert_eq!(app.download.mr_search_seq, Some(999));
+    assert!(app.download.mr_search.items.is_empty());
+    app.download.mr_search_seq = None;
+
+    cfg.lock().unwrap().mr_search = Err("modrinth 503".into());
+    app.start_mr_search(&ctx);
+    wait_until(&ctx, &mut app, |a| a.download.mr_search_error.is_some());
+    assert!(app.download.mr_search_error.as_deref().unwrap().contains("503"));
+    render(&ctx, &mut app);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn cf_download_resolves_metadata_and_url_and_rejects_invalid() {
+    let (root, store) = temp_store("cf-download");
+    let inst = store.create_instance(InstanceCreate {
+        name: "下载目标".into(), version_id: "1.20.1".into(), ..Default::default()
+    }).unwrap();
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let valid_file = CFFile {
+        id: 777, mod_id: 42, file_name: "jei.jar".into(),
+        display_name: "JEI".into(), file_length: 4096, sha1: Some(sha1.into()),
+        ..Default::default()
+    };
+    let cfg = FixtureCfg {
+        cf_file: Ok(valid_file.clone()),
+        cf_url: Ok("https://media.forgecdn.net/files/1/2/jei.jar".into()),
+        ..Default::default()
+    };
+    let (ctx, mut app, cfg_lock, calls) = fixture_app(store, cfg);
+    app.page = Page::Download;
+    app.download.cf_target_instance = Some(inst.id.clone());
+    let mut detail = BTreeMap::new();
+    detail.insert("id".into(), json!(42u64));
+    detail.insert("name".into(), json!("JEI"));
+    app.download.cf_detail = Some(detail);
+    app.download.cf_files = vec![CFFile { id: 777, mod_id: 42, file_name: "jei.jar".into(), ..Default::default() }];
+
+    app.start_cf_download(&ctx, 42, 777);
+    wait_until(&ctx, &mut app, |a| a.download.cf_resolving.is_none() && !a.toasts.is_empty());
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.cf_get_file, vec![(42, 777)]);
+        assert_eq!(c.cf_download_url, vec![(42, 777)]);
+        assert_eq!(c.downloads, vec![(
+            "https://media.forgecdn.net/files/1/2/jei.jar".into(),
+            "jei.jar".into(), Some(sha1.into()), Some(4096), Some(inst.id.clone()),
+        )]);
+    }
+    assert_eq!(app.download.cf_files[0].sha1.as_deref(), Some(sha1));
+    assert!(app.toasts.iter().any(|(_, t)| t.contains("fixture-download-task")));
+
+    // 403 授权拒绝：必须展示真实错误，禁止假成功或再次投递下载。
+    cfg_lock.lock().unwrap().cf_url = Err("HTTP 403 author denied".into());
+    app.start_cf_download(&ctx, 42, 777);
+    wait_until(&ctx, &mut app, |a| a.download.cf_file_error.is_some());
+    assert!(app.download.cf_file_error.as_deref().unwrap().contains("403"));
+    assert_eq!(calls.lock().unwrap().downloads.len(), 1);
+
+    // 非 HTTPS / 非官方 CDN：拒绝，不调用 download_file。
+    cfg_lock.lock().unwrap().cf_url = Ok("http://media.forgecdn.net/files/1/2/jei.jar".into());
+    app.start_cf_download(&ctx, 42, 777);
+    wait_until(&ctx, &mut app, |a| a.download.cf_file_error.as_deref().map(|s| s.contains("HTTPS")).unwrap_or(false));
+    assert_eq!(calls.lock().unwrap().downloads.len(), 1);
+
+    // 无 key：不调用任何 CF 接口。
+    cfg_lock.lock().unwrap().key_configured = false;
+    app.start_cf_download(&ctx, 42, 777);
+    wait_until(&ctx, &mut app, |a| a.download.cf_file_error.as_deref().map(|s| s.contains("key")).unwrap_or(false));
+    assert_eq!(calls.lock().unwrap().cf_get_file.len(), 3);
+
+    // 元数据与原选择不一致：拒绝请求下载地址。
+    cfg_lock.lock().unwrap().key_configured = true;
+    cfg_lock.lock().unwrap().cf_file = Ok(CFFile { id: 999, mod_id: 42, ..Default::default() });
+    app.start_cf_download(&ctx, 42, 777);
+    wait_until(&ctx, &mut app, |a| a.download.cf_file_error.as_deref().map(|s| s.contains("不一致")).unwrap_or(false));
+    assert_eq!(calls.lock().unwrap().cf_download_url.len(), 3);
+    assert_eq!(calls.lock().unwrap().downloads.len(), 1);
+    render(&ctx, &mut app);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn zip_preview_confirm_path_consistency_and_real_task_errors() {
+    let (root, store) = temp_store("zip-import");
+    let zip_path = root.join("fixture-pack.zip");
+    std::fs::write(&zip_path, b"temp-fixture").unwrap();
+    let meta = ModpackMeta {
+        source: Some("curseforge".into()),
+        name: "Fixture Pack".into(),
+        version: "1.0".into(),
+        required_files: vec![RequiredFile { project_id: 1, file_id: 2, required: Some(true) }],
+        ..Default::default()
+    };
+    let queued = TaskInfo {
+        id: "zip-task-1".into(),
+        kind: TaskKind::Modpack,
+        title: "导入 CurseForge 整合包 Fixture Pack".into(),
+        status: TaskStatus::Queued,
+        ..Default::default()
+    };
+    let cfg = FixtureCfg {
+        zip_meta: meta,
+        import_result: Ok(queued.clone()),
+        ..Default::default()
+    };
+    let (ctx, mut app, _cfg, calls) = fixture_app(store, cfg);
+    app.page = Page::Download;
+    app.download.zip_path = zip_path.to_string_lossy().into_owned();
+    app.start_zip_preview(&ctx);
+    wait_until(&ctx, &mut app, |a| a.dialogs.zip_preview.is_some());
+    assert_eq!(app.dialogs.zip_preview_path.as_deref(), Some(zip_path.as_path()));
+    assert!(app.dialogs.zip_import_allowed(&app.download.zip_path));
+    render(&ctx, &mut app);
+
+    // 切换路径后预览过期，禁止导入旧 manifest。
+    app.download.zip_path = root.join("other.zip").to_string_lossy().into_owned();
+    assert!(!app.dialogs.zip_import_allowed(&app.download.zip_path));
+    app.confirm_zip_import(&ctx);
+    assert!(app.dialogs.zip_import_error.is_some());
+    assert!(calls.lock().unwrap().zip_imports.is_empty());
+
+    app.download.zip_path = zip_path.to_string_lossy().into_owned();
+    app.dialogs.zip_import_name = "我的整合包".into();
+    app.confirm_zip_import(&ctx);
+    wait_until(&ctx, &mut app, |a| a.dialogs.zip_import_task.is_some());
+    assert_eq!(calls.lock().unwrap().zip_imports, vec![(zip_path.clone(), Some("我的整合包".into()))]);
+    assert_eq!(app.dialogs.zip_import_status.as_ref().unwrap().id, "zip-task-1");
+    assert!(app.toasts.iter().any(|(_, t)| t.contains("已加入") && t.contains("zip-task-1")));
+
+    // 真实任务失败原因必须保留。
+    app.worker.tx.send(UiEvent {
+        seq: 0,
+        kind: None,
+        payload: Ok(Payload::TaskUpdate(TaskInfo {
+            id: "zip-task-1".into(),
+            status: TaskStatus::Error,
+            error: Some("核心导入失败: 403".into()),
+            ..Default::default()
+        })),
+    }).unwrap();
+    app.tick(&ctx);
+    assert_eq!(app.dialogs.zip_import_error.as_deref(), Some("核心导入失败: 403"));
+    render(&ctx, &mut app);
+
+    // 完成后清空旧错误并通过 refresh_after_done 刷新总实例列表。
+    app.worker.tx.send(UiEvent {
+        seq: 0,
+        kind: None,
+        payload: Ok(Payload::TaskUpdate(TaskInfo {
+            id: "zip-task-1".into(),
+            status: TaskStatus::Done,
+            ..Default::default()
+        })),
+    }).unwrap();
+    app.tick(&ctx);
+    assert!(app.dialogs.zip_import_error.is_none());
+    wait_until(&ctx, &mut app, |a| !a.worker.busy.values().any(|_| true));
+    assert_eq!(calls.lock().unwrap().zip_previews, vec![zip_path.clone()]);
+    std::fs::remove_dir_all(&root).unwrap();
+}

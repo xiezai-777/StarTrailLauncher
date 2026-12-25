@@ -1,0 +1,51 @@
+name: Rust native Windows x64 CI
+on:
+  push:
+    branches: [rust-native]
+  pull_request:
+    branches: [rust-native]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust stable
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+      - name: Test all Rust code
+        run: cargo test --workspace --locked
+      - name: Build native EXE (release)
+        run: cargo build --release --locked -p startrail-app --target x86_64-pc-windows-msvc
+      - name: Package and enforce size budget
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/startrail-app.exe dist/StarTrail.exe
+          Compress-Archive -Path dist/StarTrail.exe -DestinationPath dist/StarTrail-Rust-win-x64.zip -CompressionLevel Optimal -Force
+          $exe = (Get-Item dist/StarTrail.exe).Length
+          $zip = (Get-Item dist/StarTrail-Rust-win-x64.zip).Length
+          Write-Host "EXE: $exe bytes ($([math]::Round($exe / 1MB, 2)) MiB)"
+          Write-Host "ZIP: $zip bytes ($([math]::Round($zip / 1MB, 2)) MiB)"
+          Get-FileHash dist/StarTrail.exe -Algorithm SHA256
+          Get-FileHash dist/StarTrail-Rust-win-x64.zip -Algorithm SHA256
+          "EXE: $exe bytes; ZIP: $zip bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($exe -gt 15MB) { throw "EXE exceeds 15 MiB budget" }
+          if ($zip -gt 10MB) { throw "ZIP exceeds 10 MiB hard budget" }
+          if ($zip -gt 5MB) { Write-Warning "ZIP exceeds 5 MiB stretch target" }
+      - name: Upload EXE and ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarTrail-Rust-win-x64
+          path: |
+            dist/StarTrail.exe
+            dist/StarTrail-Rust-win-x64.zip
+          if-no-files-found: error

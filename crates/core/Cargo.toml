@@ -1,0 +1,18 @@
+[package]
+name = "startrail-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
+flate2.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+# 测试仅使用标准库 + 自身依赖；无额外测试框架。
