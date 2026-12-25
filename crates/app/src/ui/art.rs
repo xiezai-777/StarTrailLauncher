@@ -6,7 +6,7 @@
 //! 全部几何由确定性 PRNG 生成，所有圆弧与连线经 Liang-Barsky 严格裁剪并拆分去重，
 //! 保证 egui painter / tessellator 仅收到有限、非退化、严格位于目标矩形内的顶点。
 
-use crate::ui::theme::{self, Palette};
+use crate::ui::theme::Palette;
 use egui::epaint::PathShape;
 use egui::{
     Align, Color32, CornerRadius, Layout, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui,
@@ -925,6 +925,20 @@ pub fn draw_background(ui: &mut Ui, p: &Palette, a: &AppearanceSettings, time: f
     painter.extend(background_shapes(rect, p, a, time));
 }
 
+/// Hero 艺术区域：严格限制在卡片右侧 48% 并内缩，保证不越过左侧文字。
+pub fn hero_art_rect(rect: Rect) -> Rect {
+    let art_w = rect.width() * 0.48;
+    Rect::from_min_max(
+        pos2(rect.right() - art_w, rect.top() + 1.0),
+        pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    )
+}
+
+/// 宽窗完整呈现右侧景观，窄窗逐段淡出直至隐藏。
+pub fn hero_art_strength(width: f32) -> f32 {
+    if width.is_finite() { ((width - 680.0) / 180.0).clamp(0.0, 1.0) } else { 0.0 }
+}
+
 /// 首页 Hero 视觉舞台：中性底板 + 右 48% 受控星轨/浮岛景观 + 左侧中性遮罩 + 子布局容器。
 pub fn hero_card(
     ui: &mut Ui,
@@ -943,14 +957,9 @@ pub fn hero_card(
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, radius, p.surface);
 
-    // 宽窗在右半区呈现景观，窄窗淡出直至隐藏，保证标题与主按钮始终可用。
-    let strength = ((width - 680.0) / 180.0).clamp(0.0, 1.0);
+    let strength = hero_art_strength(width);
     if strength > 0.02 {
-        let art_w = rect.width() * 0.48;
-        let art_rect = Rect::from_min_max(
-            pos2(rect.right() - art_w, rect.top() + 1.0),
-            pos2(rect.right() - 1.0, rect.bottom() - 1.0),
-        );
+        let art_rect = hero_art_rect(rect);
         let mut art_a = a.clone();
         art_a.background_opacity = (a.background_opacity.to_f32().clamp(0.45, 1.0) * strength).clamp(0.0, 1.0);
         painter.with_clip_rect(art_rect).extend(compose_scene(art_rect, p, &art_a, time, true));
@@ -1274,6 +1283,19 @@ mod tests {
         let right_alpha = mesh.vertices[8].color.a();
         assert!(left_alpha > right_alpha, "right art should be less covered by scrim");
         assert_tessellation_finite(&[scrim_mesh(r, &p)], r);
+    }
+
+    #[test]
+    fn hero_art_stays_in_right_half_and_fades_on_narrow_windows() {
+        let r = Rect::from_min_size(pos2(20.0, 40.0), vec2(900.0, 240.0));
+        let art = hero_art_rect(r);
+        assert!((art.width() / r.width() - 0.48).abs() < 0.005);
+        assert!(art.left() >= r.left() + r.width() * 0.45);
+        assert!(art.right() <= r.right() && art.top() >= r.top() && art.bottom() <= r.bottom());
+        assert_eq!(hero_art_strength(600.0), 0.0);
+        assert!(hero_art_strength(800.0) > 0.0 && hero_art_strength(800.0) < 1.0);
+        assert_eq!(hero_art_strength(1160.0), 1.0);
+        assert_eq!(hero_art_strength(f32::NAN), 0.0);
     }
 
     #[test]

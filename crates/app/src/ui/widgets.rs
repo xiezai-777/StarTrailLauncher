@@ -966,6 +966,18 @@ mod tests {
     }
 
     #[test]
+    fn elided_label_is_context_safe_when_bold_family_is_absent() {
+        let p = theme::for_mode(ThemeMode::Light);
+        let bare = egui::Context::default();
+        assert_eq!(theme::fonts::bold_family_for(&bare), egui::FontFamily::Proportional);
+        let mut out = bare.run_ui(egui::RawInput::default(), |ui| {
+            let resp = elided_label(ui, &p, "超长实例名称测试-Minecraft 1.21.4 Fabric", 16.0, 90.0);
+            assert!(resp.rect.is_positive());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn banner_and_choice_semantic_colors_keep_contrast() {
         let mut a = AppearanceSettings::default();
         for hex in ["#000000", "#ffffff", "#808080"] {
