@@ -657,31 +657,13 @@ impl ModProvider for NativeModProvider {
     }
 
     fn cf_get_files(&self, mod_id: u64, game_version: Option<&str>) -> Result<Vec<CFFile>> {
-        if mod_id == 0 {
-            return Err(CoreError::Http("CurseForge modId 非法".into()));
-        }
-        let mut out = Vec::new();
-        let mut version_qs = String::new();
-        if let Some(v) = game_version.filter(|s| !s.is_empty()) {
-            version_qs = format!("&gameVersion={}", url_encode(v));
-        }
-        for page in 0..MAX_CF_FILE_PAGES {
-            let res: CFPaged<Value> = self.cf_get_json(&format!(
-                "/mods/{mod_id}/files?pageNumber={page}&pageSize=50{version_qs}"
-            ))?;
-            let total_pages = res
-                .pagination
-                .as_ref()
-                .and_then(|p| p.get("totalPages"))
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            let last = res.data.is_empty() || page as u64 + 1 >= total_pages;
-            out.extend(res.data.iter().map(|f| map_cf_file(f, mod_id)));
-            if last {
-                break;
-            }
-        }
-        Ok(out)
+        cf_get_files_with(
+            &self.http,
+            &self.cf_api_key()?,
+            &CfApiTransport::production(),
+            mod_id,
+            game_version,
+        )
     }
 
     fn modrinth_versions(&self, project_id: &str) -> Result<Vec<ModrinthVersion>> {
@@ -940,8 +922,8 @@ pub fn build_cf_search_params(query: &SearchQuery) -> String {
 fn cf_loader_type(loader: &str) -> Option<u32> {
     match loader.to_ascii_lowercase().as_str() {
         "forge" => Some(1),
-        "fabric" => Some(3),
-        "neoforge" => Some(5),
+        "fabric" => Some(4),
+        "neoforge" => Some(6),
         _ => None,
     }
 }
@@ -1561,6 +1543,53 @@ fn cf_get_file_with(
         )));
     }
     Ok(map_cf_file(data, mod_id))
+}
+
+/// 官方 `GET /v1/mods/{modId}/files`：分页参数是零基偏移 `index`（非 `pageNumber`），
+/// 响应 pagination 提供 `totalCount`（无 `totalPages`），上限 `index + pageSize <= 10000`。
+fn cf_get_files_with(
+    http: &HttpClient,
+    key: &str,
+    transport: &CfApiTransport,
+    mod_id: u64,
+    game_version: Option<&str>,
+) -> Result<Vec<CFFile>> {
+    if mod_id == 0 {
+        return Err(CoreError::Http("CurseForge modId 非法".into()));
+    }
+    const PAGE_SIZE: u32 = 50;
+    let mut out = Vec::new();
+    let mut version_qs = String::new();
+    if let Some(v) = game_version.filter(|s| !s.is_empty()) {
+        version_qs = format!("&gameVersion={}", url_encode(v));
+    }
+    for page in 0..MAX_CF_FILE_PAGES {
+        let index = page * PAGE_SIZE;
+        if index + PAGE_SIZE > 10_000 {
+            break;
+        }
+        let res: CFPaged<Value> = transport.get_json(
+            http,
+            key,
+            &format!("/mods/{mod_id}/files?index={index}&pageSize={PAGE_SIZE}{version_qs}"),
+        )?;
+        let total_count = res
+            .pagination
+            .as_ref()
+            .and_then(|p| p.get("totalCount"))
+            .and_then(Value::as_u64);
+        let count = res.data.len();
+        out.extend(res.data.iter().map(|f| map_cf_file(f, mod_id)));
+        if count == 0 || (count as u32) < PAGE_SIZE {
+            break;
+        }
+        if let Some(total) = total_count {
+            if out.len() as u64 >= total {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn cf_download_url_with(

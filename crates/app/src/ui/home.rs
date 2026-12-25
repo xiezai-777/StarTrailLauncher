@@ -129,6 +129,11 @@ pub fn instance_installed(installed: &[InstalledVersion], inst: &Instance) -> bo
     installed_version_for(installed, inst).is_ok()
 }
 
+fn needs_loader_version_for_install(inst: &Instance) -> bool {
+    inst.loader != LoaderType::Vanilla
+        && inst.loader_version.as_deref().map(str::trim).unwrap_or("").is_empty()
+}
+
 pub fn ms_client_id_configured(raw: &str) -> bool {
     let id = raw.trim();
     !id.is_empty() && id != PLACEHOLDER_MS_CLIENT_ID && !id.starts_with("YOUR_")
@@ -608,6 +613,19 @@ impl StarTrailApp {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 let (emblem_rect, emblem_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
                 icons::loader_emblem(ui.painter(), emblem_rect, inst.loader, custom_accent, &p);
+                emblem_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("选择实例 {}", inst.name),
+                    )
+                });
+                ui.painter().rect_stroke(
+                    emblem_rect,
+                    egui::CornerRadius::same(6),
+                    widgets::focus_stroke(&p, &emblem_resp),
+                    egui::StrokeKind::Outside,
+                );
                 if emblem_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.select_instance(ctx, &inst.id);
                 }
@@ -647,11 +665,12 @@ impl StarTrailApp {
                     }
                     items.push(MenuAction { id: "delete", icon: Icon::Trash, label: "删除实例", danger: true, enabled: true });
 
-                    if let Some(action) = widgets::overflow_menu(
+                    if let Some(action) = widgets::overflow_menu_accessible(
                         ui,
                         &p,
                         &format!("inst-card-menu-{}", inst.id),
                         "",
+                        &format!("{} 更多操作", inst.name),
                         &items,
                     ) {
                         match action {
@@ -739,6 +758,11 @@ impl StarTrailApp {
     }
 
     pub(super) fn install_for_instance(&mut self, ctx: &egui::Context, inst: &Instance) {
+        if needs_loader_version_for_install(inst) {
+            self.notify_err("请先编辑实例并填写加载器版本，再安装游戏与加载器");
+            self.dialogs.open_instance_editor(Some(inst));
+            return;
+        }
         let svc = self.service.clone();
         let v = inst.version_id.clone();
         let loader = inst.loader;
@@ -966,6 +990,65 @@ mod tests {
     }
 
     #[test]
+    fn installed_version_parity_for_derived_loader_ids_and_exact_precedence() {
+        let mut inst = Instance::default();
+        inst.version_id = "1.21.1".into();
+        let vanilla = InstalledVersion { id: "1.21.1".into(), loader: LoaderType::Vanilla, ..Default::default() };
+        let neoforge = InstalledVersion {
+            id: "neoforge-21.1.77".into(),
+            loader: LoaderType::NeoForge,
+            loader_version: Some("21.1.77".into()),
+            inherits_from: Some("1.21.1".into()),
+            ..Default::default()
+        };
+        let forge = InstalledVersion {
+            id: "1.21.1-forge-52.0.1".into(),
+            loader: LoaderType::Forge,
+            loader_version: Some("52.0.1".into()),
+            inherits_from: Some("1.21.1".into()),
+            ..Default::default()
+        };
+
+        inst.loader = LoaderType::NeoForge;
+        assert!(installed_version_for(&[vanilla.clone()], &inst).is_err(), "原版不能视为 NeoForge 已安装");
+        assert_eq!(installed_version_for(&[vanilla.clone(), neoforge.clone()], &inst), Ok("neoforge-21.1.77".into()));
+        assert!(installed_version_for(&[vanilla.clone(), neoforge.clone()], &inst).is_ok());
+        assert!(needs_loader_version_for_install(&inst), "NeoForge 实例缺少加载器版本时安装任务会失败");
+
+        inst.loader = LoaderType::Forge;
+        assert_eq!(installed_version_for(&[vanilla.clone(), forge.clone()], &inst), Ok("1.21.1-forge-52.0.1".into()));
+        inst.loader_version = Some("52.0.2".into());
+        assert!(installed_version_for(&[vanilla.clone(), forge.clone()], &inst).is_err());
+        inst.loader_version = None;
+        assert!(needs_loader_version_for_install(&inst));
+        inst.loader_version = Some("52.0.1".into());
+        assert!(!needs_loader_version_for_install(&inst));
+
+        let fabric_exact = InstalledVersion {
+            id: "1.21.1-fabric-0.16.0".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.16.0".into()),
+            inherits_from: Some("1.21.1".into()),
+            ..Default::default()
+        };
+        let fabric_other = InstalledVersion {
+            id: "fabric-1.21.1-0.15.0".into(),
+            loader: LoaderType::Fabric,
+            loader_version: Some("0.15.0".into()),
+            inherits_from: Some("1.21.1".into()),
+            ..Default::default()
+        };
+        inst.loader = LoaderType::Fabric;
+        inst.loader_version = None;
+        inst.version_id = "1.21.1-fabric-0.16.0".into();
+        assert_eq!(
+            installed_version_for(&[vanilla, fabric_exact, fabric_other], &inst),
+            Ok("1.21.1-fabric-0.16.0".into()),
+            "精确 derived ID 优先于按 inherits_from 匹配到的其他派生版本"
+        );
+    }
+
+    #[test]
     fn hero_action_explains_missing_client_id_offline_profile_and_login_once() {
         assert_eq!(hero_action(true, false, AccountMode::Offline, false, false), HeroAction::Stop);
         assert_eq!(
@@ -1040,7 +1123,15 @@ mod tests {
                         texts.push(t.galley.job.text.clone());
                     }
                     let r = cs.shape.visual_bounding_rect();
-                    assert!(r.min.x.is_finite() && r.max.x.is_finite() && r.min.y.is_finite() && r.max.y.is_finite());
+                    if r.min.x == f32::INFINITY
+                        && r.min.y == f32::INFINITY
+                        && r.max.x == f32::NEG_INFINITY
+                        && r.max.y == f32::NEG_INFINITY
+                    {
+                        continue;
+                    }
+                    assert!(r.min.x.is_finite() && r.max.x.is_finite() && r.min.y.is_finite() && r.max.y.is_finite(),
+                        "{density:?} col {col_w}: non-finite shape {:?} {r:?} ({texts:?})", cs.shape);
                     assert!(r.min.x >= card_rect.left() - 3.0 && r.max.x <= card_rect.right() + 3.0,
                         "{density:?} col {col_w}: horizontal overflow {r:?} vs {card_rect:?}");
                     assert!(r.min.y >= card_rect.top() - 3.0 && r.max.y <= card_rect.bottom() + 3.0,
@@ -1055,6 +1146,73 @@ mod tests {
                 assert!(texts.iter().any(|t| t.contains("超长实例名称")),
                     "{density:?} col {col_w}: missing instance name");
             }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn instance_card_menu_trigger_exposes_instance_specific_accessible_name() {
+        let root = std::env::temp_dir().join(format!("startrail-home-a11y-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        let alpha = store.create_instance(InstanceCreate {
+            name: "Alpha".into(),
+            version_id: "1.21.4".into(),
+            ..Default::default()
+        }).unwrap();
+        let beta = store.create_instance(InstanceCreate {
+            name: "Beta".into(),
+            version_id: "1.21.4".into(),
+            ..Default::default()
+        }).unwrap();
+        let ctx = egui::Context::default();
+        theme::install_system_font(&ctx);
+        theme::apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
+        app.instances = vec![alpha.clone(), beta.clone()];
+        let col_w = 260.0_f32;
+        let card_h = card_min_height(LayoutDensity::Comfortable);
+        let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(col_w, card_h));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(col_w + 40.0, card_h + 40.0));
+        let center = pos2(20.0 + col_w - 12.0 - 14.5, 20.0 + 10.0 + 13.0);
+
+        for inst in [&alpha, &beta] {
+            let mut draw = |ui: &mut Ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(card_rect).layout(Layout::top_down(Align::LEFT)),
+                );
+                app.draw_instance_card(&ctx, &mut child, inst, col_w, card_h);
+            };
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input.clone(), &mut draw);
+            out.textures_delta.clear();
+            input.events.push(egui::Event::PointerMoved(center));
+            let mut out = ctx.run_ui(input.clone(), &mut draw);
+            out.textures_delta.clear();
+            input.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            });
+            input.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            });
+            let mut out = ctx.run_ui(input, &mut draw);
+            out.textures_delta.clear();
+            let expected = format!("{} 更多操作", inst.name);
+            assert!(out.platform_output.events.iter().any(|e| matches!(
+                e,
+                egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some(expected.as_str())
+            )), "卡片菜单按钮应暴露含实例名的无障碍标签：{expected}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

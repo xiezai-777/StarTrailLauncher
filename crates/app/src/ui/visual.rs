@@ -87,15 +87,40 @@ pub fn capture_with_events(
     label: &str,
     events: Vec<egui::Event>,
 ) -> FrameCapture {
-    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    capture_with_scale(ctx, size, 1.0, app, label, events)
+}
+
+/// 带指定 `pixels_per_point` 执行一帧真实绘制；输入与 shape 为逻辑点，
+/// 输出 mesh/clip/边界统一换算到物理像素，以覆盖 HiDPI 缩放回归。
+pub fn capture_with_scale(
+    ctx: &Context,
+    size: [f32; 2],
+    pixels_per_point: f32,
+    app: &mut StarTrailApp,
+    label: &str,
+    events: Vec<egui::Event>,
+) -> FrameCapture {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let logical = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] * ppp, size[1] * ppp));
+    let scale_rect = |r: Rect| {
+        Rect::from_min_max(
+            egui::pos2(r.min.x * ppp, r.min.y * ppp),
+            egui::pos2(r.max.x * ppp, r.max.y * ppp),
+        )
+    };
     let mut input = RawInput {
-        screen_rect: Some(screen),
+        screen_rect: Some(logical),
         time: Some(0.0),
         max_texture_side: Some(4096),
         events,
         ..Default::default()
     };
-    input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+    input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
 
     let mut root_response = Rect::NOTHING;
     let mut output = ctx.run_ui(input, |ui| {
@@ -121,22 +146,36 @@ pub fn capture_with_events(
             if content.is_empty() && !rect_finite(rect) {
                 rect = Rect::NOTHING;
             }
-            text_entries.push((content, rect));
+            text_entries.push((content, scale_rect(rect)));
             Some(text_entries.len() - 1)
         } else {
             None
         };
-        shape_rects.push(rect);
+        shape_rects.push(scale_rect(rect));
         shape_kinds.push(shape_kind(&cs.shape));
         shape_text_idx.push(text_idx);
     }
-    let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+    let mut primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+    if (ppp - 1.0).abs() > f32::EPSILON {
+        for p in &mut primitives {
+            p.clip_rect = scale_rect(p.clip_rect);
+            match &mut p.primitive {
+                Primitive::Mesh(mesh) => {
+                    for v in &mut mesh.vertices {
+                        v.pos = egui::pos2(v.pos.x * ppp, v.pos.y * ppp);
+                    }
+                }
+                Primitive::Clear(r) => *r = scale_rect(*r),
+                Primitive::Callback(_) => {}
+            }
+        }
+    }
     let (stats, geometry_errors) = analyze(&primitives, screen);
 
     FrameCapture {
         label: label.to_owned(),
         screen,
-        root_response,
+        root_response: scale_rect(root_response),
         background,
         text,
         text_entries,
@@ -329,26 +368,24 @@ impl FrameCapture {
                 ));
                 continue;
             }
-            // 文本与面板/控件矩形属于实际 UI 响应边界，不允许水平溢出外面板。
+            // 文本与面板/控件矩形属于实际 UI 响应边界，横向/纵向溢出外面板时都必须由
+            // 视口内有效 clip 完全裁掉（如滚动区、单行 TextEdit 的文本裁剪），否则即为真实越界。
             let is_ui = matches!(kind, "Text" | "Rect");
             let horizontal_overflow = r.min.x < -LAYOUT_TOL || r.max.x > screen.max.x + LAYOUT_TOL;
-            if is_ui && horizontal_overflow {
-                errs.push(format!(
-                    "shape {i} ({kind}): 水平溢出外面板 {r:?} (W={})",
-                    screen.max.x
-                ));
-            }
-            if !horizontal_overflow && r.min.y >= -LAYOUT_TOL && r.max.y <= screen.max.y + LAYOUT_TOL {
+            let vertical_overflow = r.min.y < -LAYOUT_TOL || r.max.y > screen.max.y + LAYOUT_TOL;
+            if !horizontal_overflow && !vertical_overflow {
                 continue;
             }
-            // 离屏/越界形状（滚动内容或被裁剪的背景弧线）必须完全落在视口内有效 clip 之内，
-            // 从而区分“被正确裁剪的离屏形状”与“近外面板溢出”。
             let inside_screen = Rect::from_min_max(
                 egui::pos2(r.min.x.max(screen.min.x), r.min.y.max(screen.min.y)),
                 egui::pos2(r.max.x.min(screen.max.x), r.max.y.min(screen.max.y)),
             );
             let clipped = clips.iter().any(|c| {
-                if c.min.y < -CLIP_TOL || c.max.y > screen.max.y + CLIP_TOL {
+                if c.min.x < -CLIP_TOL
+                    || c.max.x > screen.max.x + CLIP_TOL
+                    || c.min.y < -CLIP_TOL
+                    || c.max.y > screen.max.y + CLIP_TOL
+                {
                     return false;
                 }
                 if inside_screen.is_positive() {
@@ -364,9 +401,13 @@ impl FrameCapture {
             });
             if clipped {
                 offscreen_scroll += 1;
+            } else if is_ui && horizontal_overflow {
+                errs.push(format!(
+                    "shape {i} ({kind}) `{snippet}`: 水平溢出外面板且无有效裁剪 {r:?} (viewport {screen:?})"
+                ));
             } else {
                 errs.push(format!(
-                    "shape {i} ({kind}): 近外面板溢出且无有效裁剪 {r:?} (viewport {screen:?})"
+                    "shape {i} ({kind}) `{snippet}`: 近外面板溢出且无有效裁剪 {r:?} (viewport {screen:?})"
                 ));
             }
         }

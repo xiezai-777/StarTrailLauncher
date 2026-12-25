@@ -456,6 +456,8 @@ impl MinecraftService {
         let paths = self.paths();
         let resolved = resolve_version(paths, generated, &self.context)?;
         let natives_dir = version_natives_dir(paths, &resolved.id)?;
+        let mut jars = Vec::new();
+        let mut plans = Vec::new();
         for (lib, spec, jar) in collect_native_library_work(paths, &resolved, &self.context)? {
             if let Some(expected) = spec.sha1.as_deref() {
                 let actual = digest_file(&jar, HashAlgorithm::Sha1)?;
@@ -466,14 +468,17 @@ impl MinecraftService {
                     });
                 }
             }
-            let plan = NativePlan {
+            jars.push(jar);
+            plans.push(NativePlan {
                 excludes: lib.extract.map(|e| e.exclude).unwrap_or_default(),
                 extensions: native_extensions_for(&self.context.os),
                 natives_dir: natives_dir.clone(),
-            };
-            publish_natives(&self.http, &self.endpoints, paths.root(), &jar, &plan, cancel, rollback)?;
+            });
         }
-        Ok(())
+        let jobs: Vec<(&Path, &NativePlan)> = jars.iter().zip(plans.iter())
+            .map(|(jar, plan)| (jar.as_path(), plan))
+            .collect();
+        publish_natives_batch(&jobs, cancel, rollback)
     }
 
     /// 完整安装流程：构建下载计划 → 有界并发下载校验 → 安全解压原生库 →
@@ -890,14 +895,6 @@ impl MinecraftService {
                                 if !outcome.from_cache {
                                     rollback.track_file(&state.item.dest);
                                 }
-                                if let Some(plan) = &state.item.native {
-                                    if let Err(e) = publish_natives(http, endpoints, root, &state.item.dest, plan, cancel, rollback) {
-                                        if !abort.swap(true, Ordering::Relaxed) {
-                                            *first_error.lock().unwrap() = Some(e);
-                                        }
-                                        return;
-                                    }
-                                }
                             }
                             Err(CoreError::Cancelled) => {
                                 abort.store(true, Ordering::Relaxed);
@@ -923,7 +920,10 @@ impl MinecraftService {
         if let Some(e) = first_error.lock().unwrap().take() {
             return Err(e);
         }
-        Ok(())
+        let jobs: Vec<(&Path, &NativePlan)> = items.iter()
+            .filter_map(|it| it.native.as_ref().map(|plan| (it.dest.as_path(), plan)))
+            .collect();
+        publish_natives_batch(&jobs, cancel, rollback)
     }
 
     /// 完整校验版本链、客户端 JAR、资源索引/对象、依赖、原生库与日志配置。
@@ -1410,20 +1410,18 @@ impl PathsWithSidecar {
     }
 }
 
-/// 发原生库 ZIP：全条目安全校验，仅提取允许的扩展名并应用 exclude，原子替换 natives 目录。
-fn publish_natives(
-    http: &HttpClient,
-    endpoints: &InstallEndpoints,
-    root: &Path,
-    jar: &Path,
-    plan: &NativePlan,
+/// 发原生库 ZIP：全条目安全校验，仅提取允许的扩展名并应用 exclude，一次性原子替换 natives 目录。
+/// 所有原生 classifier JAR 必须合并到同一暂存目录后发布，避免并发下载时相互覆盖已提取文件。
+fn publish_natives_batch(
+    jobs: &[(&Path, &NativePlan)],
     cancel: &AtomicBool,
     rollback: &InstallRollback,
 ) -> Result<()> {
-    let paths = LauncherPaths::new(root);
-    let base = plan.natives_dir.parent()
+    let Some((_, first)) = jobs.first() else { return Ok(()); };
+    let natives_dir = &first.natives_dir;
+    let base = natives_dir.parent()
         .ok_or_else(|| CoreError::Path("原生库目录缺少父目录".into()))?;
-    let target_name = plan.natives_dir.file_name()
+    let target_name = natives_dir.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "natives".into());
     let stage = contained_join(base, Path::new(&format!(
@@ -1435,22 +1433,22 @@ fn publish_natives(
         std::fs::remove_dir_all(&stage)?;
     }
     std::fs::create_dir_all(&stage)?;
-    let result = extract_natives_safe(jar, &stage, &plan.excludes, &plan.extensions, cancel);
-    let extracted = match result {
-        Ok(v) => v,
-        Err(e) => {
+    for (jar, plan) in jobs {
+        if plan.natives_dir != *natives_dir {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(CoreError::Path("原生库目标目录不一致".into()));
+        }
+        if let Err(e) = extract_natives_safe(jar, &stage, &plan.excludes, &plan.extensions, cancel) {
             let _ = std::fs::remove_dir_all(&stage);
             return Err(e);
         }
-    };
-    let _ = http;
-    let _ = endpoints;
+    }
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(CoreError::Cancelled);
     }
     let mut backup: Option<PathBuf> = None;
-    if plan.natives_dir.exists() {
+    if natives_dir.exists() {
         let old = contained_join(base, Path::new(&format!(
             ".{target_name}.old-{}-{}",
             std::process::id(),
@@ -1459,20 +1457,19 @@ fn publish_natives(
         if old.exists() {
             let _ = std::fs::remove_dir_all(&old);
         }
-        std::fs::rename(&plan.natives_dir, &old)?;
+        std::fs::rename(natives_dir, &old)?;
         backup = Some(old.clone());
-        if let Err(e) = std::fs::rename(&stage, &plan.natives_dir) {
-            let _ = std::fs::rename(&old, &plan.natives_dir);
+        if let Err(e) = std::fs::rename(&stage, natives_dir) {
+            let _ = std::fs::rename(&old, natives_dir);
             let _ = std::fs::remove_dir_all(&stage);
             return Err(e.into());
         }
         let _ = std::fs::remove_dir_all(&old);
-    } else if let Err(e) = std::fs::rename(&stage, &plan.natives_dir) {
+    } else if let Err(e) = std::fs::rename(&stage, natives_dir) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e.into());
     }
     rollback.set_natives_published(backup);
-    let _ = (paths, extracted);
     Ok(())
 }
 

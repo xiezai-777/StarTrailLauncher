@@ -20,7 +20,9 @@ use startrail_core::model::{
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 本地外观预设分享 JSON 的严格大小上限（16 KiB）与模式标识。
 pub const MAX_PRESET_JSON_BYTES: u64 = 16 * 1024;
@@ -201,7 +203,10 @@ pub fn load_preset_file(path: &Path) -> Result<AppearancePresetBundle, String> {
     parse_preset_json(&buf)
 }
 
+static PRESET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// 将纯数据外观预设导出到用户显式选择的本地 `.json` 路径（拒绝符号链接与 URL）。
+/// 内容寻址落盘：相同内容直接复用，内容冲突安全失败，绝不截断/覆盖既有文件。
 pub fn save_preset_file(path: &Path, bundle: &AppearancePresetBundle) -> Result<String, String> {
     if path.as_os_str().is_empty() || looks_like_remote_or_uri(path) {
         return Err("仅允许导出到本地文件路径".into());
@@ -215,20 +220,73 @@ pub fn save_preset_file(path: &Path, bundle: &AppearancePresetBundle) -> Result<
     if !parent_meta.is_dir() || is_symlink_or_reparse(&parent_meta) {
         return Err("导出目标目录非法或为符号链接".into());
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.is_file() || is_symlink_or_reparse(&meta) {
-            return Err("导出目标已存在且不是普通文件".into());
-        }
-    }
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .ok_or_else(|| "导出路径缺少文件名".to_string())?;
     let json = serde_json::to_vec_pretty(bundle).map_err(|_| "预设序列化失败".to_string())?;
     if json.len() as u64 > MAX_PRESET_JSON_BYTES {
         return Err("序列化后的预设超过安全大小限制".into());
     }
-    fs::write(path, &json).map_err(|_| "写入预设 JSON 失败".to_string())?;
-    Ok(path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "preset.json".into()))
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || is_symlink_or_reparse(&meta) {
+                return Err("导出目标已存在且不是普通文件".into());
+            }
+            let mut existing = Vec::new();
+            File::open(path)
+                .map_err(|_| "无法读取既有预设文件".to_string())?
+                .take(MAX_PRESET_JSON_BYTES + 1)
+                .read_to_end(&mut existing)
+                .map_err(|_| "无法读取既有预设文件".to_string())?;
+            if existing == json {
+                return Ok(file_name);
+            }
+            return Err("导出目标已存在且内容不同，请另选文件或先删除原文件".into());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("无法读取导出目标".into()),
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PRESET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.{}.{}.{:x}.tmp",
+        file_name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| "无法创建临时预设文件".to_string())?;
+        let res = f
+            .write_all(&json)
+            .and_then(|_| f.flush())
+            .and_then(|_| f.sync_all());
+        drop(f);
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err("写入临时预设文件失败".into());
+        }
+    }
+    #[cfg(unix)]
+    let placed = fs::hard_link(&tmp, path);
+    #[cfg(windows)]
+    let placed = fs::rename(&tmp, path);
+    if placed.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("写入预设 JSON 失败".into());
+    }
+    #[cfg(unix)]
+    let _ = fs::remove_file(&tmp);
+    Ok(file_name)
 }
 
 pub enum PresetIoEvent {
@@ -386,25 +444,45 @@ impl StarTrailApp {
         save_now: bool,
     ) {
         let appearance = bundle.to_appearance();
+        let save_busy = self.busy(RequestKind::SettingsSave)
+            || self.settings_ui.appearance_pending.is_some();
+        if save_now && save_busy {
+            self.settings_ui.appearance_draft = Some(appearance.clone());
+            self.apply_appearance_preview(ctx, &appearance);
+            self.settings_ui.appearance_feedback = Some(format!(
+                "外观保存进行中，已载入预设「{}」为草稿，稍后点击「应用并保存」生效",
+                bundle.name
+            ));
+            return;
+        }
         if self.settings.theme != bundle.theme {
             self.settings.theme = bundle.theme;
             if save_now {
                 let next_theme = bundle.theme;
                 let svc = self.service.clone();
-                self.dispatch(ctx, RequestKind::SettingsSave, move || {
+                let saved_appearance = appearance.clone();
+                let seq = self.dispatch(ctx, RequestKind::SettingsSave, move || {
                     Ok(Payload::Settings(svc.store.update_settings(SettingsPatch {
                         theme: Some(next_theme),
-                        appearance: Some(appearance.clone()),
+                        appearance: Some(saved_appearance),
                         ..Default::default()
                     })?))
                 });
-                self.apply_appearance_preview(ctx, &bundle.to_appearance());
-                self.settings_ui.appearance_draft = Some(bundle.to_appearance());
-                self.settings_ui.appearance_pending = Some(bundle.to_appearance());
-                self.settings_ui.appearance_pending_seq = Some(self.worker.seq);
+                self.apply_appearance_preview(ctx, &appearance);
+                self.settings_ui.appearance_draft = Some(appearance.clone());
+                self.settings_ui.appearance_pending = seq.map(|_| appearance);
+                self.settings_ui.appearance_pending_seq = seq;
                 self.settings_ui.appearance_feedback = Some(format!("正在保存导入预设「{}」…", bundle.name));
                 return;
             }
+            let next_theme = bundle.theme;
+            let svc = self.service.clone();
+            self.dispatch(ctx, RequestKind::SettingsSave, move || {
+                Ok(Payload::Settings(svc.store.update_settings(SettingsPatch {
+                    theme: Some(next_theme),
+                    ..Default::default()
+                })?))
+            });
         }
         if save_now {
             self.apply_appearance_now(ctx, appearance);
@@ -529,8 +607,13 @@ impl StarTrailApp {
         if self.settings_ui.appearance_pending_seq == Some(seq) {
             self.settings_ui.appearance_pending = None;
             self.settings_ui.appearance_pending_seq = None;
-            self.settings_ui.appearance_queued = None;
-            self.settings_ui.appearance_feedback = Some("外观保存失败，草稿已保留，可重试「应用并保存」".into());
+            if let Some(next) = self.settings_ui.appearance_queued.take() {
+                self.settings_ui.appearance_draft = Some(next.clone());
+                self.dispatch_appearance_save(ctx, next);
+                self.settings_ui.appearance_feedback = Some("外观保存失败，正在重试最新排队外观".into());
+            } else {
+                self.settings_ui.appearance_feedback = Some("外观保存失败，草稿已保留，可重试「应用并保存」".into());
+            }
         } else if let Some(next) = self.settings_ui.appearance_queued.take() {
             self.settings_ui.appearance_draft = Some(next.clone());
             self.dispatch_appearance_save(ctx, next);
@@ -1030,7 +1113,7 @@ impl StarTrailApp {
                         ui,
                         &p,
                         BannerLevel::Warn,
-                        "未检测到可用 Java。MC 1.20.5+ 需要 Java 21，1.18–1.20.4 需要 Java 17，更早版本需要 Java 8。",
+                        "未检测到可用 Java。MC 1.20.5+ 需要 Java 21，1.18–1.20.4 需要 Java 17，1.17 需要 Java 16，更早版本需要 Java 8。",
                     );
                 } else {
                     let detected: Vec<_> = app.java_detected.iter().take(8).cloned().collect();
@@ -1332,6 +1415,68 @@ mod tests {
         let loaded = load_preset_file(&file).unwrap();
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.appearance.preset, AppearancePreset::Twilight);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preset_json_sanitizes_out_of_range_values_and_rejects_credentials() {
+        let json = r#"{
+            "schema": "startrail.appearance.v1",
+            "name": "越界测试",
+            "theme": "light",
+            "appearance": {
+                "preset": "amber",
+                "accent": "not-a-color",
+                "cornerRadius": 99999.0,
+                "density": "spacious",
+                "background": "image",
+                "backgroundBrightness": 99.0,
+                "backgroundOpacity": -5.0,
+                "motion": "reduced"
+            }
+        }"#;
+        let bundle = parse_preset_json(json.as_bytes()).unwrap();
+        let a = bundle.to_appearance();
+        assert_eq!(a.preset, AppearancePreset::Amber);
+        assert_eq!(a.accent, None);
+        assert_eq!(a.corner_radius, 18.0);
+        assert_eq!(a.background, BackgroundKind::Procedural);
+        assert_eq!(a.background_brightness, 1.5);
+        assert_eq!(a.background_opacity, 0.0);
+        assert_eq!(a.motion, MotionPreference::Reduced);
+        let secret = br#"{"schema":"startrail.appearance.v1","appearance":{"preset":"starport"},"cfKey":"secret"}"#;
+        assert!(parse_preset_json(secret).is_err());
+    }
+
+    #[test]
+    fn preset_export_never_truncates_existing_file_on_conflict() {
+        let root = std::env::temp_dir().join(format!("startrail-preset-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("theme.json");
+        let first = AppearancePresetBundle::from_active(
+            "初次导出",
+            ThemeMode::Dark,
+            &AppearanceSettings::with_preset(AppearancePreset::Starport),
+        );
+        save_preset_file(&file, &first).unwrap();
+        let original = fs::read(&file).unwrap();
+        assert!(save_preset_file(&file, &first).is_ok(), "相同内容应直接复用");
+        assert_eq!(fs::read(&file).unwrap(), original);
+
+        let second = AppearancePresetBundle::from_active(
+            "不同内容",
+            ThemeMode::Light,
+            &AppearanceSettings::with_preset(AppearancePreset::Aomori),
+        );
+        assert!(save_preset_file(&file, &second).is_err(), "不同内容不得截断覆盖既有文件");
+        assert_eq!(fs::read(&file).unwrap(), original, "冲突后原文件必须完好");
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不得残留临时文件");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -31,6 +31,20 @@ pub const DPAPI_ENVELOPE_PREFIX: &str = "dpapi:v1:";
 /// 非 Windows 可测试可逆转义格式前缀（**非加密**，仅用于测试/明确提示）。
 pub const PORTABLE_ENVELOPE_PREFIX: &str = "portable:v1:";
 
+/// Win32 错误码是否表明 DPAPI 本身不可用（而非凭据损坏/密钥不匹配）。
+/// 仅按数值判断，绝不读取或输出系统错误文本。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_dpapi_unavailable_code(code: u32) -> bool {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_PROC_NOT_FOUND: u32 = 127;
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_PROC_NOT_FOUND
+    )
+}
+
 /// 错误类型保持静态、无 payload：无论如何格式化都不会输出凭据内容。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretError {
@@ -314,11 +328,6 @@ mod dpapi {
     const CRYPTPROTECT_LOCAL_MACHINE: u32 = 0x0000_0004;
     const _: () = assert!(CRYPTPROTECT_UI_FORBIDDEN & CRYPTPROTECT_LOCAL_MACHINE == 0);
 
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
-    const ERROR_PATH_NOT_FOUND: u32 = 3;
-    const ERROR_PROC_NOT_FOUND: u32 = 127;
-
     /// 应用域分离熵（仅用于区分 StarTrail 数据；不是用户秘密）。
     const ENTROPY: &[u8] = b"startrail-core:dpapi:v1:current-user";
 
@@ -383,12 +392,10 @@ mod dpapi {
     }
 
     /// 分类 FFI 失败；绝不读取/返回任何系统错误文本或数据内容。
-    fn classify_failure(default_err: SecretError) -> SecretError {
-        let code = unsafe { GetLastError() };
-        if matches!(
-            code,
-            ERROR_ACCESS_DENIED | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_PROC_NOT_FOUND
-        ) {
+    /// `code` 必须在同一次 FFI 调用所在的 unsafe 块内立即捕获，
+    /// 否则随后的 LocalFree 等 Win32 调用可能覆盖 GetLastError。
+    fn classify_failure(code: u32, default_err: SecretError) -> SecretError {
+        if super::is_dpapi_unavailable_code(code) {
             AVAILABLE.store(false, Ordering::SeqCst);
             SecretError::DpapiUnavailable
         } else {
@@ -439,8 +446,8 @@ mod dpapi {
         let entropy = entropy_blob();
         let mut output = DataBlob::empty();
         // 仅 CRYPTPROTECT_UI_FORBIDDEN；无 LOCAL_MACHINE，无 prompt struct。
-        let ok = unsafe {
-            CryptProtectData(
+        let (ok, code) = unsafe {
+            let ok = CryptProtectData(
                 &input,
                 null(),
                 &entropy,
@@ -448,11 +455,12 @@ mod dpapi {
                 null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
-            )
+            );
+            (ok, if ok == 0 { GetLastError() } else { 0 })
         };
         // input 不拥有内存，无需释放。
         let out = if ok == 0 {
-            Err(classify_failure(SecretError::DpapiUnavailable))
+            Err(classify_failure(code, SecretError::DpapiUnavailable))
         } else {
             encode_output_blob(&output, MAX_PAYLOAD_BYTES, DPAPI_ENVELOPE_PREFIX)
         };
@@ -475,8 +483,8 @@ mod dpapi {
         let entropy = entropy_blob();
         let mut descr: *mut u16 = null_mut();
         let mut output = DataBlob::empty();
-        let ok = unsafe {
-            CryptUnprotectData(
+        let (ok, code) = unsafe {
+            let ok = CryptUnprotectData(
                 &input,
                 &mut descr,
                 &entropy,
@@ -484,7 +492,8 @@ mod dpapi {
                 null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
-            )
+            );
+            (ok, if ok == 0 { GetLastError() } else { 0 })
         };
         unsafe { zeroize_slice(&mut cipher) };
         if !descr.is_null() {
@@ -492,7 +501,7 @@ mod dpapi {
             unsafe { let _ = LocalFree(descr.cast::<c_void>()); }
         }
         let out = if ok == 0 {
-            Err(classify_failure(SecretError::IntegrityFailure))
+            Err(classify_failure(code, SecretError::IntegrityFailure))
         } else {
             copy_output_blob(&output)
         };
@@ -633,6 +642,16 @@ mod tests {
         // 超大信封必须在分配/解码前直接拒绝。
         let huge = format!("{}00", "a".repeat(MAX_ENVELOPE_BYTES + 1));
         assert_eq!(unprotect_secret_bytes(huge.as_bytes()), Err(SecretError::TooLarge));
+    }
+
+    #[test]
+    fn dpapi_unavailable_codes_are_classified_without_system_text() {
+        for unavailable in [2u32, 3, 5, 127] {
+            assert!(is_dpapi_unavailable_code(unavailable));
+        }
+        for integrity in [0u32, 13, 87, 2147483648] {
+            assert!(!is_dpapi_unavailable_code(integrity));
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::platform::{safe_local_dir, valid_https_url};
 use super::theme::{load_system_font, system_font_candidates};
 use super::widgets::BannerLevel;
-use super::worker::{Payload, RequestKind, Worker};
+use super::worker::{Payload, RequestKind, UiEvent, Worker};
 use super::{Page, StarTrailApp};
 use egui::Context;
 use startrail_core::config::{default_data_dir, InstanceCreate, Store};
@@ -172,10 +172,63 @@ fn task_manager_listener_updates_ui_and_honors_cancel() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn stale_tasks_snapshot_does_not_overwrite_newer_task_update() {
+    let (root, store) = temp_store("task-snapshot");
+    let svc = Arc::new(mock_service(store.clone()));
+    let ctx = Context::default();
+    let mut app = StarTrailApp::from_ctx(&ctx, svc.clone());
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let closing = app.closing.clone();
+    for _ in 0..1500 {
+        app.tick(&ctx);
+        if !app.worker.busy.contains_key(&RequestKind::Tasks) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.worker.busy.contains_key(&RequestKind::Tasks));
+    assert!(app.worker.start(RequestKind::Tasks, &ctx, &closing, move || {
+        let _ = entered_tx.send(());
+        release_rx.recv().map_err(|_| CoreError::Cancelled)?;
+        Ok(Payload::Tasks(vec![TaskInfo {
+            id: "snap-1".into(),
+            status: TaskStatus::Running,
+            updated_at: 100,
+            ..Default::default()
+        }]))
+    }).is_some());
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    app.worker.tx.send(UiEvent {
+        seq: 0,
+        kind: None,
+        payload: Ok(Payload::TaskUpdate(TaskInfo {
+            id: "snap-1".into(),
+            status: TaskStatus::Done,
+            updated_at: 200,
+            ..Default::default()
+        })),
+    }).unwrap();
+    release_tx.send(()).unwrap();
+    for _ in 0..1500 {
+        app.tick(&ctx);
+        if !app.worker.busy.contains_key(&RequestKind::Tasks) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.worker.busy.contains_key(&RequestKind::Tasks));
+    let info = app.tasks.iter().find(|t| t.id == "snap-1").unwrap();
+    assert_eq!(info.status, TaskStatus::Done);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // ---- 本轮新接口的 mock provider + 临时 fixture（不访问真实账号/API key/网络） ----
 
 use super::helpers::{json_str, json_u64, modrinth_version_compatible};
-use super::worker::UiEvent;
 use serde_json::{json, Value};
 use startrail_core::contracts::{AppService, MockModProvider, ModProvider};
 use startrail_core::model::{
@@ -811,6 +864,47 @@ fn account_worker_queue_preserves_ms_secrets_and_never_marks_offline_official() 
 }
 
 #[test]
+fn stale_account_snapshot_cannot_override_newer_offline_mutation() {
+    let (root, store) = temp_store("account-stale-snapshot");
+    let official_auth = StoredAuth {
+        access_token: "fake-stale-ms-token-0001".into(),
+        refresh_token: Some("fake-stale-ms-refresh-0002".into()),
+        username: "OfficialTester".into(),
+        uuid: "12345678-1234-1234-1234-123456789abc".into(),
+        expires_at: u64::MAX,
+        ..Default::default()
+    };
+    store.set_auth(official_auth.clone()).unwrap();
+    let secrets_before = std::fs::read(root.join("secrets.json")).unwrap();
+
+    let (ctx, mut app, _) = account_test_app(store.clone());
+    let stale = app.account.clone();
+    assert!(stale.is_official_signed_in());
+
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("Steve_01".into()));
+    wait_until(&ctx, &mut app, |a| !a.account_busy() && a.account.mode == AccountMode::Offline);
+    assert_eq!(app.account.display_name(), Some("Steve_01"));
+    assert!(!app.account.is_official_signed_in());
+
+    let stale_seq = app.worker.seq + 1;
+    app.worker.busy.insert(RequestKind::AccountSnapshot, stale_seq);
+    app.worker.tx.send(UiEvent {
+        seq: stale_seq,
+        kind: Some(RequestKind::AccountSnapshot),
+        payload: Ok(Payload::AccountSnapshot(stale, 0)),
+    }).unwrap();
+    app.tick(&ctx);
+    assert!(!app.worker.is_busy(RequestKind::AccountSnapshot));
+    assert_eq!(app.account.mode, AccountMode::Offline);
+    assert_eq!(app.account.display_name(), Some("Steve_01"));
+    assert!(!app.account.is_official_signed_in());
+    assert_eq!(store.get_auth(), Some(official_auth));
+    assert_eq!(std::fs::read(root.join("secrets.json")).unwrap(), secrets_before);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn home_launch_wiring_omits_token_in_offline_mode_and_restores_on_microsoft_switch() {
     let (root, store) = temp_store("account-launch-wiring");
     let inst = store.create_instance(InstanceCreate {
@@ -857,5 +951,43 @@ fn home_launch_wiring_omits_token_in_offline_mode_and_restores_on_microsoft_swit
         Some((AccountMode::Microsoft, Some("fake-launch-ms-token-9999".into())))
     );
 
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn exited_process_does_not_count_as_running_in_logs_view() {
+    let (root, store) = temp_store("logs-running-state");
+    let (ctx, mut app, _) = account_test_app(store);
+    app.page = Page::Logs;
+    app.running = vec![RunningProcess {
+        instance_id: "inst-1".into(),
+        pid: 4242,
+        started_at: 1_700_000_000_000,
+        exit_code: Some(0),
+        running: false,
+    }];
+    let text = render_collect_text(&ctx, &mut app, [1100.0, 760.0]);
+    assert!(text.contains("运行中进程 (0)"), "recent exit must not be counted as running: {text}");
+    assert!(text.contains("退出码 0") && text.contains("已退出"), "return log must keep exit status: {text}");
+    assert!(!text.contains("当前没有运行中的游戏进程"), "empty state contradicts recent exit record");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn install_for_instance_without_loader_version_opens_editor_without_doomed_task() {
+    let (root, store) = temp_store("install-missing-lv");
+    let (ctx, mut app, _) = account_test_app(store);
+    let inst = Instance {
+        id: "inst-fabric".into(),
+        name: "Fabric 实例".into(),
+        version_id: "1.21.1".into(),
+        loader: startrail_core::model::LoaderType::Fabric,
+        loader_version: None,
+        ..Default::default()
+    };
+    app.install_for_instance(&ctx, &inst);
+    assert!(!app.busy(RequestKind::VersionInstall), "安装任务必然失败，不应入队");
+    assert!(app.dialogs.instance_editor.is_some(), "应打开实例编辑器填写加载器版本");
+    assert!(app.toasts.iter().any(|(lvl, msg)| *lvl == BannerLevel::Error && msg.contains("加载器版本")));
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -186,14 +186,16 @@ impl StarTrailApp {
     pub(super) fn draw_dialogs(&mut self, ctx: &egui::Context) {
         let p = self.palette;
 
-        if let Some(editor) = self.dialogs.instance_editor.clone() {
+        if let Some(mut editor) = self.dialogs.instance_editor.clone() {
             let heading = if editor.editing_id.is_some() { "编辑实例" } else { "新建实例" };
-            let closed = widgets::modal_window(ctx, &p, "startrail-instance-editor", heading, |ui, p, _close| {
-                self.draw_instance_editor(ctx, ui, p, editor);
-            });
-            if closed {
-                self.dialogs.instance_editor = None;
-            }
+            let closed = widgets::modal_window_with_actions(
+                ctx,
+                &p,
+                "startrail-instance-editor",
+                heading,
+                |ui, p, close, actions| self.draw_instance_editor(ctx, ui, p, &mut editor, close, actions),
+            );
+            self.dialogs.instance_editor = if closed { None } else { Some(editor) };
         }
 
         if let Some((id, mut new_name, mut copy_files)) = self.dialogs.clone.clone() {
@@ -662,8 +664,22 @@ impl StarTrailApp {
         });
     }
 
-    fn draw_instance_editor(&mut self, ctx: &egui::Context, ui: &mut Ui, p: &Palette, mut ed: InstanceEditor) {
-        let mut close = false;
+    fn draw_instance_editor(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        p: &Palette,
+        ed: &mut InstanceEditor,
+        close: &mut bool,
+        actions: bool,
+    ) {
+        if actions {
+            ui.add_space(10.0);
+            widgets::hairline(ui, p);
+            ui.add_space(8.0);
+            self.draw_instance_editor_actions(ctx, ui, p, ed, close);
+            return;
+        }
         widgets::muted(ui, p, "独立目录会为每个实例隔离存档、模组与配置；共享目录指向统一 .minecraft。");
         ui.add_space(6.0);
 
@@ -744,7 +760,16 @@ impl StarTrailApp {
             ui.add(egui::TextEdit::singleline(&mut ed.accent).desired_width(90.0));
         });
 
-        ui.add_space(10.0);
+    }
+
+    fn draw_instance_editor_actions(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        p: &Palette,
+        ed: &mut InstanceEditor,
+        close: &mut bool,
+    ) {
         ui.horizontal(|ui| {
             let ok = !ed.name.trim().is_empty() && !ed.version_id.trim().is_empty() && !ed.pending;
             if widgets::primary_btn(ui, p, if ed.editing_id.is_some() { "保存修改" } else { "创建实例" }, ok) {
@@ -791,13 +816,12 @@ impl StarTrailApp {
                         Ok(Payload::Unit(format!("已创建实例「{}」", inst.name)))
                     });
                 }
-                close = true;
+                *close = true;
             }
             if widgets::ghost_btn(ui, p, "取消", true) {
-                close = true;
+                *close = true;
             }
         });
-        self.dialogs.instance_editor = if close { None } else { Some(ed) };
     }
 
     fn draw_path_picker(&mut self, ctx: &egui::Context, ui: &mut Ui, p: &Palette, mut pk: PathPicker) {
@@ -904,9 +928,8 @@ impl StarTrailApp {
                 self.settings_ui.java_error = None;
                 self.settings_ui.ms_error = None;
                 if let Some(ed) = self.dialogs.instance_editor.as_mut() {
-                    ed.java_path = path.clone();
-                }
-                if self.settings.java_path.as_deref() != Some(path.as_str()) {
+                    ed.java_path = path;
+                } else if self.settings.java_path.as_deref() != Some(path.as_str()) {
                     self.patch_settings(
                         ctx,
                         startrail_core::model::SettingsPatch {

@@ -317,16 +317,14 @@ pub fn version_compatible(java_version: &str, release_version: &str) -> bool {
 /// 将 JAVA_HOME / 安装根目录解析为 `java(.exe)` 可执行文件；已指向 `bin` 时不重复追加。
 pub fn candidate_java_exe(dir: &Path, is_windows: bool) -> PathBuf {
     let exe = if is_windows { "java.exe" } else { "java" };
-    let raw = dir.to_string_lossy();
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    let p = Path::new(trimmed);
-    if p.file_name()
+    if dir
+        .file_name()
         .map(|n| n.eq_ignore_ascii_case("bin"))
         .unwrap_or(false)
     {
-        p.join(exe)
+        dir.join(exe)
     } else {
-        p.join("bin").join(exe)
+        dir.join("bin").join(exe)
     }
 }
 
@@ -858,9 +856,23 @@ impl JavaHost {
             return entries.clone();
         }
         std::env::var_os("PATH")
-            .map(|v| std::env::split_paths(&v).collect())
+            .map(|v| normalize_path_entries(&v))
             .unwrap_or_default()
     }
+}
+
+pub fn normalize_path_entries(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(raw)
+        .map(|p| {
+            let s = p.to_string_lossy();
+            let trimmed = s.trim().trim_matches('"');
+            if trimmed.len() == s.len() {
+                p
+            } else {
+                PathBuf::from(trimmed)
+            }
+        })
+        .collect()
 }
 
 /// 网络/执行接缝：生产使用 `DefaultRuntimeAdapter`，测试可提供元数据/ZIP/伪 Java 执行。

@@ -112,6 +112,7 @@ pub struct StarTrailApp {
     pub(super) account_ui: AccountCenterUi,
     pub(super) account_queue: VecDeque<AccountAction>,
     pub(super) account_inflight: Option<(u64, AccountAction)>,
+    pub(super) account_generation: u64,
     pub(super) cf_key: CFKeyStatus,
     pub(super) java_detected: Vec<JavaInfo>,
     pub(super) java_managed: Vec<JavaInfo>,
@@ -168,6 +169,7 @@ impl StarTrailApp {
             account_ui: AccountCenterUi::default(),
             account_queue: VecDeque::new(),
             account_inflight: None,
+            account_generation: 0,
             cf_key: CFKeyStatus::default(),
             java_detected: Vec::new(),
             java_managed: Vec::new(),
@@ -197,9 +199,10 @@ impl StarTrailApp {
         self.dispatch(ctx, RequestKind::Installed, move || Ok(Payload::Installed(svc.manifests.list_installed()?)));
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::Manifest, move || Ok(Payload::Manifest(svc.manifests.fetch_manifest(false)?)));
+        let gen = self.account_generation;
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::AccountSnapshot, move || {
-            Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+            Ok(Payload::AccountSnapshot(svc.account_snapshot(), gen))
         });
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::CfKeyStatus, move || Ok(Payload::CfKey(svc.mods.cf_key_status())));
@@ -263,9 +266,10 @@ impl StarTrailApp {
     }
 
     pub(super) fn refresh_account(&mut self, ctx: &egui::Context) {
+        let gen = self.account_generation;
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::AccountSnapshot, move || {
-            Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+            Ok(Payload::AccountSnapshot(svc.account_snapshot(), gen))
         });
     }
 
@@ -305,10 +309,11 @@ impl StarTrailApp {
                 self.dialogs.ms_login = true;
             }
             AccountAction::LogoutMicrosoft => {
+                let gen = self.account_generation;
                 let svc = self.service.clone();
                 self.dispatch(ctx, RequestKind::AuthLogout, move || {
                     let _ = svc.auth.logout()?;
-                    Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+                    Ok(Payload::AccountSnapshot(svc.account_snapshot(), gen))
                 });
             }
             AccountAction::CreateOffline(_)
@@ -439,7 +444,7 @@ impl StarTrailApp {
                             self.sync_visuals(ctx);
                         }
                         if ev.kind == Some(RequestKind::SettingsSave)
-                            && self.settings_ui.appearance_pending_seq.map(|s| s == ev.seq).unwrap_or(true)
+                            && self.settings_ui.appearance_pending_seq.is_some_and(|s| s == ev.seq)
                         {
                             self.on_settings_saved(ctx);
                         }
@@ -457,7 +462,15 @@ impl StarTrailApp {
                             }
                         }
                     }
-                    Payload::Tasks(t) => self.tasks = t,
+                    Payload::Tasks(t) => {
+                        for task in t {
+                            match self.tasks.iter_mut().find(|x| x.id == task.id) {
+                                Some(cur) if task.updated_at > cur.updated_at => *cur = task,
+                                Some(_) => {}
+                                None => self.tasks.push(task),
+                            }
+                        }
+                    }
                     Payload::TaskUpdate(t) => {
                         if let Some(pos) = self.tasks.iter().position(|x| x.id == t.id) {
                             self.tasks[pos] = t.clone();
@@ -582,17 +595,22 @@ impl StarTrailApp {
                         self.account.microsoft = a;
                         self.account_ui.sync_snapshot(&self.account);
                     }
-                    Payload::AccountSnapshot(snap) => {
-                        if ev.kind == Some(RequestKind::AuthLogout) {
-                            self.account_ui.on_ms_logged_out();
-                            self.notify(BannerLevel::Info, "已退出微软正版登录");
+                    Payload::AccountSnapshot(snap, gen) => {
+                        let logout = ev.kind == Some(RequestKind::AuthLogout);
+                        if gen >= self.account_generation || logout {
+                            if logout {
+                                self.account_generation = self.account_generation.saturating_add(1);
+                                self.account_ui.on_ms_logged_out();
+                                self.notify(BannerLevel::Info, "已退出微软正版登录");
+                            }
+                            self.auth = snap.microsoft.clone();
+                            self.account = snap;
+                            self.account_ui.sync_snapshot(&self.account);
                         }
-                        self.auth = snap.microsoft.clone();
-                        self.account = snap;
-                        self.account_ui.sync_snapshot(&self.account);
                     }
                     Payload::AccountMutationDone(outcome, snap) => {
                         self.account_inflight = None;
+                        self.account_generation = self.account_generation.saturating_add(1);
                         self.auth = snap.microsoft.clone();
                         self.account = snap;
                         self.account_ui.sync_snapshot(&self.account);

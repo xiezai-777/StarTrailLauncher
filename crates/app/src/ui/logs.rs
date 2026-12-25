@@ -27,7 +27,7 @@ impl StarTrailApp {
             ui,
             &p,
             Icon::Play,
-            &format!("运行中进程 ({})", self.running.len()),
+            &format!("运行中进程 ({})", self.active_running_count()),
             self,
             |app, ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -60,6 +60,9 @@ impl StarTrailApp {
                                     .map(|i| i.name.clone())
                                     .unwrap_or_else(|| proc.instance_id.clone());
                                 ui.label(RichText::new(name).size(14.0).strong().color(p.text));
+                                if !proc.running {
+                                    widgets::badge(ui, &p, "已退出", None);
+                                }
                                 widgets::badge(
                                     ui,
                                     &p,

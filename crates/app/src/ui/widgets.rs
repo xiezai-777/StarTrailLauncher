@@ -44,6 +44,15 @@ pub fn card_title_text(text: impl Into<String>) -> RichText {
     bold_text(text).size(theme::fonts::CARD_TITLE_SIZE)
 }
 
+/// 键盘焦点可见描边：与侧栏导航保持同一视觉强度，未聚焦时不绘制。
+pub fn focus_stroke(p: &Palette, resp: &egui::Response) -> Stroke {
+    if resp.has_focus() {
+        Stroke::new(1.6, p.accent)
+    } else {
+        Stroke::NONE
+    }
+}
+
 pub fn card_frame(p: &Palette, selected: bool) -> Frame {
     Frame::default()
         .fill(if selected { p.surface_elevated } else { p.surface })
@@ -268,6 +277,7 @@ pub fn launch_cta(
     } else {
         resp
     };
+    painter.rect_stroke(rect.expand(2.0), radius, focus_stroke(p, &resp), StrokeKind::Outside);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, heading.to_owned()));
     enabled && resp.clicked()
 }
@@ -351,6 +361,7 @@ pub fn segmented_tabs<'a>(
                     let fg = if active { p.accent_soft_text } else { p.muted };
                     ui.painter().rect_filled(rect, inner_r, fill);
                     ui.painter().rect_stroke(rect, inner_r, stroke, StrokeKind::Inside);
+                    ui.painter().rect_stroke(rect.expand(1.0), inner_r, focus_stroke(p, &resp), StrokeKind::Outside);
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font_id.clone(), fg);
                     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -402,6 +413,12 @@ pub fn elided_label(ui: &mut Ui, p: &Palette, text: &str, size: f32, available: 
     let label = egui::Label::new(RichText::new(shown).font(font_id).color(p.text))
         .sense(Sense::click());
     let resp = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().rect_stroke(
+        resp.rect.expand(2.0),
+        CornerRadius::same(4),
+        focus_stroke(p, &resp),
+        StrokeKind::Outside,
+    );
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text.to_owned()));
     if elided {
         resp.on_hover_text(text.to_owned())
@@ -702,12 +719,25 @@ pub struct MenuAction<'a> {
 
 /// 原生主题化溢出菜单（用于实例卡片/Hero 的次要操作：编辑、克隆、目录、删除等）。
 /// 点击触发按钮打开浮动菜单，点击菜单项、Esc 或点击外部自动关闭；返回被点击项的 `id`。
-#[allow(deprecated)]
 pub fn overflow_menu<'a>(
     ui: &mut Ui,
     p: &Palette,
     menu_salt: &str,
     button_label: &str,
+    items: &[MenuAction<'a>],
+) -> Option<&'a str> {
+    let accessible = if button_label.is_empty() { "更多操作" } else { button_label };
+    overflow_menu_accessible(ui, p, menu_salt, button_label, accessible, items)
+}
+
+/// 同 [`overflow_menu`]，但允许为多个同图标触发按钮提供可区分的无障碍名称（如附带实例名）。
+#[allow(deprecated)]
+pub fn overflow_menu_accessible<'a>(
+    ui: &mut Ui,
+    p: &Palette,
+    menu_salt: &str,
+    button_label: &str,
+    accessible_label: &str,
     items: &[MenuAction<'a>],
 ) -> Option<&'a str> {
     let state_id = Id::new("startrail-overflow-open");
@@ -732,6 +762,7 @@ pub fn overflow_menu<'a>(
     let radius = CornerRadius::same((p.radius - 2.0).clamp(3.0, 12.0) as u8);
     ui.painter().rect_filled(rect, radius, fill);
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    ui.painter().rect_stroke(rect.expand(1.0), radius, focus_stroke(p, &resp), StrokeKind::Outside);
     let ir = Rect::from_min_size(
         pos2(rect.left() + pad.x, rect.center().y - icon_size * 0.5),
         vec2(icon_size, icon_size),
@@ -740,8 +771,7 @@ pub fn overflow_menu<'a>(
     if !label.is_empty() {
         ui.painter().text(pos2(ir.right() + 5.0, rect.center().y), Align2::LEFT_CENTER, label, font_id, fg);
     }
-    let accessible = if label.is_empty() { "更多操作" } else { label };
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.to_owned()));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible_label.to_owned()));
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
     if resp.clicked() {
@@ -770,6 +800,7 @@ pub fn overflow_menu<'a>(
     };
 
     let mut chosen: Option<&'a str> = None;
+    let mut first_enabled: Option<Id> = None;
     let area_resp = egui::Area::new(this_id.with("popup"))
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
@@ -810,6 +841,10 @@ pub fn overflow_menu<'a>(
                             p.text
                         };
                         ui.painter().rect_filled(r, CornerRadius::same(5), row_fill);
+                        ui.painter().rect_stroke(r, CornerRadius::same(5), focus_stroke(p, &b), StrokeKind::Inside);
+                        if item.enabled && first_enabled.is_none() {
+                            first_enabled = Some(b.id);
+                        }
                         let ir = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 7.0), vec2(14.0, 14.0));
                         icons::paint(ui.painter(), ir, item.icon, row_fg);
                         ui.painter().text(
@@ -827,6 +862,14 @@ pub fn overflow_menu<'a>(
                 });
         });
 
+    if resp.has_focus()
+        && !first_enabled.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    {
+        if let Some(id) = first_enabled {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let clicked_outside = ctx.input(|i| {
         i.pointer.any_pressed()
@@ -837,11 +880,13 @@ pub fn overflow_menu<'a>(
     if chosen.is_some() || esc || clicked_outside {
         ctx.memory_mut(|m| m.data.insert_temp::<Option<Id>>(state_id, None));
     }
+    if esc && chosen.is_none() {
+        resp.request_focus();
+    }
     chosen
 }
 
 /// 居中模态窗：返回是否应关闭弹窗（标题栏关闭按钮、Esc 或内容区确认）。
-#[allow(deprecated)]
 pub fn modal_window(
     ctx: &egui::Context,
     p: &Palette,
@@ -849,12 +894,42 @@ pub fn modal_window(
     heading: &str,
     body: impl FnOnce(&mut Ui, &Palette, &mut bool),
 ) -> bool {
+    let max_body_h = (ctx.content_rect().height() - 124.0).max(180.0);
+    let mut body = Some(body);
+    modal_window_core(ctx, p, id, heading, max_body_h, |ui, p, close, actions| {
+        if !actions {
+            body.take().expect("modal body drawn once")(ui, p, close);
+        }
+    })
+}
+
+/// 同 [`modal_window`]，但把操作区固定在滚动正文之外，矮窗口下仍始终可见；
+/// 回调的 `actions` 参数区分正文阶段与固定操作区阶段。
+pub fn modal_window_with_actions(
+    ctx: &egui::Context,
+    p: &Palette,
+    id: &str,
+    heading: &str,
+    draw: impl FnMut(&mut Ui, &Palette, &mut bool, bool),
+) -> bool {
+    let max_body_h = (ctx.content_rect().height() - 210.0).max(140.0);
+    modal_window_core(ctx, p, id, heading, max_body_h, draw)
+}
+
+#[allow(deprecated)]
+fn modal_window_core(
+    ctx: &egui::Context,
+    p: &Palette,
+    id: &str,
+    heading: &str,
+    max_body_h: f32,
+    mut draw: impl FnMut(&mut Ui, &Palette, &mut bool, bool),
+) -> bool {
     let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Modal::new(Id::new(id)).show(ctx, |ui| {
         modal_frame(p).show(ui, |ui| {
             let screen = ctx.content_rect();
             let max_w = (screen.width() - 64.0).clamp(300.0, 620.0);
-            let max_body_h = (screen.height() - 124.0).max(180.0);
             ui.set_max_width(max_w);
             ui.horizontal(|ui| {
                 title(ui, p, heading);
@@ -871,8 +946,9 @@ pub fn modal_window(
                 .id_salt(format!("{id}-body-scroll"))
                 .max_height(max_body_h)
                 .show(ui, |ui| {
-                    body(ui, p, &mut closed);
+                    draw(ui, p, &mut closed, false);
                 });
+            draw(ui, p, &mut closed, true);
         });
     });
     closed
@@ -1010,6 +1086,114 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|cs| matches!(&cs.shape, Shape::Text(t) if t.galley.job.text == "启动游戏")));
+    }
+
+    #[test]
+    fn keyboard_focus_draws_visible_ring_on_custom_controls() {
+        let ctx = test_ctx();
+        let p = theme::for_mode(ThemeMode::Dark);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let items = [
+            MenuAction { id: "edit", icon: Icon::Edit, label: "编辑实例", danger: false, enabled: true },
+        ];
+        let mut draw = |ui: &mut Ui| {
+            let _ = launch_cta(ui, &p, Icon::Play, "启动游戏", "", false, true, 224.0);
+            let _ = overflow_menu_accessible(ui, &p, "focus-test-menu", "更多", "实例 A 更多操作", &items);
+        };
+        let focus_rings = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().filter(|cs| matches!(
+                &cs.shape,
+                Shape::Rect(r) if r.stroke.color == p.accent && (r.stroke.width - 1.6).abs() < 0.01
+            )).map(|cs| match &cs.shape {
+                Shape::Rect(r) => r.rect,
+                _ => Rect::NOTHING,
+            }).collect::<Vec<_>>()
+        };
+        let mut input = RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input.clone(), &mut draw);
+        out.textures_delta.clear();
+        assert!(focus_rings(&out.shapes).is_empty(), "未聚焦时不应绘制焦点环");
+
+        let tab = || egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        input.events.push(tab());
+        let mut out = ctx.run_ui(input.clone(), &mut draw);
+        out.textures_delta.clear();
+        let cta_ring = focus_rings(&out.shapes);
+        assert_eq!(cta_ring.len(), 1, "Tab 聚焦主操作后应绘制唯一焦点环");
+
+        input.events.clear();
+        input.events.push(tab());
+        let mut out = ctx.run_ui(input, &mut draw);
+        out.textures_delta.clear();
+        let menu_ring = focus_rings(&out.shapes);
+        assert_eq!(menu_ring.len(), 1, "Tab 移至溢出菜单按钮后焦点环应随之移动");
+        assert_ne!(cta_ring[0], menu_ring[0], "焦点环应跟随实际焦点位置");
+    }
+
+    #[test]
+    fn overflow_menu_keyboard_entry_and_distinct_accessible_names() {
+        let ctx = test_ctx();
+        let p = theme::for_mode(ThemeMode::Dark);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let items = [
+            MenuAction { id: "edit", icon: Icon::Edit, label: "编辑实例", danger: false, enabled: true },
+            MenuAction { id: "delete", icon: Icon::Trash, label: "删除实例", danger: true, enabled: true },
+        ];
+        let chosen = std::cell::Cell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            chosen.set(overflow_menu_accessible(ui, &p, "inst-card-menu-A", "", "实例 A 更多操作", &items));
+        };
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut input = RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            ..Default::default()
+        };
+        input.events.push(key(egui::Key::Tab));
+        let mut out = ctx.run_ui(input.clone(), &mut draw);
+        out.textures_delta.clear();
+
+        input.events.clear();
+        input.events.push(key(egui::Key::Enter));
+        let mut out = ctx.run_ui(input.clone(), &mut draw);
+        out.textures_delta.clear();
+        assert!(out.platform_output.events.iter().any(|e| matches!(
+            e,
+            egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some("实例 A 更多操作")
+        )), "溢出菜单触发按钮应暴露可区分的无障碍名称");
+
+        input.events.clear();
+        chosen.set(None);
+        let mut out = ctx.run_ui(input.clone(), &mut draw);
+        out.textures_delta.clear();
+        assert_eq!(chosen.get(), None);
+        assert!(ctx.memory(|m| m.focused()).is_some(), "打开菜单后应将键盘焦点移至首个可用菜单项");
+
+        input.events.push(key(egui::Key::Enter));
+        chosen.set(None);
+        let mut out = ctx.run_ui(input, &mut draw);
+        out.textures_delta.clear();
+        assert_eq!(chosen.get(), Some("edit"), "打开菜单后应将键盘焦点移至首个可用菜单项");
+        assert!(out.platform_output.events.iter().any(|e| matches!(
+            e,
+            egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some("编辑实例")
+        )), "Enter 应激活已聚焦的菜单项");
     }
 
     #[test]

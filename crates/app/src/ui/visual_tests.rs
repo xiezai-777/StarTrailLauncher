@@ -5,7 +5,8 @@
 use super::home::{card_min_height, grid_layout, GRID_GAP, GRID_MAX_COLS, GRID_MIN_CARD};
 use super::settings::settings_columns;
 use super::theme;
-use super::visual::{capture, capture_with_events, FrameCapture};
+use super::visual::{capture, capture_with_events, capture_with_scale, FrameCapture};
+use super::widgets::BannerLevel;
 use super::{Page, StarTrailApp};
 use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2};
 use startrail_core::config::{InstanceCreate, Store};
@@ -184,6 +185,9 @@ fn settings_two_columns_are_bounded_and_collapse_when_narrow() {
     assert!(settings_columns(800.0, 14.0).is_some(), "800 宽应容纳双栏");
     let (l2, r2) = settings_columns(1600.0 - 206.0, 14.0).unwrap();
     assert!(l2 > l && r2 > r);
+    let desktop_content = |w: f32| w - 222.0 - 40.0;
+    assert!(800.0 - 28.0 < 900.0 && desktop_content(1160.0) < 900.0, "800/1160 应折叠为单列");
+    assert!(desktop_content(1600.0) >= 900.0 && settings_columns(desktop_content(1600.0), 16.0).is_some());
 }
 
 #[test]
@@ -424,4 +428,112 @@ fn account_modal_and_offline_home_geometry_across_themes_and_sizes() {
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+#[test]
+fn responsive_dialogs_keep_actions_visible_and_clipped_across_matrix() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let c = ctx();
+        let (root, _store, mut app) = fixture(&format!("modal-matrix-{mode:?}"), 5, true, mode, &c);
+        let inst = app.instances[0].clone();
+        app.page = Page::Home;
+        for &size in VIEWPORTS.iter() {
+            for kind in ["editor", "clone", "delete"] {
+                match kind {
+                    "editor" => app.dialogs.open_instance_editor(Some(&inst)),
+                    "clone" => app.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
+                    _ => app.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone()),
+                }
+                let label = format!("modal-{kind}-{mode:?}-{:?}", size);
+                let _ = capture(&c, size, &mut app, &format!("{label}-warmup"));
+                let frame = capture(&c, size, &mut app, &label);
+                assert_frame(&frame, Page::Home);
+                assert!(frame.text.contains("关闭"), "{label}: 弹窗缺少关闭按钮");
+                let expected = match kind {
+                    "editor" => ["编辑实例", "保存修改", "取消"],
+                    "clone" => ["克隆实例", "确认克隆", "取消"],
+                    _ => ["确认删除实例", "永久删除", "取消"],
+                };
+                for s in expected {
+                    assert!(frame.text.contains(s), "{label}: 弹窗缺少 {s}");
+                }
+                if kind == "editor" {
+                    assert!(frame.text.contains(&inst.name), "{label}: 编辑器未显示长实例名");
+                }
+                app.dialogs.instance_editor = None;
+                app.dialogs.clone = None;
+                app.dialogs.delete_instance = None;
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn hero_primary_cta_is_visible_and_unoccluded_at_target_viewports() {
+    let cta_labels = [
+        "安装游戏与加载器", "选择离线档案", "登录微软账号", "前往配置",
+        "启动游戏", "停止游戏", "创建第一个实例",
+    ];
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let c = ctx();
+        let (root, _store, mut app) = fixture(&format!("cta-{mode:?}"), 5, true, mode, &c);
+        app.page = Page::Home;
+        for &size in VIEWPORTS.iter() {
+            let label = format!("cta-{mode:?}-{:?}", size);
+            let frame = capture(&c, size, &mut app, &label);
+            assert_frame(&frame, Page::Home);
+            let cta = cta_labels.iter().find_map(|l| {
+                frame.text_entries.iter()
+                    .find(|(t, r)| t == l && r.is_positive())
+                    .map(|(_, r)| (*l, *r))
+            }).unwrap_or_else(|| panic!("{label}: 主按钮标题缺失"));
+            assert!(
+                cta.1.min.x >= 0.0 && cta.1.min.y >= 0.0
+                    && cta.1.max.x <= frame.screen.max.x - 2.0
+                    && cta.1.max.y <= frame.screen.max.y - 2.0,
+                "{label}: 主按钮 `{}` 越出视口 {:?}", cta.0, cta.1
+            );
+            let area = cta.1.area();
+            for (text, r) in &frame.text_entries {
+                if text == &cta.0 || !r.is_positive() || !r.intersects(cta.1) {
+                    continue;
+                }
+                let overlap = r.intersect(cta.1).area();
+                assert!(overlap < area * 0.25, "{label}: 文本 `{text}` 遮挡主按钮 `{}`", cta.0);
+            }
+            assert!(frame.has_vertex_color(app.palette.accent), "{label}: 主按钮强调色缺失");
+
+            app.toasts.push((BannerLevel::Error, "超长错误横幅用于验证通知浮层不得覆盖首页主启动按钮与关键操作区".into()));
+            let toast_frame = capture(&c, size, &mut app, &format!("{label}-toast"));
+            assert_frame(&toast_frame, Page::Home);
+            for (text, r) in &toast_frame.text_entries {
+                if text.contains("超长错误横幅") && r.is_positive() && r.intersects(cta.1) {
+                    assert!(r.intersect(cta.1).area() < area * 0.25, "{label}: 通知浮层遮挡主按钮");
+                }
+            }
+            app.toasts.clear();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn hidpi_scaling_preserves_finite_clipped_geometry() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("hidpi", 5, true, ThemeMode::Dark, &c);
+    for &size in &[VIEWPORTS[0], VIEWPORTS[2]] {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for page in [Page::Home, Page::Settings, Page::Download] {
+                app.page = page;
+                let label = format!("hidpi-{:?}-ppp{ppp}-{page:?}", size);
+                let frame = capture_with_scale(&c, size, ppp, &mut app, &label, Vec::new());
+                assert_frame(&frame, page);
+                assert!(frame.stats.meshes > 0 && frame.stats.visible_triangles > 0);
+                assert!((frame.screen.max.x - size[0] * ppp).abs() < 0.01);
+                assert!((frame.screen.max.y - size[1] * ppp).abs() < 0.01);
+            }
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

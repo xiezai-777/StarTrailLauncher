@@ -81,7 +81,7 @@ pub enum Payload {
     Installed(Vec<InstalledVersion>),
     Manifest(VersionManifest),
     Auth(AuthStatus),
-    AccountSnapshot(AccountSnapshot),
+    AccountSnapshot(AccountSnapshot, u64),
     AccountMutationDone(AccountOutcome, AccountSnapshot),
     DeviceCode(DeviceCodeSession),
     CfKey(CFKeyStatus),
