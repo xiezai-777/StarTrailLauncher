@@ -884,8 +884,11 @@ fn java_ensure_runtime_explicit_queue_jdk_fallback_install_and_reuse() {
     assert_eq!(resolution.image_type.as_deref(), Some("jdk"));
     assert!(!resolution.reused);
     let java_path = resolution.java_path.unwrap();
-    assert!(java_path.starts_with(root.join("runtimes").join("java-21-win-x64").to_string_lossy().as_ref()));
-    assert!(java_path.ends_with("bin/java.exe"));
+    let java_file = Path::new(&java_path);
+    let runtime_root = root.join("runtimes").join("java-21-win-x64");
+    assert!(java_file.starts_with(&runtime_root));
+    assert!(java_file.ends_with(Path::new("bin").join("java.exe")));
+    assert!(java_file.is_file());
     assert_eq!(store.settings().java_path.as_deref(), Some(java_path.as_str()));
     assert_eq!(adapter.metadata_calls(), 2, "JRE 404 + JDK 回退各一次");
     assert_eq!(adapter.download_calls(), 1);
@@ -895,7 +898,7 @@ fn java_ensure_runtime_explicit_queue_jdk_fallback_install_and_reuse() {
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].major, 21);
     assert_eq!(managed[0].source, "common");
-    assert!(java_path.contains(&managed[0].path));
+    assert!(java_file.starts_with(Path::new(&managed[0].path)));
 
     // 再次 ensure_runtime 复用现有安装，不再查询元数据或下载。
     let before_meta = adapter.metadata_calls();

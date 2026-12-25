@@ -13,8 +13,8 @@ use startrail_core::version::{
     classpath_files, resolve_version, version_natives_dir, VersionContext,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,25 +32,39 @@ fn ctx() -> VersionContext {
     }
 }
 
-/// 受控节流门：周期性输出合法字节，直到测试放行或客户端断开（不会无限阻塞）。
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_GATE_WAIT: Duration = Duration::from_secs(15);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINE: usize = 8 * 1024;
+
+/// 受控节流门：周期性输出合法字节，直到测试放行、超时或客户端断开（不会无限阻塞）。
 struct DelayGate {
     released: Mutex<bool>,
     cv: std::sync::Condvar,
+    created: Instant,
 }
 
 impl DelayGate {
     fn new() -> Arc<Self> {
-        Arc::new(Self { released: Mutex::new(false), cv: std::sync::Condvar::new() })
+        Arc::new(Self {
+            released: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+            created: Instant::now(),
+        })
     }
 
-    /// 返回 true 表示已被测试放行，应尽快发完剩余字节。
+    /// 返回 true 表示已被测试放行或超时，应尽快发完剩余字节。
     fn wait_chunk(&self, interval: Duration) -> bool {
         let guard = self.released.lock().unwrap();
         if *guard {
             return true;
         }
-        let (guard, _) = self.cv.wait_timeout(guard, interval).unwrap();
-        *guard
+        let remaining = MAX_GATE_WAIT.saturating_sub(self.created.elapsed());
+        if remaining == Duration::ZERO {
+            return true;
+        }
+        let (guard, _) = self.cv.wait_timeout(guard, interval.min(remaining)).unwrap();
+        *guard || self.created.elapsed() >= MAX_GATE_WAIT
     }
 
     fn release(&self) {
@@ -152,66 +166,134 @@ impl Drop for TestServer {
     }
 }
 
+/// 有界读取一行 HTTP 头（含 CRLF/LF），防止换行拆分或部分写入时被误判为 EOF。
+fn read_header_line<R: BufRead>(reader: &mut R, used: &mut usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if buf.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&buf).trim_end_matches(&['\r', '\n'][..]).to_owned())
+            });
+        }
+        let room = MAX_HEADER_BYTES.saturating_sub(*used);
+        if room == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "HTTP headers too large"));
+        }
+        let take = avail.len().min(room);
+        if let Some(pos) = avail[..take].iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            *used += pos + 1;
+            return Ok(Some(String::from_utf8_lossy(&buf).trim_end_matches(&['\r', '\n'][..]).to_owned()));
+        }
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        *used += take;
+        if buf.len() > MAX_HEADER_LINE {
+            return Err(io::Error::new(ErrorKind::InvalidData, "HTTP header line too long"));
+        }
+    }
+}
+
+/// 按 Content-Length 完整发送响应体后 flush 并半关闭写端，确保客户端看到干净 EOF。
+fn send_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &[u8],
+    gate: Option<&DelayGate>,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    if let Some(gate) = gate {
+        // 周期发送合法字节：ureq 仅能在读取间隔响应取消；测试放行/超时后补齐剩余字节。
+        let mut sent = 0usize;
+        for chunk in body.chunks(4096) {
+            if gate.wait_chunk(Duration::from_millis(25)) {
+                break;
+            }
+            stream.write_all(chunk)?;
+            sent += chunk.len();
+        }
+        if sent < body.len() {
+            stream.write_all(&body[sent..])?;
+        }
+    } else {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    stream.shutdown(Shutdown::Write)
+}
+
 fn serve(
     mut stream: TcpStream,
     files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     hits: Arc<Mutex<BTreeMap<String, usize>>>,
     delayed: GateMap,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    // Windows 的 accept() 会继承监听器的 nonblocking；必须显式恢复阻塞后再设置有限超时。
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
+    {
+        return;
+    }
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_owned();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if line.trim().is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    *hits.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
-    let gate = delayed.lock().unwrap().get(&path).cloned();
-    let body_opt = files.lock().unwrap().get(&path).cloned();
-    let Some(body) = body_opt else {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
+    let mut used = 0usize;
+    let Some(request_line) = read_header_line(&mut reader, &mut used).ok().flatten() else {
         return;
     };
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    if stream.write_all(head.as_bytes()).is_err() {
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    let mut content_length = 0usize;
+    loop {
+        match read_header_line(&mut reader, &mut used) {
+            Ok(Some(line)) if !line.is_empty() => {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            Ok(Some(_)) => break,
+            _ => return,
+        }
+    }
+    if content_length > MAX_HEADER_BYTES
+        || method != "GET"
+        || !version.starts_with("HTTP/1.")
+        || !target.starts_with('/')
+    {
+        let _ = send_response(&mut stream, "400 Bad Request", b"bad request", None);
         return;
     }
-    if let Some(gate) = gate {
-        // 周期发送合法字节：ureq 仅能在读取间隔响应取消；测试放行后补齐剩余字节。
-        let chunk_size = 4096usize;
-        let mut sent = 0usize;
-        for chunk in body.chunks(chunk_size) {
-            if gate.wait_chunk(Duration::from_millis(25)) {
-                break;
-            }
-            if stream.write_all(chunk).is_err() {
-                return;
-            }
-            sent += chunk.len();
-        }
-        if sent < body.len() && stream.write_all(&body[sent..]).is_err() {
-            return;
-        }
+    if content_length > 0
+        && io::copy(&mut (&mut reader).take(content_length as u64), &mut io::sink()).is_err()
+    {
         return;
     }
-    let _ = stream.write_all(&body);
+    let path = target.split('?').next().unwrap_or("/").to_owned();
+    *hits.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+    let gate = delayed.lock().unwrap().get(&path).cloned();
+    let body = files.lock().unwrap().get(&path).cloned();
+    match body {
+        Some(body) => {
+            let _ = send_response(&mut stream, "200 OK", &body, gate.as_deref());
+        }
+        None => {
+            let _ = send_response(&mut stream, "404 Not Found", b"not found", None);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1060,6 +1142,46 @@ fn official_installer_verifies_sidecar_and_runs_fake_java() {
         && v.loader_version.as_deref() == Some("47.2.0") && v.inherits_from.as_deref() == Some("1.20.1")));
     assert_eq!(digest_file(&store4.paths().versions_dir().join("1.20.1/1.20.1.jar"), HashAlgorithm::Sha1).unwrap(), f_forge.client.sha1);
     assert!(ManifestProvider::verify_version(&svc4, "1.20.1-forge-47.2.0").unwrap().0);
+}
+
+#[test]
+fn split_request_headers_across_writes_get_complete_response_and_eof() {
+    let server = TestServer::start();
+    let body = b"split-request-complete-body".to_vec();
+    let spec = server.put("split-probe", body.clone());
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+
+    // 请求行与头部分多次写入，未发空行前服务端不得提前响应（确定性协调，无任意 sleep）。
+    stream.write_all(b"GE").unwrap();
+    stream.write_all(b"T /split-probe HTTP/1.1\r\n").unwrap();
+    stream.write_all(b"Host: 127.0.0.1\r\n").unwrap();
+    stream.write_all(b"X-Split: yes\r\n").unwrap();
+    assert_eq!(server.hits(&spec.path), 0);
+    stream.write_all(b"\r\n").unwrap();
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    let (head, got_body) = text.split_once("\r\n\r\n").expect("HTTP 响应头完整");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head={head}");
+    assert!(head.contains(&format!("Content-Length: {}", body.len())), "head={head}");
+    assert!(head.contains("Connection: close"), "head={head}");
+    assert_eq!(got_body.as_bytes(), body.as_slice());
+    assert_eq!(server.hits(&spec.path), 1);
+
+    // 404 同样发送完整 Content-Length 后关闭写端。
+    let mut missing = TcpStream::connect(server.addr).unwrap();
+    missing.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    missing.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    missing.write_all(b"GET /not-found-split HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let mut not_found = Vec::new();
+    missing.read_to_end(&mut not_found).unwrap();
+    assert_eq!(
+        String::from_utf8(not_found).unwrap(),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+    );
 }
 
 #[test]

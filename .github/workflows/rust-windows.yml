@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up Rust stable
+        id: setup
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
@@ -21,10 +22,15 @@ jobs:
           rustc --version
           cargo --version
       - name: Test all Rust code
+        id: tests
         run: cargo test --workspace --locked --no-fail-fast
       - name: Build native EXE (release)
+        id: build
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo build --release --locked -p startrail-app --target x86_64-pc-windows-msvc
       - name: Package and enforce size budget
+        id: package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -42,6 +48,7 @@ jobs:
           if ($zip -gt 10MB) { throw "ZIP exceeds 10 MiB hard budget" }
           if ($zip -gt 5MB) { Write-Warning "ZIP exceeds 5 MiB stretch target" }
       - name: Upload EXE and ZIP
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: StarTrail-Rust-win-x64
