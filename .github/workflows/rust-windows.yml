@@ -1,7 +1,7 @@
 name: Rust native Windows x64 CI
 on:
   push:
-    branches: [rust-native]
+    branches: [rust-native, dev-backup]
   pull_request:
     branches: [rust-native]
   workflow_dispatch:
