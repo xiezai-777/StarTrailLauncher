@@ -1,10 +1,14 @@
 //! StarTrail 原生中文 GUI（eframe/egui 0.38 + glow）。
 //! 所有磁盘/网络/provider 调用均在 worker 线程执行，UI 只收集事件与绘制。
 
+pub mod account_center;
+mod art;
+mod background;
 mod dialogs;
 mod download;
 mod helpers;
 mod home;
+mod icons;
 mod logs;
 mod platform;
 mod settings;
@@ -15,7 +19,12 @@ mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod visual;
+#[cfg(test)]
+mod visual_tests;
 
+use account_center::{AccountAction, AccountCenterUi};
 use dialogs::Dialogs;
 use download::DownloadUi;
 use eframe::App;
@@ -25,16 +34,17 @@ use settings::SettingsUi;
 use startrail_core::contracts::AppService;
 use startrail_core::error::CoreError;
 use startrail_core::model::{
-    AuthStatus, CFKeyStatus, InstalledVersion, Instance, JavaInfo, LogEntry, RunningProcess,
-    Settings, TaskInfo, TaskStatus, ThemeMode, VersionManifest,
+    AccountMode, AccountSnapshot, AuthStatus, CFKeyStatus, InstalledVersion, Instance, JavaInfo,
+    LogEntry, RunningProcess, Settings, TaskInfo, TaskStatus, ThemeMode, VersionManifest,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::Palette;
 use versions::VersionsUi;
 use widgets::BannerLevel;
-use worker::{Payload, RequestKind, UiEvent, Worker};
+use worker::{AccountOutcome, Payload, RequestKind, UiEvent, Worker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -60,6 +70,15 @@ impl Page {
             Page::Versions => "版本管理",
             Page::Logs => "运行日志",
             Page::Settings => "设置",
+        }
+    }
+    pub fn icon(self) -> icons::Icon {
+        match self {
+            Page::Home => icons::Icon::Home,
+            Page::Download => icons::Icon::Download,
+            Page::Versions => icons::Icon::Versions,
+            Page::Logs => icons::Icon::Terminal,
+            Page::Settings => icons::Icon::Settings,
         }
     }
     pub fn subtitle(self) -> &'static str {
@@ -89,6 +108,10 @@ pub struct StarTrailApp {
     pub(super) logs: Vec<LogEntry>,
     pub(super) running: Vec<RunningProcess>,
     pub(super) auth: AuthStatus,
+    pub(super) account: AccountSnapshot,
+    pub(super) account_ui: AccountCenterUi,
+    pub(super) account_queue: VecDeque<AccountAction>,
+    pub(super) account_inflight: Option<(u64, AccountAction)>,
     pub(super) cf_key: CFKeyStatus,
     pub(super) java_detected: Vec<JavaInfo>,
     pub(super) java_managed: Vec<JavaInfo>,
@@ -113,7 +136,7 @@ impl StarTrailApp {
     pub fn from_ctx(ctx: &egui::Context, service: Arc<AppService>) -> Self {
         let font_installed = theme::install_system_font(ctx);
         let settings = service.store.settings();
-        theme::apply_visuals(ctx, settings.theme);
+        theme::apply_visuals(ctx, settings.theme, &settings.appearance);
         let worker = Worker::new();
         let tx = worker.tx.clone();
         let ctx_bg = ctx.clone();
@@ -130,7 +153,7 @@ impl StarTrailApp {
             worker,
             closing: Arc::new(AtomicBool::new(false)),
             page: Page::Home,
-            palette: Palette::for_mode(settings.theme),
+            palette: theme::palette_for(settings.theme, &settings.appearance),
             font_installed,
             settings,
             instances: Vec::new(),
@@ -141,6 +164,10 @@ impl StarTrailApp {
             logs: Vec::new(),
             running: Vec::new(),
             auth: AuthStatus::default(),
+            account: AccountSnapshot::default(),
+            account_ui: AccountCenterUi::default(),
+            account_queue: VecDeque::new(),
+            account_inflight: None,
             cf_key: CFKeyStatus::default(),
             java_detected: Vec::new(),
             java_managed: Vec::new(),
@@ -171,7 +198,9 @@ impl StarTrailApp {
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::Manifest, move || Ok(Payload::Manifest(svc.manifests.fetch_manifest(false)?)));
         let svc = self.service.clone();
-        self.dispatch(ctx, RequestKind::AuthStatus, move || Ok(Payload::Auth(svc.auth.status())));
+        self.dispatch(ctx, RequestKind::AccountSnapshot, move || {
+            Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+        });
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::CfKeyStatus, move || Ok(Payload::CfKey(svc.mods.cf_key_status())));
         let svc = self.service.clone();
@@ -233,9 +262,118 @@ impl StarTrailApp {
         });
     }
 
-    pub(super) fn refresh_auth(&mut self, ctx: &egui::Context) {
+    pub(super) fn refresh_account(&mut self, ctx: &egui::Context) {
         let svc = self.service.clone();
-        self.dispatch(ctx, RequestKind::AuthStatus, move || Ok(Payload::Auth(svc.auth.status())));
+        self.dispatch(ctx, RequestKind::AccountSnapshot, move || {
+            Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+        });
+    }
+
+    pub(super) fn account_busy(&self) -> bool {
+        self.busy(RequestKind::AccountMutation)
+            || self.busy(RequestKind::AccountSnapshot)
+            || self.busy(RequestKind::AuthLogout)
+            || !self.account_queue.is_empty()
+    }
+
+    pub(super) fn account_busy_label(&self) -> Option<&'static str> {
+        if let Some((_, ref action)) = self.account_inflight {
+            return Some(match action {
+                AccountAction::CreateOffline(_) => "正在创建并切换离线档案…",
+                AccountAction::SelectOffline(_) => "正在切换本地离线档案…",
+                AccountAction::DeleteOffline(_) => "正在删除本地离线档案…",
+                AccountAction::SwitchMicrosoft => "正在切回微软正版模式…",
+                AccountAction::OpenMsLogin => "正在准备微软登录…",
+                AccountAction::LogoutMicrosoft => "正在退出微软登录…",
+            });
+        }
+        if self.busy(RequestKind::AuthLogout) {
+            Some("正在退出微软登录…")
+        } else if self.busy(RequestKind::AccountSnapshot) {
+            Some("正在同步账号状态…")
+        } else {
+            None
+        }
+    }
+
+    /// 接收纯 UI 组件 `AccountCenterUi` 返回的类型化意图并路由至后台 Worker。
+    /// 账号变更进入 FIFO 串行队列，避免单飞忙时丢失用户操作。
+    pub(super) fn handle_account_action(&mut self, ctx: &egui::Context, action: AccountAction) {
+        match action {
+            AccountAction::OpenMsLogin => {
+                self.dialogs.account_center = false;
+                self.dialogs.ms_login = true;
+            }
+            AccountAction::LogoutMicrosoft => {
+                let svc = self.service.clone();
+                self.dispatch(ctx, RequestKind::AuthLogout, move || {
+                    let _ = svc.auth.logout()?;
+                    Ok(Payload::AccountSnapshot(svc.account_snapshot()))
+                });
+            }
+            AccountAction::CreateOffline(_)
+            | AccountAction::SelectOffline(_)
+            | AccountAction::DeleteOffline(_)
+            | AccountAction::SwitchMicrosoft => {
+                self.account_queue.push_back(action);
+                self.pump_account_queue(ctx);
+            }
+        }
+    }
+
+    pub(super) fn pump_account_queue(&mut self, ctx: &egui::Context) {
+        if self.busy(RequestKind::AccountMutation) || self.account_inflight.is_some() {
+            return;
+        }
+        let Some(action) = self.account_queue.pop_front() else {
+            return;
+        };
+        let svc = self.service.clone();
+        let tracked = action.clone();
+        let seq = self.dispatch(ctx, RequestKind::AccountMutation, move || {
+            let outcome = match action {
+                AccountAction::CreateOffline(name) => {
+                    let created = svc.store.create_offline_profile(&name)?;
+                    AccountOutcome::CreatedOffline(created.name)
+                }
+                AccountAction::SelectOffline(id) => {
+                    let selected = svc.store.select_offline_profile(&id)?;
+                    AccountOutcome::SelectedOffline(selected.name)
+                }
+                AccountAction::DeleteOffline(id) => {
+                    let was_active = svc
+                        .store
+                        .active_offline_profile()
+                        .map(|p| p.id == id)
+                        .unwrap_or(false);
+                    let deleted_name = svc
+                        .store
+                        .list_offline_profiles()
+                        .into_iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.name);
+                    svc.store.delete_offline_profile(&id)?;
+                    AccountOutcome::DeletedOffline {
+                        deleted_name,
+                        fell_back_to_ms: was_active,
+                    }
+                }
+                AccountAction::SwitchMicrosoft => {
+                    svc.store.select_microsoft_account()?;
+                    AccountOutcome::SwitchedMicrosoft
+                }
+                AccountAction::OpenMsLogin | AccountAction::LogoutMicrosoft => {
+                    AccountOutcome::SwitchedMicrosoft
+                }
+            };
+            let snapshot = svc.account_snapshot();
+            Ok(Payload::AccountMutationDone(outcome, snapshot))
+        });
+        if let Some(seq) = seq {
+            self.account_inflight = Some((seq, tracked));
+        } else if !self.closing.load(Ordering::Relaxed) {
+            self.account_queue.push_front(tracked);
+        }
     }
 
     pub(super) fn refresh_java(&mut self, ctx: &egui::Context) {
@@ -254,12 +392,18 @@ impl StarTrailApp {
         self.running.iter().any(|r| r.instance_id == id && r.running)
     }
 
+    pub(super) fn active_running_count(&self) -> usize {
+        self.running.iter().filter(|r| r.running).count()
+    }
+
     pub(super) fn version_installed(&self, id: &str) -> bool {
         self.installed_versions.iter().any(|v| v.id == id)
     }
 
     /// 每次逻辑帧调用：收集 worker 事件、刷新状态、驱动轮询。
     pub(super) fn tick(&mut self, ctx: &egui::Context) {
+        self.poll_preset_io();
+
         let events: Vec<UiEvent> = self.worker.drain();
         let mut refresh_after_done = false;
         let mut java_task_to_check: Option<String> = None;
@@ -289,11 +433,16 @@ impl StarTrailApp {
                         self.instances = list;
                     }
                     Payload::Settings(s) => {
-                        if s.theme != self.settings.theme {
-                            self.palette = Palette::for_mode(s.theme);
-                            theme::apply_visuals(ctx, s.theme);
-                        }
+                        let changed = s.theme != self.settings.theme || s.appearance != self.settings.appearance;
                         self.settings = s;
+                        if changed && self.settings_ui.appearance_draft.is_none() {
+                            self.sync_visuals(ctx);
+                        }
+                        if ev.kind == Some(RequestKind::SettingsSave)
+                            && self.settings_ui.appearance_pending_seq.map(|s| s == ev.seq).unwrap_or(true)
+                        {
+                            self.on_settings_saved(ctx);
+                        }
                     }
                     Payload::Installed(v) => self.installed_versions = v,
                     Payload::Manifest(m) => self.manifest = m,
@@ -417,7 +566,6 @@ impl StarTrailApp {
                         self.notify(BannerLevel::Info, "设备码已获取，请在微软验证页面输入验证码");
                         self.dialogs.device_code = Some(code);
                         self.dialogs.auth_error = None;
-                        // 按服务给出的 interval 做本地单飞轮询；用户可随时取消。
                         let interval = self.dialogs.device_code.as_ref().map(|c| c.interval.max(5).min(60)).unwrap_or(10);
                         let cancel = Arc::new(AtomicBool::new(false));
                         self.auth_poll_cancel = Some(cancel);
@@ -430,7 +578,50 @@ impl StarTrailApp {
                             self.dialogs.ms_login = false;
                             self.notify(BannerLevel::Ok, format!("已登录：{}", a.username.as_deref().unwrap_or("微软账号")));
                         }
-                        self.auth = a;
+                        self.auth = a.clone();
+                        self.account.microsoft = a;
+                        self.account_ui.sync_snapshot(&self.account);
+                    }
+                    Payload::AccountSnapshot(snap) => {
+                        if ev.kind == Some(RequestKind::AuthLogout) {
+                            self.account_ui.on_ms_logged_out();
+                            self.notify(BannerLevel::Info, "已退出微软正版登录");
+                        }
+                        self.auth = snap.microsoft.clone();
+                        self.account = snap;
+                        self.account_ui.sync_snapshot(&self.account);
+                    }
+                    Payload::AccountMutationDone(outcome, snap) => {
+                        self.account_inflight = None;
+                        self.auth = snap.microsoft.clone();
+                        self.account = snap;
+                        self.account_ui.sync_snapshot(&self.account);
+                        match outcome {
+                            AccountOutcome::CreatedOffline(name) => {
+                                self.account_ui.on_offline_created(&name);
+                                self.notify(BannerLevel::Ok, format!("已创建并启用离线档案「{name}」"));
+                            }
+                            AccountOutcome::SelectedOffline(name) => {
+                                self.account_ui.on_offline_selected(&name);
+                                self.notify(BannerLevel::Ok, format!("已切换至离线档案「{name}」"));
+                            }
+                            AccountOutcome::DeletedOffline { deleted_name, fell_back_to_ms } => {
+                                self.account_ui.on_offline_deleted(deleted_name.as_deref(), fell_back_to_ms);
+                                self.notify(
+                                    BannerLevel::Info,
+                                    if fell_back_to_ms {
+                                        "已删除当前离线档案并回退微软模式（已保留正版凭据）"
+                                    } else {
+                                        "已删除本地离线档案"
+                                    },
+                                );
+                            }
+                            AccountOutcome::SwitchedMicrosoft => {
+                                self.account_ui.on_switched_microsoft(self.account.microsoft.signed_in);
+                                self.notify(BannerLevel::Ok, "已切回微软正版模式（已保留既有正版凭据）");
+                            }
+                        }
+                        self.pump_account_queue(ctx);
                     }
                     Payload::Unit(msg) => self.notify(BannerLevel::Ok, msg),
                     Payload::ZipPreview(meta) => {
@@ -458,6 +649,39 @@ impl StarTrailApp {
                     Payload::DirListing(path, items) => {
                         self.path_browse_result(path, items);
                     }
+                    Payload::BackgroundImported(gen, rel, image) => {
+                        let current = self.settings_ui.background_import_inflight == Some((ev.seq, gen))
+                            && gen == self.settings_ui.background_generation;
+                        self.settings_ui.background_import_inflight = None;
+                        if current {
+                            let tex = ctx.load_texture("startrail-user-background", image, egui::TextureOptions::LINEAR);
+                            self.settings_ui.background_texture_for = Some(rel.clone());
+                            self.settings_ui.background_texture = Some(tex);
+                            self.settings_ui.background_error = None;
+                            self.settings_ui.background_generation = self.settings_ui.background_generation.wrapping_add(1);
+                            self.settings_ui.background_target = Some(rel.clone());
+                            self.settings_ui.background_inflight = None;
+                            self.settings_ui.background_queued = None;
+                            let mut a = self.active_appearance();
+                            a.background_image = Some(rel);
+                            a.background = startrail_core::model::BackgroundKind::Image;
+                            self.apply_appearance_now(ctx, a);
+                            self.notify(BannerLevel::Info, "本地背景图已导入，正在应用并保存");
+                        }
+                    }
+                    Payload::BackgroundLoaded(gen, rel, image) => {
+                        let valid = self.settings_ui.background_inflight == Some((ev.seq, gen, rel.clone()))
+                            && gen == self.settings_ui.background_generation
+                            && self.settings_ui.background_target.as_deref() == Some(rel.as_str());
+                        self.settings_ui.background_inflight = None;
+                        if valid {
+                            let tex = ctx.load_texture("startrail-user-background", image, egui::TextureOptions::LINEAR);
+                            self.settings_ui.background_texture_for = Some(rel);
+                            self.settings_ui.background_texture = Some(tex);
+                            self.settings_ui.background_error = None;
+                        }
+                        self.flush_background_load_queue(ctx);
+                    }
                 },
                 Err(ref e) => {
                     let stale = match ev.kind {
@@ -468,77 +692,105 @@ impl StarTrailApp {
                         Some(RequestKind::ModrinthVersions) => self.download.mr_versions_seq != Some(ev.seq),
                         Some(RequestKind::ZipPreview) => self.dialogs.zip_preview_seq != Some(ev.seq),
                         Some(RequestKind::CfZipImport) => self.dialogs.zip_import_seq != Some(ev.seq),
+                        Some(RequestKind::BackgroundLoad) => self.settings_ui.background_inflight.as_ref()
+                            .map(|(seq, gen, _)| *seq != ev.seq || *gen != self.settings_ui.background_generation)
+                            .unwrap_or(true),
+                        Some(RequestKind::BackgroundImport) => self.settings_ui.background_import_inflight
+                            .map(|(seq, gen)| seq != ev.seq || gen != self.settings_ui.background_generation)
+                            .unwrap_or(true),
                         _ => false,
                     };
                     if !stale {
                         match ev.kind {
-                        Some(RequestKind::CfSearch) => {
-                            self.download.cf_search_seq = None;
-                            self.download.search_error = Some(e.clone());
-                        }
-                        Some(RequestKind::CfFiles | RequestKind::ModrinthVersions) => {
-                            if ev.kind == Some(RequestKind::CfFiles) {
-                                self.download.cf_files_seq = None;
-                            } else {
-                                self.download.mr_versions_seq = None;
+                            Some(RequestKind::CfSearch) => {
+                                self.download.cf_search_seq = None;
+                                self.download.search_error = Some(e.clone());
                             }
-                            self.download.files_error = Some(e.clone());
-                        }
-                        Some(RequestKind::CfDownloadResolve) => {
-                            self.download.cf_resolving = None;
-                            self.download.cf_resolve_seq = None;
-                            self.download.cf_file_error = Some(e.clone());
-                        }
-                        Some(RequestKind::ModrinthSearch) => {
-                            self.download.mr_search_seq = None;
-                            self.download.mr_search_error = Some(e.clone());
-                        }
-                        Some(RequestKind::ZipPreview) => {
-                            self.dialogs.zip_preview_seq = None;
-                            self.dialogs.zip_import_error = Some(e.clone());
-                        }
-                        Some(RequestKind::CfZipImport) => {
-                            self.dialogs.zip_import_seq = None;
-                            self.dialogs.zip_import_error = Some(e.clone());
-                        }
-                        Some(RequestKind::LocalMods | RequestKind::ModToggle | RequestKind::ModDelete) => self.download.mods_error = Some(e.clone()),
-                        Some(RequestKind::LoaderList) => self.versions.loader_error = Some(e.clone()),
-                        Some(RequestKind::JavaDetected | RequestKind::JavaManaged | RequestKind::JavaEnsure) => self.settings_ui.java_error = Some(e.clone()),
-                        Some(RequestKind::DeviceStart | RequestKind::DevicePoll) => {
-                            self.settings_ui.ms_error = Some(e.clone());
-                            self.dialogs.auth_error = Some(e.clone());
-                            self.cancel_auth_poll();
-                        }
-                        Some(RequestKind::PathBrowse) => self.dialogs.path_picker_error = Some(e.clone()),
-                        _ => {}
+                            Some(RequestKind::CfFiles | RequestKind::ModrinthVersions) => {
+                                if ev.kind == Some(RequestKind::CfFiles) {
+                                    self.download.cf_files_seq = None;
+                                } else {
+                                    self.download.mr_versions_seq = None;
+                                }
+                                self.download.files_error = Some(e.clone());
+                            }
+                            Some(RequestKind::CfDownloadResolve) => {
+                                self.download.cf_resolving = None;
+                                self.download.cf_resolve_seq = None;
+                                self.download.cf_file_error = Some(e.clone());
+                            }
+                            Some(RequestKind::ModrinthSearch) => {
+                                self.download.mr_search_seq = None;
+                                self.download.mr_search_error = Some(e.clone());
+                            }
+                            Some(RequestKind::ZipPreview) => {
+                                self.dialogs.zip_preview_seq = None;
+                                self.dialogs.zip_import_error = Some(e.clone());
+                            }
+                            Some(RequestKind::CfZipImport) => {
+                                self.dialogs.zip_import_seq = None;
+                                self.dialogs.zip_import_error = Some(e.clone());
+                            }
+                            Some(RequestKind::LocalMods | RequestKind::ModToggle | RequestKind::ModDelete) => self.download.mods_error = Some(e.clone()),
+                            Some(RequestKind::LoaderList) => self.versions.loader_error = Some(e.clone()),
+                            Some(RequestKind::JavaDetected | RequestKind::JavaManaged | RequestKind::JavaEnsure) => self.settings_ui.java_error = Some(e.clone()),
+                            Some(RequestKind::DeviceStart | RequestKind::DevicePoll) => {
+                                self.settings_ui.ms_error = Some(e.clone());
+                                self.dialogs.auth_error = Some(e.clone());
+                                self.account_ui.on_error(e.clone());
+                                self.cancel_auth_poll();
+                            }
+                            Some(RequestKind::AccountMutation) => {
+                                self.account_inflight = None;
+                                self.account_ui.on_error(e.clone());
+                                self.pump_account_queue(ctx);
+                                self.refresh_account(ctx);
+                            }
+                            Some(RequestKind::AuthLogout) => {
+                                self.account_ui.on_error(e.clone());
+                            }
+                            Some(RequestKind::PathBrowse) => self.dialogs.path_picker_error = Some(e.clone()),
+                            Some(RequestKind::SettingsSave) => self.on_settings_save_failed(ctx, ev.seq),
+                            Some(RequestKind::BackgroundLoad) => {
+                                self.settings_ui.background_inflight = None;
+                                self.settings_ui.background_error = Some(e.clone());
+                                self.settings_ui.background_texture = None;
+                                self.settings_ui.background_texture_for = None;
+                                self.flush_background_load_queue(ctx);
+                            }
+                            Some(RequestKind::BackgroundImport) => {
+                                self.settings_ui.background_import_inflight = None;
+                                self.settings_ui.background_error = Some(e.clone());
+                            }
+                            _ => {}
                         }
                         self.notify_err(e);
                     }
                 }
             }
             if succeeded {
-            if let Some(kind) = ev.kind {
-                if matches!(kind, RequestKind::InstanceCreate | RequestKind::InstanceUpdate) {
-                    self.dialogs.instance_editor = None;
-                    self.refresh_instances(ctx);
-                } else if matches!(kind, RequestKind::InstanceClone) {
-                    self.dialogs.clone = None;
-                    self.refresh_instances(ctx);
-                } else if matches!(kind, RequestKind::InstanceDelete) {
-                    self.dialogs.delete_instance = None;
-                    self.refresh_instances(ctx);
-                    self.refresh_installed(ctx);
-                } else if kind == RequestKind::ModDelete {
-                    self.dialogs.delete_mod = None;
-                    self.refresh_local_mods(ctx);
-                } else if kind == RequestKind::VersionDelete {
-                    self.dialogs.delete_version = None;
-                    self.refresh_installed(ctx);
-                } else if kind == RequestKind::MrpackImport {
-                    self.dialogs.mrpack_preview = None;
-                    self.refresh_instances(ctx);
+                if let Some(kind) = ev.kind {
+                    if matches!(kind, RequestKind::InstanceCreate | RequestKind::InstanceUpdate) {
+                        self.dialogs.instance_editor = None;
+                        self.refresh_instances(ctx);
+                    } else if matches!(kind, RequestKind::InstanceClone) {
+                        self.dialogs.clone = None;
+                        self.refresh_instances(ctx);
+                    } else if matches!(kind, RequestKind::InstanceDelete) {
+                        self.dialogs.delete_instance = None;
+                        self.refresh_instances(ctx);
+                        self.refresh_installed(ctx);
+                    } else if kind == RequestKind::ModDelete {
+                        self.dialogs.delete_mod = None;
+                        self.refresh_local_mods(ctx);
+                    } else if kind == RequestKind::VersionDelete {
+                        self.dialogs.delete_version = None;
+                        self.refresh_installed(ctx);
+                    } else if kind == RequestKind::MrpackImport {
+                        self.dialogs.mrpack_preview = None;
+                        self.refresh_instances(ctx);
+                    }
                 }
-            }
             }
         }
 
@@ -558,7 +810,6 @@ impl StarTrailApp {
             self.refresh_java(ctx);
         }
 
-        // 到期的本地轮询（日志/运行状态）与设备码轮询。
         let now = Instant::now();
         if now >= self.next_poll {
             self.refresh_poll(ctx);
@@ -575,7 +826,7 @@ impl StarTrailApp {
             Duration::from_millis(600)
         } else if self.worker.busy.values().next().is_some()
             || self.running.iter().any(|r| r.running)
-            || self.tasks.iter().any(|t| matches!(t.status, startrail_core::model::TaskStatus::Running | startrail_core::model::TaskStatus::Queued))
+            || self.tasks.iter().any(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Queued))
         {
             Duration::from_millis(400)
         } else {
@@ -588,7 +839,6 @@ impl StarTrailApp {
         self.next_auth_poll = None;
         if let Some(flag) = self.auth_poll_cancel.take() {
             flag.store(true, Ordering::Relaxed);
-            // Invalidate the actual provider's in-flight request as well as the UI flag.
             let _ = self.service.auth.cancel_device();
         }
     }
@@ -607,7 +857,7 @@ impl StarTrailApp {
         let p = self.palette;
         self.handle_close(&ctx);
 
-        // 快捷键 Ctrl+1..5 与 Esc 关闭弹窗。
+        // 快捷键 Ctrl+1..5 切换页面
         let mut nav_to: Option<Page> = None;
         ctx.input(|i| {
             if i.modifiers.ctrl || i.modifiers.command {
@@ -632,114 +882,92 @@ impl StarTrailApp {
 
         let compact = ui.available_width() < 860.0;
         if compact {
-            egui::Panel::top("top_nav").show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("✦ 星轨 StarTrail").strong().color(p.accent));
-                    ui.separator();
-                    for page in Page::ALL {
-                        let active = self.page == page;
-                        let btn = egui::Button::new(egui::RichText::new(page.label()).color(if active { p.accent } else { p.muted }))
-                            .fill(if active { p.accent_soft } else { p.surface })
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(egui::CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
-                            self.page = page;
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::ghost_btn(ui, &p, if p.bg.r() < 100 { "☀ 浅色" } else { "☾ 深色" }, true) {
-                            self.toggle_theme(&ctx);
-                        }
-                        if widgets::ghost_btn(ui, &p, if self.auth.signed_in { "● 已登录" } else { "○ 登录" }, true) {
-                            self.dialogs.ms_login = true;
-                        }
-                    });
-                });
-            });
+            self.draw_compact_top_nav(&ctx, ui, &p);
         } else {
-            egui::Panel::left("left_nav")
-                .resizable(false)
-                .exact_size(206.0)
-                .frame(egui::Frame::default().fill(p.surface).stroke(egui::Stroke::new(1.0, p.border)))
-                .show(ui, |ui| {
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("✦").size(28.0).color(p.accent));
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("星轨启动器").size(16.0).strong().color(p.text));
-                            ui.label(egui::RichText::new("StarTrail · Rust").size(10.5).color(p.faint));
-                        });
-                    });
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (idx, page) in Page::ALL.iter().enumerate() {
-                            let active = self.page == *page;
-                            let label = if page == &Page::Download && self.active_task_count() > 0 {
-                                format!("{}  · {}", page.label(), self.active_task_count())
-                            } else {
-                                format!("{}  ", page.label())
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label).size(13.5).strong().color(if active { p.text } else { p.muted }),
-                            )
-                            .fill(if active { p.accent_soft } else { p.surface })
-                            .stroke(egui::Stroke::new(if active { 1.2 } else { 0.0 }, p.accent))
-                            .corner_radius(egui::CornerRadius::same(8))
-                            .min_size(egui::vec2(170.0, 36.0));
-                            if ui.add(btn).clicked() {
-                                self.page = *page;
-                            }
-                            if idx == 0 {
-                                widgets::faint(ui, &p, "Ctrl+1–5 切换页面");
-                            }
-                        }
-                    });
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.add_space(8.0);
-                        widgets::faint(ui, &p, format!("v{} · eframe/glow", startrail_core::constants::LAUNCHER_VERSION));
-                        ui.add_space(4.0);
-                        let account_text = if self.auth.signed_in {
-                            format!("● {}", self.auth.username.as_deref().unwrap_or("已登录"))
-                        } else {
-                            "○ 未登录 · 点击登录".into()
-                        };
-                        if widgets::ghost_btn(ui, &p, &account_text, true) {
-                            self.dialogs.ms_login = true;
-                        }
-                        ui.add_space(6.0);
-                    });
-                });
+            self.draw_desktop_sidebar(&ctx, ui, &p);
         }
 
+        let appearance = self.active_appearance();
+        let time = self.anim_time(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(p.bg))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        widgets::title(ui, &p, self.page.label());
-                        widgets::faint(ui, &p, self.page.subtitle());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !compact && widgets::ghost_btn(ui, &p, if self.settings.theme == ThemeMode::Dark { "☀ 浅色主题" } else { "☾ 深色主题" }, true) {
+                // 背景最先绘制，始终位于所有文字与控件之下；不使用透明窗口或系统玻璃合成。
+                match appearance.background {
+                    startrail_core::model::BackgroundKind::Procedural => {
+                        if appearance.background_opacity > 0.01 {
+                            art::draw_background(ui, &p, &appearance, time);
+                        }
+                    }
+                    startrail_core::model::BackgroundKind::Image => {
+                        if let Some(tex) = self.settings_ui.background_texture.clone() {
+                            background::paint_user_background(
+                                ui.painter(),
+                                ui.max_rect(),
+                                Some((&tex, appearance.background_brightness, appearance.background_opacity)),
+                                &p,
+                            );
+                        } else if appearance.background_image.is_some() {
+                            art::draw_background(ui, &p, &appearance, time);
+                        }
+                    }
+                    startrail_core::model::BackgroundKind::None => {}
+                }
+
+                let pad = if compact { 14.0 } else { 20.0 };
+                let content_rect = ui.available_rect_before_wrap().shrink(pad);
+                ui.allocate_rect(content_rect, egui::Sense::hover());
+                let mut content = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(content_rect)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+
+                widgets::page_header(&mut content, &p, self.page.label(), self.page.subtitle(), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if !compact {
+                        let (theme_icon, theme_label) = if self.settings.theme == ThemeMode::Dark {
+                            (icons::Icon::Sun, "浅色主题")
+                        } else {
+                            (icons::Icon::Moon, "深色主题")
+                        };
+                        if icons::button(ui, theme_icon, theme_label, &p, false, true) {
                             self.toggle_theme(&ctx);
                         }
-                        widgets::chip(ui, &p, self.auth.signed_in, if self.auth.signed_in { "正版已登录" } else { "未登录" });
-                        widgets::chip(ui, &p, self.cf_key.configured, if self.cf_key.configured { "CF 就绪" } else { "CF 需密钥" });
-                        if self.active_task_count() > 0 {
-                            widgets::badge(ui, &p, format!("{} 个任务进行中", self.active_task_count()), Some(p.accent));
+                    }
+                    if self.page != Page::Home {
+                        if self.account.is_official_signed_in() {
+                            widgets::chip(ui, &p, true, "正版已登录");
+                        } else if self.account.mode == AccountMode::Offline {
+                            widgets::badge(
+                                ui,
+                                &p,
+                                format!("离线 · {}", self.account.display_name().unwrap_or("未选择")),
+                                Some(p.accent),
+                            );
+                        } else {
+                            widgets::chip(ui, &p, false, "未登录");
                         }
-                    });
+                        widgets::chip(ui, &p, self.cf_key.configured, if self.cf_key.configured { "CF 就绪" } else { "CF 需密钥" });
+                    }
+                    if self.active_task_count() > 0 {
+                        widgets::badge(ui, &p, format!("{} 任务", self.active_task_count()), Some(p.accent));
+                    }
                 });
-                ui.separator();
+
                 if !self.font_installed {
-                    widgets::banner(ui, &p, BannerLevel::Warn,
-                        "未检测到系统 CJK 字体，中文可能显示为方框；请安装系统微软雅黑/苹方/Noto Sans CJK 字体。启动器不会下载或嵌入字库。");
+                    widgets::banner(
+                        &mut content,
+                        &p,
+                        BannerLevel::Warn,
+                        "未检测到系统 CJK 字体，中文可能显示为方框；请安装系统微软雅黑/苹方/Noto Sans CJK 字体。启动器不会下载或嵌入字库。",
+                    );
+                    content.add_space(6.0);
                 }
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
+                    .show(&mut content, |ui| match self.page {
                         Page::Home => self.draw_home(&ctx, ui),
                         Page::Download => self.draw_download(&ctx, ui),
                         Page::Versions => self.draw_versions(&ctx, ui),
@@ -752,11 +980,210 @@ impl StarTrailApp {
         widgets::toast_area(&ctx, &p, &self.toasts);
     }
 
+    fn draw_compact_top_nav(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
+        egui::Panel::top("top_nav")
+            .frame(
+                egui::Frame::default()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                    let prev_pad = ui.spacing().button_padding;
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    let br = egui::CornerRadius::same(6);
+                    ui.painter().rect_filled(badge, br, p.accent_soft);
+                    ui.painter().rect_stroke(badge, br, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                    icons::paint(ui.painter(), badge.shrink(4.0), icons::Icon::Brand, p.accent_soft_text);
+                    ui.label(egui::RichText::new("星轨 StarTrail").size(13.0).strong().color(p.text));
+                    for page in Page::ALL {
+                        if widgets::choice_btn(ui, p, page.label(), self.page == page, true) {
+                            self.page = page;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (t_icon, t_lbl) = if self.settings.theme == ThemeMode::Dark {
+                            (icons::Icon::Sun, "浅色")
+                        } else {
+                            (icons::Icon::Moon, "深色")
+                        };
+                        if icons::compact_button(ui, t_icon, t_lbl, p, false, true) {
+                            self.toggle_theme(ctx);
+                        }
+                        if account_center::draw_compact_account_pill(ui, p, &self.account).clicked() {
+                            self.dialogs.account_center = true;
+                        }
+                    });
+                    ui.spacing_mut().button_padding = prev_pad;
+                });
+            });
+    }
+
+    fn draw_desktop_sidebar(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
+        egui::Panel::left("left_nav")
+            .resizable(false)
+            .exact_size(222.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(egui::Margin { left: 14, right: 14, top: 18, bottom: 14 }),
+            )
+            .show(ui, |ui| {
+                // 品牌识别区：发光星轨徽章 + 双行中文/英文品牌标
+                ui.horizontal(|ui| {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    let br = egui::CornerRadius::same(11);
+                    ui.painter().rect_filled(badge, br, p.accent_soft);
+                    ui.painter().rect_stroke(badge, br, egui::Stroke::new(1.2, p.accent), egui::StrokeKind::Inside);
+                    icons::paint(ui.painter(), badge.shrink(7.0), icons::Icon::Brand, p.accent_soft_text);
+                    ui.add_space(9.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("星轨启动器").size(16.0).strong().color(p.text));
+                        ui.label(egui::RichText::new("StarTrail · Native").size(10.8).color(p.faint));
+                    });
+                });
+
+                ui.add_space(16.0);
+                widgets::hairline(ui, p);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    widgets::section_label(ui, p, "工作区");
+                });
+                ui.add_space(6.0);
+
+                let active_tasks = self.active_task_count();
+                let active_procs = self.active_running_count();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        for (idx, page) in Page::ALL.iter().enumerate() {
+                            let active = self.page == *page;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 40.0),
+                                egui::Sense::click(),
+                            );
+                            let hovered = resp.hovered();
+                            let radius = egui::CornerRadius::same(p.radius.clamp(4.0, 12.0) as u8);
+                            let painter = ui.painter();
+                            let fill = if active {
+                                p.accent_soft
+                            } else if hovered {
+                                p.surface_elevated
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            painter.rect_filled(rect, radius, fill);
+                            let stroke = if active {
+                                egui::Stroke::new(1.3, p.accent)
+                            } else if hovered {
+                                egui::Stroke::new(1.0, p.border_subtle)
+                            } else {
+                                egui::Stroke::NONE
+                            };
+                            painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+                            if active {
+                                let rail = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 5.0, rect.top() + 9.0),
+                                    egui::vec2(3.5, rect.height() - 18.0),
+                                );
+                                painter.rect_filled(rail, egui::CornerRadius::same(2), p.accent);
+                            }
+                            let fg = if active { p.accent_soft_text } else if hovered { p.text } else { p.muted };
+                            let icon_col = if active { p.accent } else { fg };
+                            let ir = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 16.0, rect.center().y - 8.0),
+                                egui::vec2(16.0, 16.0),
+                            );
+                            icons::paint(painter, ir, page.icon(), icon_col);
+                            painter.text(
+                                egui::pos2(ir.right() + 10.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                page.label(),
+                                egui::FontId::proportional(13.5),
+                                fg,
+                            );
+
+                            // 右侧实时徽标或快捷键提示
+                            if *page == Page::Download && active_tasks > 0 {
+                                let pill_r = egui::Rect::from_min_size(
+                                    egui::pos2(rect.right() - 32.0, rect.center().y - 9.0),
+                                    egui::vec2(24.0, 18.0),
+                                );
+                                painter.rect_filled(pill_r, egui::CornerRadius::same(9), p.accent);
+                                painter.text(
+                                    pill_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{active_tasks}"),
+                                    egui::FontId::proportional(10.5),
+                                    p.accent_text,
+                                );
+                            } else if *page == Page::Logs && active_procs > 0 {
+                                let pill_r = egui::Rect::from_min_size(
+                                    egui::pos2(rect.right() - 32.0, rect.center().y - 9.0),
+                                    egui::vec2(24.0, 18.0),
+                                );
+                                painter.rect_filled(pill_r, egui::CornerRadius::same(9), p.ok);
+                                painter.text(
+                                    pill_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("{active_procs}"),
+                                    egui::FontId::proportional(10.5),
+                                    theme::readable_text_on(p.ok),
+                                );
+                            } else if hovered || active {
+                                painter.text(
+                                    egui::pos2(rect.right() - 10.0, rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    format!("^{}", idx + 1),
+                                    egui::FontId::proportional(10.5),
+                                    p.faint,
+                                );
+                            }
+
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, page.label().to_owned()));
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.page = *page;
+                            }
+                        }
+                    });
+
+                // 底部账号入口卡与版本信息（为后续账号页/离线账号入口预留清晰层级）
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(2.0);
+                    widgets::faint(
+                        ui,
+                        p,
+                        format!("v{} · Ctrl+1–5 切页", startrail_core::constants::LAUNCHER_VERSION),
+                    );
+                    ui.add_space(10.0);
+
+                    // 底部账号入口卡：接入可复用 AccountCenter 侧栏卡片，离线模式绝不标为正版已登录。
+                    if account_center::draw_account_badge_card(ui, p, &self.account, self.account_busy()).clicked() {
+                        self.dialogs.account_center = true;
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+    }
+
     pub(super) fn active_task_count(&self) -> usize {
         self.tasks
             .iter()
-            .filter(|t| matches!(t.status, startrail_core::model::TaskStatus::Running | startrail_core::model::TaskStatus::Queued))
+            .filter(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Queued))
             .count()
+    }
+
+    /// 按当前主题与（可能处于草稿状态的）外观同步全局视觉，不写磁盘。
+    pub(super) fn sync_visuals(&mut self, ctx: &egui::Context) {
+        let appearance = self.active_appearance();
+        self.palette = theme::palette_for(self.settings.theme, &appearance);
+        theme::apply_visuals(ctx, self.settings.theme, &appearance);
     }
 
     fn toggle_theme(&mut self, ctx: &egui::Context) {
@@ -765,8 +1192,7 @@ impl StarTrailApp {
             ThemeMode::Light => ThemeMode::Dark,
         };
         self.settings.theme = next;
-        self.palette = Palette::for_mode(next);
-        theme::apply_visuals(ctx, next);
+        self.sync_visuals(ctx);
         let svc = self.service.clone();
         self.dispatch(ctx, RequestKind::SettingsSave, move || {
             let s = svc.store.update_settings(startrail_core::model::SettingsPatch {

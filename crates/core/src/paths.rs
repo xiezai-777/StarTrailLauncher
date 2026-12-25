@@ -221,6 +221,9 @@ impl LauncherPaths {
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
+    pub fn backgrounds_dir(&self) -> PathBuf {
+        self.root.join("backgrounds")
+    }
 
     pub fn instance_dir(&self, id: &str) -> Result<PathBuf> {
         contained_child_dir(&self.instances_dir(), id)
@@ -246,6 +249,7 @@ impl LauncherPaths {
             self.cache_dir(),
             self.temp_dir(),
             self.logs_dir(),
+            self.backgrounds_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }

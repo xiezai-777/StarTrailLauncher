@@ -7,12 +7,14 @@
 use crate::constants::{PLACEHOLDER_CF_KEY, PLACEHOLDER_MS_CLIENT_ID};
 use crate::error::{CoreError, Result};
 use crate::model::{
-    CFKeyStatus, Instance, InstanceDirSummary, LoaderType, Settings, SettingsPatch, StoredAuth,
+    AccountMode, AccountSnapshot, AuthStatus, CFKeyStatus, Instance, InstanceDirSummary,
+    LoaderType, OfflineProfile, Settings, SettingsPatch, StoredAuth,
 };
 use crate::paths::{contained_child_dir, contained_join, safe_instance_id, LauncherPaths};
 use crate::secret::{self, protection_status, ProtectionStatus};
 use crate::tasks::now_millis;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -23,6 +25,9 @@ const MAX_CLONE_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_CLONE_FILES: u64 = 20_000;
 const MAX_CLONE_DEPTH: usize = 16;
 const ID_MAX_ATTEMPTS: u32 = 64;
+const OFFLINE_PROFILES_FILE: &str = "offline_profiles.json";
+const MSG_OFFLINE_NAME_TAKEN: &str = "该离线档案昵称已存在，请换一个昵称";
+const MSG_OFFLINE_NOT_FOUND: &str = "本地离线档案不存在或已被删除";
 const SECRET_CORRUPT_MSG: &str = "凭据文件损坏或无法解密，已拒绝覆盖，请重新登录或重新配置";
 const SECRET_READ_MSG: &str = "无法读取凭据文件，已拒绝覆盖";
 const SECRET_WRITE_MSG: &str = "凭据保护或保存失败，原有数据未被覆盖";
@@ -292,6 +297,10 @@ fn set_private_permissions(_path: &Path) {}
 pub struct Store {
     paths: LauncherPaths,
     settings: Mutex<Settings>,
+    /// 离线档案列表；与 secrets.json 完全隔离，不含任何认证令牌。
+    offline_profiles: Mutex<Vec<OfflineProfile>>,
+    /// 序列化账号模式切换与离线档案增删，保证 config.json 与档案文件一致更新。
+    account_lock: Mutex<()>,
     /// 共享锁：序列化凭据读取、旧明文迁移、auth 与 CF 写入，防止并发覆盖丢失。
     secrets_lock: Mutex<()>,
 }
@@ -300,18 +309,46 @@ impl Store {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let paths = LauncherPaths::new(root);
         paths.ensure_layout()?;
-        let settings = match std::fs::read(paths.config_path()) {
+        let mut settings = match std::fs::read(paths.config_path()) {
             Ok(bytes) => serde_json::from_slice::<Settings>(&bytes).unwrap_or_else(|_| {
                 Settings::with_defaults(paths.root().to_string_lossy().into_owned())
             }),
             Err(_) => Settings::with_defaults(paths.root().to_string_lossy().into_owned()),
         };
+        // 反序列化后立即收敛外观：旧版缺字段用真默认值，非法/越界值不进入内存状态。
+        let mut normalized = false;
+        let sanitized = settings.appearance.sanitized();
+        if sanitized != settings.appearance {
+            settings.appearance = sanitized;
+            normalized = true;
+        }
+        if settings.data_dir.is_empty() {
+            settings.data_dir = paths.root().to_string_lossy().into_owned();
+            normalized = true;
+        }
+        let offline_profiles = read_offline_profiles(paths.root());
+        // 校验选中档案 ID：已删除或非法 ID 一律失效；离线模式下无有效档案则回退正版模式。
+        if let Some(id) = &settings.selected_offline_id {
+            if !offline_profiles.iter().any(|p| &p.id == id) {
+                settings.selected_offline_id = None;
+                normalized = true;
+            }
+        }
+        if settings.account_mode.is_offline() && settings.selected_offline_id.is_none() {
+            settings.account_mode = AccountMode::Microsoft;
+            normalized = true;
+        }
         if !paths.config_path().exists() {
             write_json_atomic(&paths.config_path(), &settings)?;
+        } else if normalized {
+            // 尽力回写规范化后的 camelCase 配置；只读目录也不应阻止安全加载。
+            let _ = write_json_atomic(&paths.config_path(), &settings);
         }
         Ok(Self {
             paths,
             settings: Mutex::new(settings),
+            offline_profiles: Mutex::new(offline_profiles),
+            account_lock: Mutex::new(()),
             secrets_lock: Mutex::new(()),
         })
     }
@@ -325,43 +362,53 @@ impl Store {
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<Settings> {
-        let mut s = self.settings.lock().unwrap();
+        // 与账号模式/离线档案写入共用 account_lock，保证一致的锁序：
+        // account_lock → settings lock → offline_profiles lock，避免并发覆盖丢失。
+        let _account_guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        // 在克隆的 next 上完成全部校验与变更；只有原子持久化成功后才替换内存状态。
+        let mut next = guard.clone();
         if let Some(v) = patch.theme {
-            s.theme = v;
+            next.theme = v;
         }
         if let Some(v) = patch.download_concurrency {
-            s.download_concurrency = v.clamp(1, 8);
+            next.download_concurrency = v.clamp(1, 8);
         }
         if let Some(v) = patch.max_retries {
-            s.max_retries = v.min(5);
+            next.max_retries = v.min(5);
         }
         if let Some(v) = patch.java_path {
-            s.java_path = if v.is_empty() { None } else { Some(v) };
+            next.java_path = if v.is_empty() { None } else { Some(v) };
         }
         if let Some(v) = patch.memory_mb {
             if !(512..=65536).contains(&v) {
                 return Err(CoreError::Http("内存必须为 512..65536 MiB".into()));
             }
-            s.memory_mb = v;
+            next.memory_mb = v;
         }
         if let Some(v) = patch.close_on_launch {
-            s.close_on_launch = v;
+            next.close_on_launch = v;
         }
         if let Some(v) = patch.close_after_game_exit {
-            s.close_after_game_exit = v;
+            next.close_after_game_exit = v;
         }
         if let Some(v) = patch.microsoft_client_id {
             let t = v.trim();
             if t.len() > 256 {
                 return Err(CoreError::Http("Client ID 过长".into()));
             }
-            s.microsoft_client_id = t.to_owned();
+            next.microsoft_client_id = t.to_owned();
         }
         if let Some(v) = patch.demo_mode {
-            s.demo_mode = v;
+            next.demo_mode = v;
         }
-        write_json_atomic(&self.paths.config_path(), &*s)?;
-        Ok(s.clone())
+        if let Some(v) = patch.appearance {
+            next.appearance = v;
+        }
+        next.appearance = next.appearance.sanitized();
+        write_json_atomic(&self.paths.config_path(), &next)?;
+        *guard = next.clone();
+        Ok(next)
     }
 
     pub fn is_client_id_configured(&self) -> bool {
@@ -484,6 +531,179 @@ impl Store {
     pub fn clear_auth(&self) -> Result<()> {
         self.mutate_secrets(|s| s.auth = None)?;
         Ok(())
+    }
+
+    // ---- 本地离线账号档案：与 secrets.json 完全隔离，绝不触碰微软凭据 ----
+
+    fn offline_profiles_path(&self) -> PathBuf {
+        self.paths.root().join(OFFLINE_PROFILES_FILE)
+    }
+
+    /// 原子持久化离线档案；调用方须持有 `account_lock`。
+    fn write_offline_profiles_inner(&self, profiles: &[OfflineProfile]) -> Result<()> {
+        let stored = StoredOfflineProfiles {
+            profiles: profiles.to_vec(),
+        };
+        write_json_atomic(&self.offline_profiles_path(), &stored)
+    }
+
+    /// 原子更新 config.json；调用方须持有 `account_lock`。
+    fn write_settings_inner(&self, settings: &Settings) -> Result<()> {
+        write_json_atomic(&self.paths.config_path(), settings)
+    }
+
+    /// 在 account_lock 内一次性读取 settings 与离线档案；调用方须持有 account_lock。
+    /// 锁序固定为 settings → offline_profiles，且绝不重入 account_lock。
+    fn account_state_locked(&self) -> (Settings, Vec<OfflineProfile>) {
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut profiles = self
+            .offline_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        (settings, profiles)
+    }
+
+    pub fn list_offline_profiles(&self) -> Vec<OfflineProfile> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.account_state_locked().1
+    }
+
+    /// 仅当当前模式为 Offline 且选中 ID 有效时返回对应档案。
+    pub fn active_offline_profile(&self) -> Option<OfflineProfile> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (settings, profiles) = self.account_state_locked();
+        if !settings.account_mode.is_offline() {
+            return None;
+        }
+        let id = settings.selected_offline_id.as_deref()?;
+        profiles.into_iter().find(|p| p.id == id)
+    }
+
+    /// 当前账号快照：在 account_lock 内取一致的 settings + 档案，且与 AuthStatus 无锁耦合。
+    pub fn account_snapshot(&self, microsoft: AuthStatus) -> AccountSnapshot {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (settings, profiles) = self.account_state_locked();
+        let active_offline = if settings.account_mode.is_offline() {
+            settings
+                .selected_offline_id
+                .as_deref()
+                .and_then(|id| profiles.iter().find(|p| p.id == id).cloned())
+        } else {
+            None
+        };
+        AccountSnapshot {
+            mode: settings.account_mode,
+            active_offline,
+            offline_profiles: profiles,
+            microsoft,
+        }
+    }
+
+    /// 创建离线档案并切换到该档案（原子更新档案文件与 config.json）。
+    /// 昵称规则 3–16 位 ASCII 字母/数字/下划线；重复昵称（忽略大小写）拒绝。
+    pub fn create_offline_profile(&self, name: &str) -> Result<OfflineProfile> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = OfflineProfile::from_name(name, now_millis())
+            .ok_or_else(|| CoreError::Http("离线昵称必须为 3–16 位 ASCII 字母、数字或下划线".into()))?;
+        let profiles = self
+            .offline_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&profile.name))
+        {
+            return Err(CoreError::Http(MSG_OFFLINE_NAME_TAKEN.into()));
+        }
+        let mut next_profiles = profiles.clone();
+        next_profiles.push(profile.clone());
+        self.write_offline_profiles_inner(&next_profiles)?;
+        let current = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = current.clone();
+        next.account_mode = AccountMode::Offline;
+        next.selected_offline_id = Some(profile.id.clone());
+        if let Err(e) = self.write_settings_inner(&next) {
+            let _ = self.write_offline_profiles_inner(&profiles);
+            return Err(e);
+        }
+        *self
+            .offline_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_profiles;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(profile)
+    }
+
+    /// 选择已存在的离线档案并切换到 Offline 模式；未知 ID 拒绝。
+    pub fn select_offline_profile(&self, id: &str) -> Result<OfflineProfile> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let profile = self
+            .account_state_locked()
+            .1
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| CoreError::Http(MSG_OFFLINE_NOT_FOUND.into()))?;
+        let current = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = current.clone();
+        next.account_mode = AccountMode::Offline;
+        next.selected_offline_id = Some(profile.id.clone());
+        self.write_settings_inner(&next)?;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(profile)
+    }
+
+    /// 删除离线档案；若删除的是当前生效档案则回退 Microsoft 模式并清除选择。
+    /// 不读取、不修改 secrets.json，正版凭据完整保留。
+    pub fn delete_offline_profile(&self, id: &str) -> Result<()> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let profiles = self
+            .offline_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !profiles.iter().any(|p| p.id == id) {
+            return Err(CoreError::Http(MSG_OFFLINE_NOT_FOUND.into()));
+        }
+        let next_profiles: Vec<_> = profiles.iter().filter(|p| p.id != id).cloned().collect();
+        self.write_offline_profiles_inner(&next_profiles)?;
+        let current = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = current.clone();
+        if current.selected_offline_id.as_deref() == Some(id) {
+            next.selected_offline_id = None;
+            next.account_mode = AccountMode::Microsoft;
+        }
+        if next != current {
+            if let Err(e) = self.write_settings_inner(&next) {
+                let _ = self.write_offline_profiles_inner(&profiles);
+                return Err(e);
+            }
+        }
+        *self
+            .offline_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_profiles;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    /// 切回 Microsoft 账号模式：只更新 config.json，不清除已有正版凭据。
+    pub fn select_microsoft_account(&self) -> Result<AccountMode> {
+        let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut next = current.clone();
+        next.account_mode = AccountMode::Microsoft;
+        if next != current {
+            self.write_settings_inner(&next)?;
+            *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+        Ok(AccountMode::Microsoft)
     }
 
     pub fn list_instances(&self) -> Result<Vec<Instance>> {
@@ -697,6 +917,28 @@ impl Store {
 struct StoredSecrets {
     cf_api_key: Option<String>,
     auth: Option<StoredAuth>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct StoredOfflineProfiles {
+    profiles: Vec<OfflineProfile>,
+}
+
+/// 读取并过滤本地离线档案；损坏/不存在时按空列表处理（不含凭据，不覆盖原文件）。
+fn read_offline_profiles(root: &Path) -> Vec<OfflineProfile> {
+    let bytes = match std::fs::read(root.join(OFFLINE_PROFILES_FILE)) {
+        Ok(b) => b,
+        Err(_) => return Vec::new(),
+    };
+    let stored: StoredOfflineProfiles = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    stored
+        .profiles
+        .into_iter()
+        .filter(|p| p.is_consistent())
+        .filter(|p| seen.insert(p.id.clone()))
+        .collect()
 }
 
 fn cf_key_status_unavailable() -> CFKeyStatus {
@@ -1183,6 +1425,137 @@ mod tests {
     }
 
     #[test]
+    fn legacy_config_loads_default_appearance_and_appearance_roundtrips() {
+        let root = temp_root("appearance-legacy");
+        let paths = LauncherPaths::new(&root);
+        paths.ensure_layout().unwrap();
+        assert!(paths.backgrounds_dir().is_dir());
+        let legacy = serde_json::json!({
+            "theme": "light",
+            "dataDir": "D:/startrail-data",
+            "downloadConcurrency": 6,
+            "maxRetries": 3,
+            "memoryMb": 4096,
+            "closeOnLaunch": true,
+            "demoMode": true,
+            "microsoftClientId": "test-client-id",
+            "cfKeyStored": true,
+            "cfKeyEncrypted": false
+        });
+        std::fs::write(paths.config_path(), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let store = Store::open(&root).unwrap();
+        let s = store.settings();
+        assert_eq!(s.appearance, crate::model::AppearanceSettings::default());
+        assert_eq!(s.theme, crate::model::ThemeMode::Light);
+        assert_eq!(s.data_dir, "D:/startrail-data");
+        assert_eq!(s.download_concurrency, 6);
+        assert_eq!(s.memory_mb, 4096);
+        assert!(s.close_on_launch);
+        assert!(s.demo_mode);
+        assert_eq!(s.microsoft_client_id, "test-client-id");
+        assert!(s.cf_key_stored);
+
+        let custom = crate::model::AppearanceSettings {
+            preset: crate::model::AppearancePreset::Aomori,
+            accent: Some("#22aacc".into()),
+            corner_radius: 6.0,
+            density: crate::model::LayoutDensity::Compact,
+            background: crate::model::BackgroundKind::Image,
+            background_image: Some("backgrounds/night.png".into()),
+            background_brightness: 1.2,
+            background_opacity: 0.6,
+            motion: crate::model::MotionPreference::Reduced,
+        };
+        let updated = store
+            .update_settings(SettingsPatch {
+                download_concurrency: Some(5),
+                close_on_launch: Some(false),
+                appearance: Some(custom.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.appearance, custom);
+        assert_eq!(updated.download_concurrency, 5);
+        assert!(!updated.close_on_launch);
+        // 其余旧字段在单次原子写入后保持原样。
+        assert_eq!(updated.theme, crate::model::ThemeMode::Light);
+        assert_eq!(updated.data_dir, "D:/startrail-data");
+        assert_eq!(updated.memory_mb, 4096);
+        assert_eq!(updated.microsoft_client_id, "test-client-id");
+        assert!(updated.cf_key_stored);
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config_path()).unwrap()).unwrap();
+        assert_eq!(raw["appearance"]["preset"], "aomori");
+        assert_eq!(raw["appearance"]["cornerRadius"], 6.0);
+        assert_eq!(raw["appearance"]["backgroundImage"], "backgrounds/night.png");
+        assert_eq!(raw["appearance"]["backgroundBrightness"], 1.2);
+        assert_eq!(raw["appearance"]["backgroundOpacity"], 0.6);
+        assert_eq!(raw["appearance"]["motion"], "reduced");
+
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.settings().appearance, custom);
+        assert_eq!(reopened.settings().download_concurrency, 5);
+        assert_eq!(reopened.settings().memory_mb, 4096);
+
+        // 重置回默认外观，仍保留其它设置。
+        let reset = store
+            .update_settings(SettingsPatch {
+                appearance: Some(crate::model::AppearanceSettings::default()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reset.appearance, crate::model::AppearanceSettings::default());
+        assert_eq!(reset.download_concurrency, 5);
+        assert_eq!(reset.memory_mb, 4096);
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.settings().appearance, crate::model::AppearanceSettings::default());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn appearance_patch_sanitizes_before_atomic_write() {
+        let root = temp_root("appearance-sanitize");
+        let store = Store::open(&root).unwrap();
+        let saved = store
+            .update_settings(SettingsPatch {
+                appearance: Some(crate::model::AppearanceSettings {
+                    preset: crate::model::AppearancePreset::Twilight,
+                    accent: Some("not-a-color".into()),
+                    corner_radius: 42.0,
+                    background: crate::model::BackgroundKind::Image,
+                    background_image: Some("../../outside.png".into()),
+                    background_brightness: 8.0,
+                    background_opacity: -2.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected = crate::model::AppearanceSettings {
+            preset: crate::model::AppearancePreset::Twilight,
+            accent: None,
+            corner_radius: 18.0,
+            background: crate::model::BackgroundKind::Image,
+            background_image: None,
+            background_brightness: 1.5,
+            background_opacity: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(saved.appearance, expected);
+        assert_eq!(Store::open(&root).unwrap().settings().appearance, expected);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn concurrent_auth_and_cf_writes_do_not_lose_updates() {
         let root = temp_root("secrets-concurrent");
         let store = Arc::new(Store::open(&root).unwrap());
@@ -1315,6 +1688,330 @@ mod tests {
         assert!(secret::is_protected_envelope(&raw));
         assert!(store.get_auth().is_some());
         let leftovers: Vec<_> = std::fs::read_dir(store.paths().root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_sanitizes_appearance_and_uses_true_defaults_for_missing_fields() {
+        let root = temp_root("open-sanitize");
+        let paths = LauncherPaths::new(&root);
+        paths.ensure_layout().unwrap();
+        let legacy = serde_json::json!({
+            "theme": "light",
+            "appearance": {
+                "preset": "twilight",
+                "accent": "bad-color",
+                "cornerRadius": 99.0,
+                "background": "image",
+                "backgroundImage": "backgrounds\\night.png",
+                "backgroundBrightness": 7.0,
+                "backgroundOpacity": -0.5
+            }
+        });
+        std::fs::write(paths.config_path(), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let store = Store::open(&root).unwrap();
+        let s = store.settings();
+        assert_eq!(s.theme, crate::model::ThemeMode::Light);
+        assert_eq!(s.download_concurrency, 4);
+        assert_eq!(s.max_retries, 2);
+        assert_eq!(s.memory_mb, 2048);
+        assert_eq!(s.microsoft_client_id, PLACEHOLDER_MS_CLIENT_ID);
+        assert_eq!(s.data_dir, root.to_string_lossy());
+        assert_eq!(s.appearance.preset, crate::model::AppearancePreset::Twilight);
+        assert_eq!(s.appearance.accent, None);
+        assert_eq!(s.appearance.corner_radius, 18.0);
+        assert_eq!(s.appearance.background, crate::model::BackgroundKind::Image);
+        assert_eq!(s.appearance.background_image.as_deref(), Some("backgrounds/night.png"));
+        assert_eq!(s.appearance.background_brightness, 1.5);
+        assert_eq!(s.appearance.background_opacity, 0.0);
+        assert_eq!(s.appearance.motion, crate::model::MotionPreference::Full);
+        assert_eq!(Store::open(&root).unwrap().settings().appearance, s.appearance);
+
+        // 越界背景路径同样在打开时被丢弃，并规范化写回磁盘。
+        let hostile = serde_json::json!({
+            "appearance": {"backgroundImage": "backgrounds\\..\\escape.png"}
+        });
+        std::fs::write(paths.config_path(), serde_json::to_vec_pretty(&hostile).unwrap()).unwrap();
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.settings().appearance.background_image, None);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.config_path()).unwrap()).unwrap();
+        assert!(raw["appearance"]["backgroundImage"].is_null());
+        assert_eq!(raw["appearance"]["cornerRadius"], 10.0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn update_settings_failure_preserves_in_memory_and_disk_state() {
+        let root = temp_root("settings-failure");
+        let store = Store::open(&root).unwrap();
+        let initial = store.settings();
+        let cfg = store.paths().config_path();
+
+        // 校验失败：不得污染内存状态，也不得使互斥锁中毒。
+        assert!(store
+            .update_settings(SettingsPatch {
+                download_concurrency: Some(7),
+                memory_mb: Some(100),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(store.settings(), initial);
+
+        // 持久化中断（config.json 被目录占位，rename 必然失败）：内存与磁盘都保持原值。
+        let original_bytes = std::fs::read(&cfg).unwrap();
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::create_dir(&cfg).unwrap();
+        assert!(store
+            .update_settings(SettingsPatch {
+                download_concurrency: Some(6),
+                appearance: Some(crate::model::AppearanceSettings {
+                    preset: crate::model::AppearancePreset::Amber,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(store.settings(), initial);
+        assert_eq!(std::fs::read_dir(&cfg).unwrap().count(), 0);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 故障排除后仍可正常更新，证明中断未导致锁中毒或状态错乱。
+        std::fs::remove_dir(&cfg).unwrap();
+        std::fs::write(&cfg, &original_bytes).unwrap();
+        let updated = store
+            .update_settings(SettingsPatch {
+                download_concurrency: Some(6),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.download_concurrency, 6);
+        assert_eq!(store.settings(), updated);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_microsoft_online_and_preserves_auth() {
+        let root = temp_root("legacy-account-mode");
+        let paths = LauncherPaths::new(&root);
+        paths.ensure_layout().unwrap();
+        let legacy = serde_json::json!({
+            "theme": "light",
+            "downloadConcurrency": 6,
+            "memoryMb": 4096
+        });
+        std::fs::write(paths.config_path(), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let auth = StoredAuth {
+            access_token: "fake-preserved-ms-access-token-0001".into(),
+            refresh_token: Some("fake-preserved-ms-refresh-0002".into()),
+            username: "GenuineUser".into(),
+            uuid: "12345678-1234-1234-1234-123456789abc".into(),
+            xuid: None,
+            expires_at: 1_900_000_000,
+        };
+        let store = Store::open(&root).unwrap();
+        store.set_auth(auth.clone()).unwrap();
+        assert_eq!(store.settings().account_mode, AccountMode::Microsoft);
+        assert_eq!(store.settings().selected_offline_id, None);
+        assert!(store.active_offline_profile().is_none());
+        assert!(store.list_offline_profiles().is_empty());
+        assert!(!root.join(OFFLINE_PROFILES_FILE).exists());
+        assert_eq!(store.get_auth(), Some(auth));
+        let raw = std::fs::read(paths.config_path()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["accountMode"], "microsoft");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn offline_profiles_crud_persistence_and_microsoft_switch_preserves_secret_bytes() {
+        let root = temp_root("offline-crud");
+        let store = Store::open(&root).unwrap();
+        let auth = StoredAuth {
+            access_token: "fake-ms-access-token-keep-me-0001".into(),
+            refresh_token: Some("fake-ms-refresh-keep-me-0002".into()),
+            username: "GenuineUser".into(),
+            uuid: "12345678-1234-1234-1234-123456789abc".into(),
+            xuid: Some("2535420123456789".into()),
+            expires_at: 1_900_000_000,
+        };
+        store.set_auth(auth.clone()).unwrap();
+        let secrets_path = store.paths().root().join("secrets.json");
+        let secrets_before = std::fs::read(&secrets_path).unwrap();
+
+        // 非法昵称与重复昵称均被拒绝，且不会改变模式或档案列表。
+        for bad in ["ab", "abcdefghijklmnopq", "Steve ", "Ste-ve", "中文名"] {
+            assert!(store.create_offline_profile(bad).is_err(), "should reject {bad:?}");
+        }
+        assert_eq!(store.settings().account_mode, AccountMode::Microsoft);
+        assert!(store.list_offline_profiles().is_empty());
+
+        let steve = store.create_offline_profile("Steve").unwrap();
+        assert_eq!(steve.name, "Steve");
+        assert_eq!(steve.uuid, "5627dd98-e6be-3c21-b8a8-e92344183641");
+        assert_eq!(steve.id, steve.uuid);
+        assert_eq!(store.settings().account_mode, AccountMode::Offline);
+        assert_eq!(store.active_offline_profile(), Some(steve.clone()));
+        assert_eq!(store.get_auth(), Some(auth.clone()), "切换离线不得抹除微软凭据");
+        assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before, "secrets.json 不被改写");
+
+        assert!(store.create_offline_profile("Steve").is_err());
+        assert!(store.create_offline_profile("steve").is_err(), "重复昵称忽略大小写");
+        assert_eq!(store.list_offline_profiles().len(), 1);
+
+        let alex = store.create_offline_profile("Alex").unwrap();
+        assert_eq!(alex.uuid, "36532b5e-c442-3dbb-a24c-c7e55d0f979a");
+        assert_eq!(store.list_offline_profiles().len(), 2);
+        assert_eq!(store.active_offline_profile(), Some(alex.clone()));
+        assert_eq!(store.select_offline_profile(&steve.id).unwrap(), steve);
+        assert_eq!(store.active_offline_profile(), Some(steve.clone()));
+        assert!(store.select_offline_profile("00000000-0000-3000-8000-000000000000").is_err());
+
+        // 重开后恢复模式、选中档案与全部档案列表。
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.settings().account_mode, AccountMode::Offline);
+        assert_eq!(reopened.active_offline_profile(), Some(steve.clone()));
+        assert_eq!(reopened.list_offline_profiles().len(), 2);
+        assert_eq!(reopened.get_auth(), Some(auth.clone()));
+
+        // 切回微软：auth 路径与原 token 完整保留，secrets.json 字节不变。
+        assert_eq!(reopened.select_microsoft_account().unwrap(), AccountMode::Microsoft);
+        assert!(reopened.active_offline_profile().is_none());
+        assert_eq!(reopened.get_auth(), Some(auth.clone()));
+        assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before);
+        assert_eq!(Store::open(&root).unwrap().settings().account_mode, AccountMode::Microsoft);
+
+        // 重新选择离线档案后删除当前档案，安全回退 Microsoft 模式。
+        reopened.select_offline_profile(&alex.id).unwrap();
+        reopened.delete_offline_profile(&alex.id).unwrap();
+        assert_eq!(reopened.settings().account_mode, AccountMode::Microsoft);
+        assert_eq!(reopened.settings().selected_offline_id, None);
+        assert_eq!(reopened.list_offline_profiles(), vec![steve.clone()]);
+        assert_eq!(reopened.get_auth(), Some(auth));
+        assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before);
+        assert!(reopened.delete_offline_profile(&alex.id).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn offline_profile_corrupt_or_invalid_entries_fail_closed() {
+        let root = temp_root("offline-invalid");
+        let store = Store::open(&root).unwrap();
+        let steve = store.create_offline_profile("Steve").unwrap();
+        let path = store.paths().root().join(OFFLINE_PROFILES_FILE);
+
+        // 篡改 UUID / 非法昵称 / 重复 ID 的条目被过滤，不会进入内存状态。
+        let hostile = serde_json::json!({
+            "profiles": [
+                serde_json::to_value(&steve).unwrap(),
+                {"id": "00000000-0000-3000-8000-000000000000", "name": "Steve",
+                 "uuid": "00000000-0000-3000-8000-000000000000", "createdAt": 1},
+                {"id": "bad-id", "name": "ab", "uuid": "bad-id", "createdAt": 1},
+                serde_json::to_value(&steve).unwrap()
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&hostile).unwrap()).unwrap();
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.list_offline_profiles(), vec![steve.clone()]);
+        assert_eq!(reopened.active_offline_profile(), Some(steve));
+
+        // 离线模式下选中不存在 ID / 无档案时回退 Microsoft 模式，不静默生成离线档案。
+        let dangling = serde_json::json!({
+            "accountMode": "offline",
+            "selectedOfflineId": "00000000-0000-3000-8000-000000000000"
+        });
+        std::fs::write(store.paths().config_path(), serde_json::to_vec_pretty(&dangling).unwrap()).unwrap();
+        let fallback = Store::open(&root).unwrap();
+        assert_eq!(fallback.settings().account_mode, AccountMode::Microsoft);
+        assert_eq!(fallback.settings().selected_offline_id, None);
+        assert!(fallback.active_offline_profile().is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_settings_and_account_switching_preserves_both_writes() {
+        use crate::model::ThemeMode;
+
+        let root = temp_root("account-settings-race");
+        let store = Arc::new(Store::open(&root).unwrap());
+        let steve = store.create_offline_profile("Steve").unwrap();
+        let alex = store.create_offline_profile("Alex").unwrap();
+        store.select_microsoft_account().unwrap();
+
+        for i in 0..80 {
+            let theme = if i % 2 == 0 { ThemeMode::Dark } else { ThemeMode::Light };
+            let target = if i % 2 == 0 { alex.clone() } else { steve.clone() };
+            let s = store.clone();
+            let settings_thread = std::thread::spawn(move || {
+                s.update_settings(SettingsPatch {
+                    theme: Some(theme),
+                    download_concurrency: Some(4 + (i % 5)),
+                    ..Default::default()
+                })
+                .unwrap()
+            });
+            let s2 = store.clone();
+            let target2 = target.clone();
+            let account_thread = std::thread::spawn(move || {
+                s2.select_offline_profile(&target2.id).unwrap()
+            });
+            let got_settings = settings_thread.join().unwrap();
+            let got_profile = account_thread.join().unwrap();
+            // 两个线程各自成功返回；合并后的最终状态必须同时保留主题与选中档案。
+            assert_eq!(got_settings.theme, theme);
+            assert_eq!(got_profile.id, target.id);
+            let snap = store.account_snapshot(AuthStatus::default());
+            assert_eq!(snap.mode, AccountMode::Offline);
+            assert_eq!(snap.active_offline, Some(target.clone()));
+            assert_eq!(store.settings().theme, theme);
+            if i % 8 == 7 || i == 79 {
+                let reopened = Store::open(&root).unwrap();
+                assert_eq!(reopened.settings().theme, theme);
+                assert_eq!(reopened.settings().account_mode, AccountMode::Offline);
+                assert_eq!(reopened.active_offline_profile(), Some(target.clone()));
+            }
+        }
+
+        // 错误路径不得破坏既有主题与选中档案。
+        let before = store.account_snapshot(AuthStatus::default());
+        let theme_before = store.settings().theme;
+        assert!(store
+            .update_settings(SettingsPatch {
+                theme: Some(ThemeMode::Light),
+                memory_mb: Some(100),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .select_offline_profile("00000000-0000-3000-8000-000000000000")
+            .is_err());
+        assert_eq!(store.account_snapshot(AuthStatus::default()).mode, before.mode);
+        assert_eq!(
+            store.account_snapshot(AuthStatus::default()).active_offline,
+            before.active_offline
+        );
+        assert_eq!(store.settings().theme, theme_before);
+
+        // 删除当前生效档案回退 Microsoft 模式，但仍保留主题。
+        let active_id = before.active_offline.unwrap().id;
+        store.delete_offline_profile(&active_id).unwrap();
+        assert_eq!(store.settings().account_mode, AccountMode::Microsoft);
+        assert_eq!(store.settings().theme, theme_before);
+        let reopened = Store::open(&root).unwrap();
+        assert_eq!(reopened.settings().account_mode, AccountMode::Microsoft);
+        assert_eq!(reopened.settings().theme, theme_before);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))

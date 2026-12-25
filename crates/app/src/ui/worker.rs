@@ -2,8 +2,8 @@
 
 use startrail_core::error::CoreError;
 use startrail_core::model::{
-    AuthStatus, CFFile, CFKeyStatus, DeviceCodeSession, InstalledVersion, Instance,
-    InstanceDirSummary, JavaInfo, JavaRuntimeResolution, LaunchResult, LoaderListResult,
+    AccountSnapshot, AuthStatus, CFFile, CFKeyStatus, DeviceCodeSession, InstalledVersion,
+    Instance, InstanceDirSummary, JavaInfo, JavaRuntimeResolution, LaunchResult, LoaderListResult,
     LocalMod, LogEntry, ModpackMeta, ModrinthVersion, MrpackPickSummary, RunningProcess,
     Settings, TaskInfo, VersionManifest,
 };
@@ -17,7 +17,8 @@ pub enum RequestKind {
     Settings,
     Installed,
     Manifest,
-    AuthStatus,
+    AccountSnapshot,
+    AccountMutation,
     CfKeyStatus,
     JavaDetected,
     JavaManaged,
@@ -56,18 +57,32 @@ pub enum RequestKind {
     DevicePoll,
     AuthLogout,
     SettingsSave,
+    BackgroundImport,
+    BackgroundLoad,
     OpenLocal,
     OpenUrl,
     PathBrowse,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountOutcome {
+    CreatedOffline(String),
+    SelectedOffline(String),
+    DeletedOffline {
+        deleted_name: Option<String>,
+        fell_back_to_ms: bool,
+    },
+    SwitchedMicrosoft,
+}
+
 pub enum Payload {
     Instances(Vec<Instance>),
     Settings(Settings),
     Installed(Vec<InstalledVersion>),
     Manifest(VersionManifest),
     Auth(AuthStatus),
+    AccountSnapshot(AccountSnapshot),
+    AccountMutationDone(AccountOutcome, AccountSnapshot),
     DeviceCode(DeviceCodeSession),
     CfKey(CFKeyStatus),
     JavaDetected(Vec<JavaInfo>),
@@ -92,9 +107,12 @@ pub enum Payload {
     CfZipQueued(TaskInfo),
     MrpackPreview(MrpackPickSummary),
     DirListing(std::path::PathBuf, Vec<(String, bool, u64)>),
+    /// (generation, canonical relative path, decoded image)
+    BackgroundImported(u64, String, egui::ImageData),
+    /// (generation, canonical relative path, decoded image)
+    BackgroundLoaded(u64, String, egui::ImageData),
 }
 
-#[derive(Debug)]
 pub struct UiEvent {
     pub seq: u64,
     pub kind: Option<RequestKind>,

@@ -1,7 +1,7 @@
 //! UI 层独立单测：仅使用 mock/core 契约，不访问真实第三方账号或网络。
 
 use super::platform::{safe_local_dir, valid_https_url};
-use super::theme::{load_system_font, system_font_candidates, Palette};
+use super::theme::{load_system_font, system_font_candidates};
 use super::widgets::BannerLevel;
 use super::worker::{Payload, RequestKind, Worker};
 use super::{Page, StarTrailApp};
@@ -28,8 +28,8 @@ fn temp_store(name: &str) -> (std::path::PathBuf, Arc<Store>) {
 
 #[test]
 fn theme_and_system_font_candidates() {
-    assert_eq!(Palette::for_mode(ThemeMode::Dark).bg, Palette::for_mode(ThemeMode::Dark).bg);
-    assert_ne!(Palette::for_mode(ThemeMode::Dark).bg, Palette::for_mode(ThemeMode::Light).bg);
+    assert_eq!(super::theme::for_mode(ThemeMode::Dark).bg, super::theme::for_mode(ThemeMode::Dark).bg);
+    assert_ne!(super::theme::for_mode(ThemeMode::Dark).bg, super::theme::for_mode(ThemeMode::Light).bg);
     assert!(!system_font_candidates().is_empty());
     // 允许本机无候选系统字体（优雅降级），但不得崩溃或返回假数据。
     if let Some((name, bytes)) = load_system_font() {
@@ -594,5 +594,268 @@ fn zip_preview_confirm_path_consistency_and_real_task_errors() {
     assert!(app.dialogs.zip_import_error.is_none());
     wait_until(&ctx, &mut app, |a| !a.worker.busy.values().any(|_| true));
     assert_eq!(calls.lock().unwrap().zip_previews, vec![zip_path.clone()]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---- 账号中心 Worker 队列、正版凭据保留与离线启动令牌隔离端到端测试 ----
+
+use super::account_center::{AccountAction, FeedbackKind};
+use startrail_core::contracts::{AuthProvider, LaunchProvider};
+use startrail_core::model::{
+    AccountMode, AuthStatus, DeviceCodeSession, Instance, LaunchResult, LogEntry,
+    RunningProcess, StoredAuth, offline_uuid_for_name,
+};
+
+struct LocalStoreAuthProvider {
+    store: Arc<Store>,
+}
+
+impl AuthProvider for LocalStoreAuthProvider {
+    fn status(&self) -> AuthStatus {
+        match self.store.get_auth() {
+            Some(a) => AuthStatus {
+                signed_in: true,
+                username: Some(a.username),
+                uuid: Some(a.uuid),
+                expires_at: Some(a.expires_at),
+                client_id_configured: true,
+                message: "本地测试正版凭据".into(),
+            },
+            None => AuthStatus {
+                signed_in: false,
+                client_id_configured: true,
+                message: "未登录".into(),
+                ..Default::default()
+            },
+        }
+    }
+    fn start_device(&self) -> Result<DeviceCodeSession> {
+        Err(AppService::unsupported("测试不发起真实设备码请求"))
+    }
+    fn poll_device(&self) -> Result<AuthStatus> {
+        Err(AppService::unsupported("测试不发起真实设备码轮询"))
+    }
+    fn logout(&self) -> Result<AuthStatus> {
+        self.store.clear_auth()?;
+        Ok(self.status())
+    }
+    fn validate_verification_url(&self, _url: &str) -> bool {
+        false
+    }
+}
+
+struct RecordingLaunchProvider {
+    recorded: Arc<Mutex<Vec<(AccountMode, Option<String>)>>>,
+}
+
+impl LaunchProvider for RecordingLaunchProvider {
+    fn launch(
+        &self,
+        store: &Store,
+        _instance: &Instance,
+        auth_token: Option<&str>,
+    ) -> Result<LaunchResult> {
+        let mode = store.settings().account_mode;
+        if mode == AccountMode::Offline && auth_token.is_some() {
+            return Err(CoreError::Auth("离线档案启动绝不可传 auth_token".into()));
+        }
+        self.recorded
+            .lock()
+            .unwrap()
+            .push((mode, auth_token.map(str::to_owned)));
+        Ok(LaunchResult {
+            ok: true,
+            pid: Some(4242),
+            ..Default::default()
+        })
+    }
+    fn stop(&self, _instance_id: &str) -> bool { false }
+    fn status(&self) -> Vec<RunningProcess> { Vec::new() }
+    fn is_running(&self, _instance_id: &str) -> bool { false }
+    fn logs(&self, _instance_id: Option<&str>, _limit: usize) -> Vec<LogEntry> { Vec::new() }
+    fn clear_logs(&self) {}
+}
+
+fn account_test_app(
+    store: Arc<Store>,
+) -> (
+    Context,
+    StarTrailApp,
+    Arc<Mutex<Vec<(AccountMode, Option<String>)>>>,
+) {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let base = mock_service(store.clone());
+    let svc = Arc::new(AppService::new(
+        base.store.clone(),
+        base.tasks.clone(),
+        base.http.clone(),
+        base.manifests.clone(),
+        Arc::new(LocalStoreAuthProvider { store: store.clone() }),
+        base.java.clone(),
+        base.loaders.clone(),
+        Arc::new(RecordingLaunchProvider { recorded: recorded.clone() }),
+        base.mods.clone(),
+    ));
+    let ctx = Context::default();
+    let mut app = StarTrailApp::from_ctx(&ctx, svc);
+    wait_until(&ctx, &mut app, |a| !a.worker.busy.values().any(|_| true));
+    (ctx, app, recorded)
+}
+
+fn render_collect_text(ctx: &Context, app: &mut StarTrailApp, size: [f32; 2]) -> String {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        app.draw(ui);
+    });
+    out.textures_delta.clear();
+    out.shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn account_worker_queue_preserves_ms_secrets_and_never_marks_offline_official() {
+    let (root, store) = temp_store("account-worker-queue");
+    let official_auth = StoredAuth {
+        access_token: "fake-unit-ms-token-0001".into(),
+        refresh_token: Some("fake-unit-ms-refresh-0002".into()),
+        username: "OfficialTester".into(),
+        uuid: "12345678-1234-1234-1234-123456789abc".into(),
+        expires_at: u64::MAX,
+        ..Default::default()
+    };
+    store.set_auth(official_auth.clone()).unwrap();
+    let secrets_before = std::fs::read(root.join("secrets.json")).unwrap();
+
+    let (ctx, mut app, _recorded) = account_test_app(store.clone());
+    assert_eq!(app.account.mode, AccountMode::Microsoft);
+    assert!(app.account.is_official_signed_in());
+    assert_eq!(app.account.display_name(), Some("OfficialTester"));
+
+    // 1. 通过 Worker 创建离线档案 Steve_01
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("Steve_01".into()));
+    wait_until(&ctx, &mut app, |a| !a.account_busy() && a.account.mode == AccountMode::Offline);
+    assert!(!app.account.is_official_signed_in());
+    assert_eq!(app.account.display_name(), Some("Steve_01"));
+    let steve_id = offline_uuid_for_name("Steve_01").unwrap();
+    assert_eq!(app.account.active_offline.as_ref().unwrap().id, steve_id);
+    assert_eq!(std::fs::read(root.join("secrets.json")).unwrap(), secrets_before);
+
+    // 渲染全页面与账号中心弹窗（宽屏 + 窄屏）：离线绝不显示正版已登录，且首页不误报必须登录正版
+    for size in [[1160.0, 760.0], [800.0, 520.0]] {
+        app.page = Page::Home;
+        let text = render_collect_text(&ctx, &mut app, size);
+        assert!(text.contains("Steve_01"), "主页应显示离线昵称: {size:?}");
+        assert!(text.contains("仅单人/离线服"), "离线模式主页应清晰提示仅单人/离线服: {size:?}");
+        assert!(!text.contains("正版已登录"), "离线模式主页绝不得显示正版已登录");
+        assert!(!text.contains("微软正版 · 已登录"), "离线模式侧栏绝不得显示微软正版已登录");
+        assert!(!text.contains("尚未登录微软正版账号"), "离线模式主页绝不得误报尚未登录");
+
+        app.dialogs.account_center = true;
+        let modal_text = render_collect_text(&ctx, &mut app, size);
+        assert!(modal_text.contains("本地离线档案"));
+        assert!(!modal_text.contains("微软正版 · 已登录"));
+        app.dialogs.account_center = false;
+    }
+
+    // 2. 忙时连续提交多条操作（FIFO 队列不丢操作）
+    let alex_id = offline_uuid_for_name("Alex_02").unwrap();
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("Alex_02".into()));
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("Builder_03".into()));
+    app.handle_account_action(&ctx, AccountAction::SelectOffline(steve_id.clone()));
+    app.handle_account_action(&ctx, AccountAction::DeleteOffline(alex_id));
+    wait_until(&ctx, &mut app, |a| !a.account_busy());
+    let names: Vec<&str> = app.account.offline_profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["Builder_03", "Steve_01"]);
+    assert_eq!(app.account.mode, AccountMode::Offline);
+    assert_eq!(app.account.display_name(), Some("Steve_01"));
+    assert_eq!(std::fs::read(root.join("secrets.json")).unwrap(), secrets_before);
+
+    // 3. 重复昵称（忽略大小写）经 Worker 如实反馈错误，不丢后续操作
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("steve_01".into()));
+    wait_until(&ctx, &mut app, |a| {
+        !a.account_busy()
+            && a.account_ui
+                .feedback
+                .as_ref()
+                .map(|f| f.kind == FeedbackKind::Error)
+                .unwrap_or(false)
+    });
+    assert!(app.account_ui.feedback.as_ref().unwrap().message.contains("已存在"));
+
+    // 4. 删除当前生效离线档案自动回退微软模式且保留加密正版凭据
+    app.handle_account_action(&ctx, AccountAction::DeleteOffline(steve_id));
+    wait_until(&ctx, &mut app, |a| !a.account_busy() && a.account.mode == AccountMode::Microsoft);
+    assert!(app.account.is_official_signed_in());
+    assert_eq!(app.account.display_name(), Some("OfficialTester"));
+    assert_eq!(store.get_auth(), Some(official_auth.clone()));
+    assert_eq!(std::fs::read(root.join("secrets.json")).unwrap(), secrets_before);
+
+    // 5. 切换离线后再切回微软正版，凭据与离线档案双方均完整保留
+    let builder_id = offline_uuid_for_name("Builder_03").unwrap();
+    app.handle_account_action(&ctx, AccountAction::SelectOffline(builder_id));
+    app.handle_account_action(&ctx, AccountAction::SwitchMicrosoft);
+    wait_until(&ctx, &mut app, |a| !a.account_busy());
+    assert_eq!(app.account.mode, AccountMode::Microsoft);
+    assert!(app.account.is_official_signed_in());
+    assert_eq!(app.account.offline_profiles.len(), 1);
+    assert_eq!(store.get_auth(), Some(official_auth));
+    assert_eq!(std::fs::read(root.join("secrets.json")).unwrap(), secrets_before);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn home_launch_wiring_omits_token_in_offline_mode_and_restores_on_microsoft_switch() {
+    let (root, store) = temp_store("account-launch-wiring");
+    let inst = store.create_instance(InstanceCreate {
+        name: "单人测试实例".into(),
+        version_id: "1.21.4".into(),
+        ..Default::default()
+    }).unwrap();
+    let official_auth = StoredAuth {
+        access_token: "fake-launch-ms-token-9999".into(),
+        username: "LaunchMsUser".into(),
+        uuid: "12345678-1234-1234-1234-123456789abc".into(),
+        expires_at: u64::MAX,
+        ..Default::default()
+    };
+    store.set_auth(official_auth).unwrap();
+
+    let (ctx, mut app, recorded) = account_test_app(store.clone());
+
+    // 1. 微软正版模式启动：传递已验证正版 token
+    app.launch_instance(&ctx, &inst);
+    wait_until(&ctx, &mut app, |a| !a.busy(RequestKind::Launch));
+    assert_eq!(
+        recorded.lock().unwrap().as_slice(),
+        &[(AccountMode::Microsoft, Some("fake-launch-ms-token-9999".into()))]
+    );
+
+    // 2. 切换至离线档案后启动：绝不传 token（必须为 None）
+    app.handle_account_action(&ctx, AccountAction::CreateOffline("LocalHero".into()));
+    wait_until(&ctx, &mut app, |a| !a.account_busy() && a.account.mode == AccountMode::Offline);
+    app.launch_instance(&ctx, &inst);
+    wait_until(&ctx, &mut app, |a| !a.busy(RequestKind::Launch));
+    assert_eq!(
+        recorded.lock().unwrap().last().cloned(),
+        Some((AccountMode::Offline, None))
+    );
+
+    // 3. 切回微软正版后再次启动：恢复使用原有正版凭据
+    app.handle_account_action(&ctx, AccountAction::SwitchMicrosoft);
+    wait_until(&ctx, &mut app, |a| !a.account_busy() && a.account.mode == AccountMode::Microsoft);
+    app.launch_instance(&ctx, &inst);
+    wait_until(&ctx, &mut app, |a| !a.busy(RequestKind::Launch));
+    assert_eq!(
+        recorded.lock().unwrap().last().cloned(),
+        Some((AccountMode::Microsoft, Some("fake-launch-ms-token-9999".into())))
+    );
+
     std::fs::remove_dir_all(&root).unwrap();
 }
