@@ -5,9 +5,10 @@ use crate::config::{InstanceCreate, InstancePatch, Store};
 use crate::error::{CoreError, Result};
 use crate::http::HttpClient;
 use crate::model::{
-    AuthStatus, CFFile, CFKeyStatus, DeviceCodeSession, Instance, InstanceDirSummary,
-    JavaInfo, JavaRuntimeResolution, LaunchResult, LoaderListResult, LoaderType, LocalMod,
-    LogEntry, MrpackPickSummary, RunningProcess, SearchQuery, TaskInfo, VersionManifest,
+    AccountSnapshot, AuthStatus, CFFile, CFKeyStatus, DeviceCodeSession, Instance,
+    InstanceDirSummary, JavaInfo, JavaRuntimeResolution, LaunchResult, LoaderListResult,
+    LoaderType, LocalMod, LogEntry, MrpackPickSummary, RunningProcess, SearchQuery, TaskInfo,
+    VersionManifest,
 };
 use crate::tasks::TaskManager;
 use std::path::PathBuf;
@@ -135,6 +136,12 @@ impl AppService {
 
     pub fn unsupported(message: &str) -> CoreError {
         CoreError::Unsupported(format!("{message} 尚未移植（等待对应 worker 实现）"))
+    }
+
+    /// 当前账号快照：微软正版状态来自 `AuthProvider::status()`（离线档案不会标为正版登录），
+    /// 账号模式与离线档案来自受控 `Store`。UI 可在 worker 线程调用并整体替换状态。
+    pub fn account_snapshot(&self) -> AccountSnapshot {
+        self.store.account_snapshot(self.auth.status())
     }
 
     // 通用实例管理在 Store 中实现，所有 worker 直接复用。
@@ -293,6 +300,20 @@ mod tests {
         assert_eq!(svc.list_instances().unwrap().len(), 1);
         assert!(svc.manifests.fetch_manifest(false).is_err());
         assert!(svc.launcher.stop(&inst.id) == false);
+
+        // 默认正版在线模式，离线档案增删与选择通过 account_snapshot 暴露给 UI。
+        let snap = svc.account_snapshot();
+        assert_eq!(snap.mode, crate::model::AccountMode::Microsoft);
+        assert!(!snap.is_official_signed_in());
+        let profile = svc.store.create_offline_profile("Steve").unwrap();
+        let snap = svc.account_snapshot();
+        assert_eq!(snap.mode, crate::model::AccountMode::Offline);
+        assert_eq!(snap.display_name(), Some("Steve"));
+        assert!(!snap.is_official_signed_in());
+        assert_eq!(snap.active_offline, Some(profile.clone()));
+        assert_eq!(snap.offline_profiles, vec![profile]);
+        svc.store.select_microsoft_account().unwrap();
+        assert_eq!(svc.account_snapshot().mode, crate::model::AccountMode::Microsoft);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

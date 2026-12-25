@@ -62,6 +62,7 @@ struct TaskRecord {
     cancel: Arc<AtomicBool>,
     lineage: u64,
     retry_pending: bool,
+    rev: u64,
 }
 
 struct TaskState {
@@ -73,6 +74,8 @@ struct TaskState {
     lineage_seq: u64,
     /// 与任务记录分离：即使 clear_finished 删除了记录，仍阻止旧 lineage 的迟到完成污染重试。
     lineage_in_flight: HashMap<u64, bool>,
+    /// 同一任务的快照必须按状态变更顺序送达监听器；emit 在解锁后调用，故记录已送达版本。
+    emitted_rev: HashMap<String, u64>,
 }
 
 pub struct TaskManager {
@@ -90,9 +93,10 @@ impl TaskManager {
                 pending: VecDeque::new(),
                 active: 0,
                 seq: 0,
-                lineage_seq: 0,
-                lineage_in_flight: HashMap::new(),
-            }),
+            lineage_seq: 0,
+            lineage_in_flight: HashMap::new(),
+            emitted_rev: HashMap::new(),
+        }),
             listeners: Mutex::new(Vec::new()),
             concurrency: AtomicU32::new(concurrency.clamp(1, 8)),
         })
@@ -179,12 +183,13 @@ impl TaskManager {
                 cancel: Arc::new(AtomicBool::new(false)),
                 lineage,
                 retry_pending: false,
+                rev: 1,
             },
         );
         state.pending.push_back(id.clone());
         let snapshot = info.clone();
         drop(state);
-        self.emit(snapshot.clone());
+        self.emit(&id, 1, snapshot.clone());
         self.pump();
         snapshot
     }
@@ -198,6 +203,8 @@ impl TaskManager {
             return false;
         }
         rec.cancel.store(true, Ordering::Relaxed);
+        rec.rev += 1;
+        let rev = rec.rev;
         if rec.info.status == TaskStatus::Queued {
             rec.info.status = TaskStatus::Cancelled;
             rec.info.message = "已取消".into();
@@ -205,14 +212,14 @@ impl TaskManager {
             let snapshot = rec.info.clone();
             state.pending.retain(|x| x != id);
             drop(state);
-            self.emit(snapshot);
+            self.emit(id, rev, snapshot);
             true
         } else {
             rec.info.message = "正在取消…".into();
             rec.info.updated_at = now_millis();
             let snapshot = rec.info.clone();
             drop(state);
-            self.emit(snapshot);
+            self.emit(id, rev, snapshot);
             true
         }
     }
@@ -266,12 +273,13 @@ impl TaskManager {
         for id in finished {
             state.tasks.remove(&id);
             state.order.retain(|x| x != &id);
+            state.emitted_rev.remove(&id);
         }
     }
 
     fn pump(self: &Arc<Self>) {
         let mut guard = self.state.lock().unwrap();
-        let mut extra_emits: Vec<TaskInfo> = Vec::new();
+        let mut extra_emits: Vec<(String, u64, TaskInfo)> = Vec::new();
         let limit = self.concurrency.load(Ordering::Relaxed) as usize;
         loop {
             let prepared = {
@@ -286,14 +294,18 @@ impl TaskManager {
                     continue;
                 };
                 if rec.cancel.load(Ordering::Relaxed) {
+                    rec.rev += 1;
+                    let rev = rec.rev;
                     rec.info.status = TaskStatus::Cancelled;
                     rec.info.message = "已取消".into();
                     rec.info.error = None;
                     rec.info.updated_at = now_millis();
-                    extra_emits.push(rec.info.clone());
+                    extra_emits.push((id.clone(), rev, rec.info.clone()));
                     state.tasks.insert(id, rec);
                     continue;
                 }
+                rec.rev += 1;
+                let rev = rec.rev;
                 rec.info.status = TaskStatus::Running;
                 rec.info.message = "进行中".into();
                 rec.info.error = None;
@@ -310,15 +322,15 @@ impl TaskManager {
                     cancel: cancel.clone(),
                     manager: self.clone(),
                 };
-                Some((id, snapshot, runner, cancel, lineage, ctx))
+                Some((id, rev, snapshot, runner, cancel, lineage, ctx))
             };
             // 必须在 emit 回调与 spawn 之前释放状态锁，避免监听器重入死锁。
             drop(guard);
-            for s in extra_emits.drain(..) {
-                self.emit(s);
+            for (id, rev, s) in extra_emits.drain(..) {
+                self.emit(&id, rev, s);
             }
-            if let Some((id, snapshot, runner, cancel, lineage, ctx)) = prepared {
-                self.emit(snapshot);
+            if let Some((id, rev, snapshot, runner, cancel, lineage, ctx)) = prepared {
+                self.emit(&id, rev, snapshot);
                 let mgr = self.clone();
                 std::thread::spawn(move || {
                     let err = match runner(ctx) {
@@ -333,8 +345,8 @@ impl TaskManager {
             guard = self.state.lock().unwrap();
         }
         drop(guard);
-        for s in extra_emits {
-            self.emit(s);
+        for (id, rev, s) in extra_emits {
+            self.emit(&id, rev, s);
         }
     }
 
@@ -347,6 +359,7 @@ impl TaskManager {
                 rec.info.status,
                 TaskStatus::Done | TaskStatus::Error | TaskStatus::Cancelled
             ) {
+                rec.rev += 1;
                 if rec.cancel.load(Ordering::Relaxed)
                     || matches!(err, Some(CoreError::Cancelled))
                 {
@@ -365,7 +378,7 @@ impl TaskManager {
                 }
                 rec.info.updated_at = now_millis();
             }
-            Some(rec.info.clone())
+            Some((rec.rev, rec.info.clone()))
         } else {
             None
         };
@@ -378,13 +391,21 @@ impl TaskManager {
             state.lineage_in_flight.insert(lineage, false);
         }
         drop(state);
-        if let Some(s) = snapshot {
-            self.emit(s);
+        if let Some((rev, s)) = snapshot {
+            self.emit(id, rev, s);
         }
         self.pump();
     }
 
-    fn emit(&self, snapshot: TaskInfo) {
+    fn emit(&self, id: &str, rev: u64, snapshot: TaskInfo) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let last = state.emitted_rev.entry(id.to_owned()).or_insert(0);
+            if rev <= *last {
+                return;
+            }
+            *last = rev;
+        }
         let listeners = self.listeners.lock().unwrap().clone();
         for l in listeners {
             l(snapshot.clone());
@@ -409,21 +430,25 @@ impl TaskManager {
         if pct.is_finite() {
             rec.info.progress = rec.info.progress.max(pct.min(100.0) as f32);
         }
+        rec.rev += 1;
+        let rev = rec.rev;
         rec.info.updated_at = now_millis();
         let s = rec.info.clone();
         drop(state);
-        self.emit(s);
+        self.emit(id, rev, s);
     }
 
     fn update_message(&self, id: &str, message: String) {
         let mut state = self.state.lock().unwrap();
         if let Some(rec) = state.tasks.get_mut(id) {
             if rec.info.status == TaskStatus::Running {
+                rec.rev += 1;
+                let rev = rec.rev;
                 rec.info.message = message.chars().take(600).collect();
                 rec.info.updated_at = now_millis();
                 let s = rec.info.clone();
                 drop(state);
-                self.emit(s);
+                self.emit(id, rev, s);
             }
         }
     }
@@ -432,11 +457,13 @@ impl TaskManager {
         let mut state = self.state.lock().unwrap();
         if let Some(rec) = state.tasks.get_mut(id) {
             if rec.info.status == TaskStatus::Running {
+                rec.rev += 1;
+                let rev = rec.rev;
                 rec.info.title = title.chars().take(512).collect();
                 rec.info.updated_at = now_millis();
                 let s = rec.info.clone();
                 drop(state);
-                self.emit(s);
+                self.emit(id, rev, s);
             }
         }
     }
@@ -767,5 +794,62 @@ mod tests {
         assert_eq!(mgr.list().len(), 4);
     }
 
+    #[test]
+    fn listener_never_receives_stale_queued_snapshot_after_completion() {
+        use std::time::Duration;
+        let mgr = TaskManager::new(1);
+        let gate = Arc::new(AtomicBool::new(false));
+        let g = gate.clone();
+        let blocker = mgr.create(
+            TaskKind::Asset,
+            "blocker",
+            None,
+            Arc::new(move |ctx| {
+                while !g.load(Ordering::Relaxed) && !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                ctx.check_cancelled()
+            }),
+        );
+        for _ in 0..200 {
+            if mgr.get(&blocker.id).unwrap().status == TaskStatus::Running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(mgr.get(&blocker.id).unwrap().status, TaskStatus::Running);
 
+        let recorded = Arc::new(Mutex::new(Vec::<TaskInfo>::new()));
+        let rec = recorded.clone();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        mgr.on_update(Arc::new(move |snap| {
+            rec.lock().unwrap().push(snap.clone());
+            if snap.title == "late-queued" && snap.status == TaskStatus::Done {
+                let _ = tx_done.send(());
+            }
+        }));
+        let gate2 = gate.clone();
+        let rx_done = Mutex::new(rx_done);
+        mgr.on_update(Arc::new(move |snap| {
+            if snap.title == "late-queued" && snap.status == TaskStatus::Queued {
+                gate2.store(true, Ordering::Relaxed);
+                assert!(
+                    rx_done.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok(),
+                    "late-queued task never completed while create() was inside emit"
+                );
+            }
+        }));
+
+        let created = mgr.create(TaskKind::Asset, "late-queued", None, Arc::new(|_| Ok(())));
+        let last = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.id == created.id)
+            .unwrap()
+            .clone();
+        assert_eq!(last.status, TaskStatus::Done);
+        assert_eq!(mgr.get(&created.id).unwrap().status, TaskStatus::Done);
+    }
 }

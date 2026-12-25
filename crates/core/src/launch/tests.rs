@@ -618,7 +618,7 @@ fn windows_preview_quoting_and_secrets() {
         paths: &paths,
         game_dir: &fx.root,
         instance: &fx.instance("1.20.1"),
-        auth: &fx.auth,
+        identity: &LaunchIdentity::Microsoft(fx.auth.clone()),
         client_id: FAKE_CLIENT_ID,
         is_windows: true,
     })
@@ -1534,4 +1534,148 @@ fn context_tokens_match_version_rules() {
         assert!(ctx.os_version.is_empty() || crate::version::regex_is_match(r"^[0-9]+", &ctx.os_version));
     }
     let _ = VersionContext::default();
+}
+
+#[test]
+fn offline_launch_captures_real_build_args_without_microsoft_auth() {
+    let fx = Fixture::new("offline-args", "1.20.1", false);
+    let secrets_path = fx.store.paths().root().join("secrets.json");
+    let secrets_before = std::fs::read(&secrets_path).unwrap();
+    let profile = fx.store.create_offline_profile("Steve").unwrap();
+    assert_eq!(profile.uuid, "5627dd98-e6be-3c21-b8a8-e92344183641");
+    assert_eq!(
+        LaunchIdentity::from_store(&fx.store).unwrap(),
+        LaunchIdentity::Offline(profile.clone())
+    );
+
+    let auth_calls = Arc::new(AtomicUsize::new(0));
+    let guard = Arc::clone(&auth_calls);
+    let forbid_ms_auth: Arc<dyn Fn(&Store) -> Result<StoredAuth> + Send + Sync> =
+        Arc::new(move |_| {
+            guard.fetch_add(1, Ordering::Relaxed);
+            Err(CoreError::Auth("离线分支不得调用微软认证".into()))
+        });
+    let spawner = Arc::new(FakeSpawner::immediate(0, b"offline ok\n", b""));
+    let manifest = fx.fake_manifest("1.20.1", LoaderType::Vanilla, None, None);
+    let verify_calls = Arc::clone(&manifest.verify_calls);
+    let svc = LauncherService::with_spawner(
+        fx.fake_java(),
+        manifest,
+        forbid_ms_auth,
+        fx.resolver(false),
+        spawner.clone(),
+    );
+
+    let res = svc.launch(&fx.store, &fx.instance("1.20.1"), None).unwrap();
+    assert!(res.ok);
+    assert_eq!(res.pid, Some(4242));
+    assert_eq!(auth_calls.load(Ordering::Relaxed), 0, "离线分支绝不能触发 auth_refresh");
+    assert_eq!(spawner.spawn_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(verify_calls.load(Ordering::Relaxed), 1, "真实版本完整性校验仍须执行");
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before, "不得写入假认证数据");
+    assert_eq!(fx.store.get_auth(), Some(fx.auth.clone()), "正版凭据保持不变");
+
+    let args = spawner.args()[0].clone();
+    assert_eq!(arg_value(&args, "--username"), Some("Steve"));
+    assert_eq!(arg_value(&args, "--uuid"), Some("5627dd98e6be3c21b8a8e92344183641"));
+    assert_eq!(arg_value(&args, "--accessToken"), Some(""), "离线不得构造伪造访问令牌");
+    assert_eq!(arg_value(&args, "--userType"), Some("legacy"));
+    assert_eq!(arg_value(&args, "--clientId"), Some(""));
+    assert_eq!(arg_value(&args, "--xuid"), Some(""));
+    assert!(!args.iter().any(|a| a == FAKE_TOKEN || a == FAKE_CLIENT_ID || a == FAKE_XUID || a == FAKE_UUID));
+    let preview = res.command_preview.unwrap();
+    assert!(!preview.contains(FAKE_TOKEN));
+    assert!(!preview.contains(FAKE_CLIENT_ID));
+
+    wait_until(|| !svc.is_running("TestInst_1"));
+    // 离线分支拒绝调用方传入令牌，防止第三方 auth 注入。
+    let err = svc.launch(&fx.store, &fx.instance("1.20.1"), Some(FAKE_TOKEN)).unwrap_err();
+    assert!(matches!(err, CoreError::Auth(_)));
+    assert_eq!(spawner.spawn_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn offline_launch_reports_missing_game_and_java_errors() {
+    let fx = Fixture::new("offline-errors", "1.20.1", false);
+    fx.store.create_offline_profile("Steve").unwrap();
+    let spawner = Arc::new(FakeSpawner::immediate(0, b"", b""));
+    let svc = LauncherService::with_spawner(
+        fx.fake_java(),
+        fx.fake_manifest("1.20.1", LoaderType::Vanilla, None, None),
+        Arc::new(|_| Err(CoreError::Auth("离线分支不得调用微软认证".into()))),
+        fx.resolver(false),
+        spawner.clone(),
+    );
+
+    // 缺 client jar：真实文件完整性检查拒绝启动，不假装进入游戏。
+    std::fs::remove_file(&fx.client_jar).unwrap();
+    let err = svc.launch(&fx.store, &fx.instance("1.20.1"), None).unwrap_err();
+    assert!(matches!(err, CoreError::Path(_)), "expected Path error, got {err:?}");
+    assert!(err.to_string().contains("缺失"), "{err}");
+    assert_eq!(spawner.spawn_calls.load(Ordering::Relaxed), 0);
+
+    // 恢复游戏文件但 Java 无效：真实 Java 校验拒绝启动。
+    std::fs::write(&fx.client_jar, b"fake").unwrap();
+    let bad_java = Arc::new(FakeJavaProvider {
+        info: JavaInfo { valid: false, ..fx.java_info() },
+        major: 21,
+    });
+    let svc_bad_java = LauncherService::with_spawner(
+        bad_java,
+        fx.fake_manifest("1.20.1", LoaderType::Vanilla, None, None),
+        Arc::new(|_| Err(CoreError::Auth("离线分支不得调用微软认证".into()))),
+        fx.resolver(false),
+        spawner.clone(),
+    );
+    let err = svc_bad_java.launch(&fx.store, &fx.instance("1.20.1"), None).unwrap_err();
+    assert!(err.to_string().contains("Java"), "{err}");
+    assert_eq!(spawner.spawn_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn switching_back_to_microsoft_restores_original_online_auth_path() {
+    let fx = Fixture::new("offline-to-online", "1.20.1", false);
+    let secrets_path = fx.store.paths().root().join("secrets.json");
+    let secrets_before = std::fs::read(&secrets_path).unwrap();
+    fx.store.create_offline_profile("Steve").unwrap();
+    fx.store.select_microsoft_account().unwrap();
+    assert!(LaunchIdentity::from_store(&fx.store).unwrap().is_offline() == false);
+
+    let spawner = Arc::new(FakeSpawner::immediate(0, b"online ok\n", b""));
+    let svc = fx.service(fx.resolver(false), fx.fake_java(),
+        fx.fake_manifest("1.20.1", LoaderType::Vanilla, None, None), spawner.clone());
+    let res = svc.launch(&fx.store, &fx.instance("1.20.1"), Some(FAKE_TOKEN)).unwrap();
+    assert!(res.ok);
+    assert_eq!(fx.refresh_calls.load(Ordering::Relaxed), 1, "切回微软必须走原 auth 路径");
+    assert_eq!(fx.store.get_auth(), Some(fx.auth.clone()), "原 access token 未被抹除");
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before);
+    let args = spawner.args()[0].clone();
+    assert_eq!(arg_value(&args, "--username"), Some("TestPlayer"));
+    assert_eq!(arg_value(&args, "--accessToken"), Some(FAKE_TOKEN));
+    assert_eq!(arg_value(&args, "--userType"), Some("msa"));
+    assert_eq!(arg_value(&args, "--clientId"), Some(FAKE_CLIENT_ID));
+    assert_eq!(arg_value(&args, "--xuid"), Some(FAKE_XUID));
+}
+
+#[test]
+fn launch_identity_debug_redacts_auth_secrets() {
+    let fx = Fixture::new("identity-debug", "1.20.1", false);
+    let online = LaunchIdentity::from_store(&fx.store).unwrap();
+    let dbg = format!("{online:?}");
+    assert!(dbg.contains("LaunchIdentity::Microsoft"));
+    assert!(dbg.contains("TestPlayer"));
+    assert!(dbg.contains("<REDACTED>"));
+    for secret in [FAKE_TOKEN, "FAKE_REFRESH_TOKEN_987654321", FAKE_XUID] {
+        assert!(!dbg.contains(secret), "LaunchIdentity Debug 泄露了凭据片段");
+    }
+    let profile = fx.store.create_offline_profile("Steve").unwrap();
+    let offline = LaunchIdentity::from_store(&fx.store).unwrap();
+    assert_eq!(offline, LaunchIdentity::Offline(profile));
+    let dbg = format!("{offline:?}");
+    assert!(dbg.contains("LaunchIdentity::Offline"));
+    assert!(dbg.contains("Steve"));
+    assert!(dbg.contains("5627dd98-e6be-3c21-b8a8-e92344183641"));
+    assert!(!dbg.contains(FAKE_TOKEN));
+    assert!(!dbg.contains("FAKE_REFRESH_TOKEN_987654321"));
 }

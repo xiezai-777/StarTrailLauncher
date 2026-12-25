@@ -12,3 +12,5 @@ serde_json.workspace = true
 # glow + x11 仅用于 Linux 本地开发与测试；Windows 构建使用 glutin/winit 自带 backend。
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "system_fonts"] }
 egui = { version = "0.38", default-features = false }
+# 仅用于用户明确选择的本地 PNG/JPEG 背景图解码与缩放；关闭全部默认格式/特性。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

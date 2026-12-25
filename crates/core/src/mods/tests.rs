@@ -361,7 +361,11 @@ fn cf_key_placeholder_and_search_params() {
     assert!(params.contains("searchFilter=JEI"));
     assert!(params.contains("classId=6"));
     assert!(params.contains("gameVersion=1.20.1"));
-    assert!(params.contains("modLoaderType=3"));
+    assert!(params.contains("modLoaderType=4"));
+    assert_eq!(cf_loader_type("forge"), Some(1));
+    assert_eq!(cf_loader_type("FABRIC"), Some(4));
+    assert_eq!(cf_loader_type("neoforge"), Some(6));
+    assert_eq!(cf_loader_type("quilt"), None);
     let facets = build_modrinth_facets(&SearchQuery {
         class_id: Some(4471),
         game_version: Some("1.20.1".into()),
@@ -599,6 +603,67 @@ fn cf_get_download_url_expect_err(
     cf_download_url_with(http, key, t, mod_id, file_id)
         .unwrap_err()
         .to_string()
+}
+
+#[test]
+fn cf_get_files_pagination_uses_index_and_total_count() {
+    let root = temp_root("cffiles");
+    let (_, _, http, _) = make_provider(&root);
+    let key = "TESTKEY12345678";
+    let server = MockServer::start(Arc::new(move |req, _| {
+        assert_eq!(req.header("x-api-key"), Some(key));
+        let (path, qs) = req.path.split_once('?').expect("missing query");
+        assert_eq!(path, "/v1/mods/238222/files");
+        let params: std::collections::HashMap<String, String> = qs
+            .split('&')
+            .filter_map(|seg| seg.split_once('='))
+            .map(|(k, v)| (k.to_owned(), percent_decode_simple(v)))
+            .collect();
+        assert_eq!(params.get("pageSize").map(String::as_str), Some("50"));
+        assert_eq!(params.get("gameVersion").map(String::as_str), Some("1.20.1"));
+        assert!(!params.contains_key("pageNumber"), "official endpoint uses index");
+        let index: u64 = params["index"].parse().unwrap();
+        let total = 120u64;
+        let count = (total - index).min(50);
+        let data: Vec<Value> = (index..index + count)
+            .map(|i| serde_json::json!({
+                "id": 1000 + i,
+                "modId": 238222,
+                "fileName": format!("file-{i}.jar"),
+                "displayName": format!("File {i}"),
+                "fileLength": 16,
+                "fileDate": "2026-01-01T00:00:00Z",
+                "releaseType": 1,
+                "gameVersions": ["1.20.1"],
+                "loaders": ["Fabric"],
+                "hashes": [{"algo": 1, "value": sha1_bytes(b"payload")}]
+            }))
+            .collect();
+        json_response(&serde_json::json!({
+            "data": data,
+            "pagination": {
+                "index": index,
+                "pageSize": 50,
+                "resultCount": count,
+                "totalCount": total
+            }
+        }))
+    }));
+    let transport = CfApiTransport::test_loopback(server.port);
+    let files = cf_get_files_with(&http, key, &transport, 238222, Some("1.20.1")).unwrap();
+    assert_eq!(files.len(), 120);
+    assert_eq!(files[0].id, 1000);
+    assert_eq!(files[119].id, 1119);
+    assert_eq!(files[0].mod_id, 238222);
+    assert_eq!(files[0].sha1.as_deref(), Some(sha1_bytes(b"payload").as_str()));
+    assert_eq!(files[0].loaders, vec!["fabric".to_owned()]);
+    assert_eq!(files[0].game_versions, vec!["1.20.1".to_owned()]);
+    assert_eq!(files[0].download_url, None);
+    let reqs = server.requests();
+    let indices: Vec<&str> = reqs.iter().map(|r| r.path.split_once("index=").unwrap().1.split('&').next().unwrap()).collect();
+    assert_eq!(indices, vec!["0", "50", "100"], "must page by zero-based index");
+    server.join();
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 fn cf_zip_manifest(files: &[serde_json::Value]) -> Vec<u8> {

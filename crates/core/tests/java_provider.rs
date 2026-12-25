@@ -10,9 +10,9 @@ use startrail_core::hash::digest_bytes;
 use startrail_core::http::{resolve_safe_redirect, UrlParts};
 use startrail_core::java::{
     adoptium_assets_url, candidate_java_exe, discover_managed_runtimes, extract_runtime_zip,
-    find_staged_java_binary, is_no_asset, minecraft_version_from_id, official_download_policy,
-    parse_java_architecture, parse_java_version, required_java_major, run_bounded_process,
-    runtime_zip_limits, validate_adoptium_asset, validate_full_java_path,
+    find_staged_java_binary, is_no_asset, minecraft_version_from_id, normalize_path_entries,
+    official_download_policy, parse_java_architecture, parse_java_version, required_java_major,
+    run_bounded_process, runtime_zip_limits, validate_adoptium_asset, validate_full_java_path,
     validate_runtime_zip_entry_name, version_compatible, JavaHost, JavaProviderImpl, RuntimeAdapter,
     RuntimeRelease, DEFAULT_RUNTIME_MAX_DOWNLOAD_BYTES, NO_ASSET_SENTINEL, RUNTIME_MARKER,
 };
@@ -431,6 +431,45 @@ fn java_parser_and_requirements() {
     assert!(!version_compatible("21.0.5", "8.0.432+6"));
     assert!(validate_full_java_path("relative/java.exe").unwrap().is_absolute());
     assert!(validate_full_java_path("bad\0path").is_err());
+}
+
+#[test]
+fn java_windows_quoted_path_and_root_candidates() {
+    use std::ffi::OsStr;
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let (bin21, bin8, exe) = if cfg!(windows) {
+        (
+            r"C:\Program Files\Java\jdk-21\bin",
+            r"C:\中文 目录\jdk-8\bin",
+            r"C:\Program Files\Java 中文\jdk-21\bin\java.exe",
+        )
+    } else {
+        (
+            "/C/Program Files/Java/jdk-21/bin",
+            "/C/中文 目录/jdk-8/bin",
+            "/C/Program Files/Java 中文/jdk-21/bin/java.exe",
+        )
+    };
+    let raw = format!("\"{bin21}\"{sep}/usr/bin{sep}\"{bin8}\"");
+    let entries = normalize_path_entries(OsStr::new(&raw));
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0], Path::new(bin21));
+    assert_eq!(entries[1], Path::new("/usr/bin"));
+    assert_eq!(entries[2], Path::new(bin8));
+
+    let root = candidate_java_exe(Path::new("/"), false);
+    assert!(root.is_absolute());
+    assert_eq!(root, Path::new("/bin/java"));
+    #[cfg(windows)]
+    {
+        let win_root = candidate_java_exe(Path::new(r"C:\"), true);
+        assert!(win_root.is_absolute());
+        assert_eq!(win_root, Path::new(r"C:\bin\java.exe"));
+    }
+
+    let spaced = validate_full_java_path(&format!("  \"{exe}\"  ")).unwrap();
+    assert!(spaced.is_absolute());
+    assert!(spaced.to_string_lossy().contains("Java 中文"));
 }
 
 #[cfg(unix)]

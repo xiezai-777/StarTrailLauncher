@@ -14,7 +14,11 @@
 //! `LaunchContext` 转为 `VersionContext`、调用 `resolve_version` / `classpath_files` /
 //! `version_natives_dir` / `log_config_path` / `version_json_path` 等真实 API 并映射字段。
 //!
-//! 注意：此模块只负责构建与运行本地 Java 进程，不读取真实凭据、不发起网络登录。
+//! 账号身份由 [`LaunchIdentity`] 明确区分：Microsoft 分支使用已验证的 `StoredAuth`
+//! 并调用正式 auth 刷新；Offline 分支仅使用本地 `OfflineProfile`，绝不调用微软/XSTS、
+//! 不构造伪造的在线 `StoredAuth`、不注入第三方认证，也不绕过服务器 online-mode。
+//!
+//! 注意：此模块只负责构建与运行本地 Java 进程，不发起网络登录。
 
 mod command;
 mod process;
@@ -25,9 +29,11 @@ mod tests;
 use crate::config::Store;
 use crate::contracts::{JavaProvider, LaunchProvider, ManifestProvider};
 use crate::error::{CoreError, Result};
+#[cfg(test)]
+use crate::model::InstalledVersion;
 use crate::model::{
-    InstalledVersion, Instance, JavaInfo, LaunchResult, LoaderType, LogEntry, RunningProcess,
-    StoredAuth,
+    AccountMode, Instance, JavaInfo, LaunchResult, LoaderType, LogEntry, OfflineProfile,
+    RunningProcess, StoredAuth,
 };
 use crate::paths::{contained_join, safe_instance_id, LauncherPaths};
 use crate::tasks::now_millis;
@@ -41,6 +47,84 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub use process::{ProcessHandle, ProcessSpawner, RealSpawner};
+
+/// 启动身份：严格区分微软正版已验证凭据与本地离线档案。
+///
+/// - 仅 `Microsoft(StoredAuth)` 分支使用正式 auth 刷新（`auth_refresh`）与 `msa` 会话；
+/// - `Offline(OfflineProfile)` 分支不调用微软/XSTS、不构造伪造的在线 `StoredAuth`、
+///   不写入假认证数据、不注入第三方 auth，也不绕过服务器 online-mode。
+#[derive(Clone, PartialEq, Eq)]
+pub enum LaunchIdentity {
+    Microsoft(StoredAuth),
+    Offline(OfflineProfile),
+}
+
+/// 脱敏 Debug：只保留身份类型与公开昵称/UUID，绝不输出 access_token、
+/// refresh_token、xuid 或其他认证凭据，避免误打印造成凭据泄露。
+impl std::fmt::Debug for LaunchIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Microsoft(auth) => f
+                .debug_struct("LaunchIdentity::Microsoft")
+                .field("username", &auth.username)
+                .field("uuid", &auth.uuid)
+                .field("credentials", &"<REDACTED>")
+                .finish(),
+            Self::Offline(profile) => f
+                .debug_struct("LaunchIdentity::Offline")
+                .field("name", &profile.name)
+                .field("uuid", &profile.uuid)
+                .finish(),
+        }
+    }
+}
+
+impl LaunchIdentity {
+    /// 按 Store 当前账号模式解析启动身份；不做任何网络调用。
+    pub fn from_store(store: &Store) -> Result<Self> {
+        match store.settings().account_mode {
+            AccountMode::Microsoft => {
+                let auth = store.get_auth().ok_or_else(|| {
+                    CoreError::Auth("尚未登录，请先完成 Microsoft 正版登录或选择本地离线档案".into())
+                })?;
+                Ok(Self::Microsoft(auth))
+            }
+            AccountMode::Offline => {
+                let profile = store.active_offline_profile().ok_or_else(|| {
+                    CoreError::Auth("未选择有效的本地离线档案，请重新选择或切回微软账号".into())
+                })?;
+                Ok(Self::Offline(profile))
+            }
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::Offline(_))
+    }
+
+    pub fn username(&self) -> &str {
+        match self {
+            Self::Microsoft(auth) => &auth.username,
+            Self::Offline(profile) => &profile.name,
+        }
+    }
+
+    /// 用于 `${auth_uuid}` 的 32 位无连字符 UUID；离线档案为经典 `OfflinePlayer:<name>` UUID。
+    pub fn uuid_hex(&self) -> String {
+        match self {
+            Self::Microsoft(auth) => auth.uuid.replace('-', ""),
+            Self::Offline(profile) => profile.uuid.replace('-', ""),
+        }
+    }
+
+    /// 仅在 Microsoft 分支收集需要脱敏的真实凭据；离线分支无凭据可泄露。
+    pub(crate) fn secrets(&self) -> Vec<String> {
+        match self {
+            Self::Microsoft(auth) => auth_secrets(auth),
+            Self::Offline(_) => Vec::new(),
+        }
+    }
+}
 
 /// 版本解析上下文；字段与版本 worker 的 `VersionContext` 一一对应。
 /// `os` / `arch` 必须来自实际被选中的 JVM（host OS + JavaInfo.architecture）。
@@ -319,30 +403,49 @@ impl LauncherService {
         }
     }
 
-    fn validate_auth(&self, store: &Store, auth_token: Option<&str>) -> Result<StoredAuth> {
-        let settings = store.settings();
-        if settings.demo_mode {
-            return Err(CoreError::Auth("演示模式禁止启动，请先完成正版 Microsoft 登录".into()));
+    /// 按当前账号模式校验启动身份；Microsoft 分支保持原有合法验证链不变，
+    /// Offline 分支绝不触发 `auth_refresh` 或任何微软/XSTS 请求。
+    fn validate_identity(
+        &self,
+        store: &Store,
+        auth_token: Option<&str>,
+    ) -> Result<LaunchIdentity> {
+        if store.settings().demo_mode {
+            return Err(CoreError::Auth(
+                "演示模式禁止启动，请先完成正版 Microsoft 登录或选择本地离线档案".into(),
+            ));
         }
-        // 始终调用统一正式 auth refresh（AccountService::ensure_valid_auth），
-        // 调用方传入的 auth_token 绝不构成绕过或覆盖。
-        let refreshed = (self.auth_refresh)(store)?;
-        let current = store
-            .get_auth()
-            .ok_or_else(|| CoreError::Auth("未找到正式授权，请重新登录".into()))?;
-        if current.access_token != refreshed.access_token || current.uuid != refreshed.uuid {
-            return Err(CoreError::Auth("正式授权刷新结果与存储不一致，已拒绝启动".into()));
-        }
-        if let Some(token) = auth_token {
-            if token != current.access_token {
-                return Err(CoreError::Auth("调用方令牌与正式授权不一致，禁止覆盖授权启动".into()));
+        let identity = LaunchIdentity::from_store(store)?;
+        match identity {
+            LaunchIdentity::Microsoft(_auth) => {
+                // 始终调用统一正式 auth refresh（AccountService::ensure_valid_auth），
+                // 调用方传入的 auth_token 绝不构成绕过或覆盖。
+                let refreshed = (self.auth_refresh)(store)?;
+                let current = store
+                    .get_auth()
+                    .ok_or_else(|| CoreError::Auth("未找到正式授权，请重新登录".into()))?;
+                if current.access_token != refreshed.access_token || current.uuid != refreshed.uuid {
+                    return Err(CoreError::Auth("正式授权刷新结果与存储不一致，已拒绝启动".into()));
+                }
+                if let Some(token) = auth_token {
+                    if token != current.access_token {
+                        return Err(CoreError::Auth("调用方令牌与正式授权不一致，禁止覆盖授权启动".into()));
+                    }
+                }
+                if current.expires_at <= now_millis() {
+                    return Err(CoreError::Auth("正版授权已过期，请重新登录".into()));
+                }
+                validate_stored_auth(&current)?;
+                Ok(LaunchIdentity::Microsoft(current))
+            }
+            LaunchIdentity::Offline(profile) => {
+                // 离线分支不接受任何调用方令牌，杜绝第三方 auth 注入或在线凭据混入。
+                if auth_token.is_some() {
+                    return Err(CoreError::Auth("离线档案启动不接受调用方认证令牌".into()));
+                }
+                Ok(LaunchIdentity::Offline(profile))
             }
         }
-        if current.expires_at <= now_millis() {
-            return Err(CoreError::Auth("正版授权已过期，请重新登录".into()));
-        }
-        validate_stored_auth(&current)?;
-        Ok(current)
     }
 }
 
@@ -357,8 +460,8 @@ impl LaunchProvider for LauncherService {
         if self.is_running(&instance_id) {
             return Err(CoreError::Http("该实例已在运行中".into()));
         }
-        let auth = self.validate_auth(store, auth_token)?;
-        let secrets = auth_secrets(&auth);
+        let identity = self.validate_identity(store, auth_token)?;
+        let secrets = identity.secrets();
 
         let derived_id = select_installed_version(self.manifests.as_ref(), instance)?;
         let (verified, issues) = self.manifests.verify_version(&derived_id)?;
@@ -405,7 +508,7 @@ impl LaunchProvider for LauncherService {
             paths: store.paths(),
             game_dir: &game_dir,
             instance,
-            auth: &auth,
+            identity: &identity,
             client_id,
             is_windows: context.os == "windows",
         })

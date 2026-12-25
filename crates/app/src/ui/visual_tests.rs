@@ -1,0 +1,539 @@
+//! 原生 UI headless 几何/语义回归测试。
+//! 全部通过真实 egui::Context::run_ui → StarTrailApp::draw → Context::tessellate；
+//! 真实 PNG 采集由独立 QA 工具 tools/visual-preview 完成，这里不重复实现光栅器。
+
+use super::home::{card_min_height, grid_layout, GRID_GAP, GRID_MAX_COLS, GRID_MIN_CARD};
+use super::settings::settings_columns;
+use super::theme;
+use super::visual::{capture, capture_with_events, capture_with_scale, FrameCapture};
+use super::widgets::BannerLevel;
+use super::{Page, StarTrailApp};
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2};
+use startrail_core::config::{InstanceCreate, Store};
+use startrail_core::contracts::mock_service;
+use startrail_core::model::{
+    AppearancePreset, AppearanceSettings, BackgroundKind, LayoutDensity, MotionPreference,
+    SettingsPatch, ThemeMode,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const VIEWPORTS: [[f32; 2]; 3] = [[800.0, 520.0], [1160.0, 760.0], [1600.0, 900.0]];
+const SETTINGS_CONTROLS: [&str; 10] = [
+    "星港", "青森", "琥珀", "暮紫", "圆角", "布局密度", "背景亮度",
+    "自定义主色", "应用并保存", "恢复默认",
+];
+/// 所有视口下设置页顶部必然可见的外观控件（窄/矮窗口会裁掉更靠下的控件）。
+const SETTINGS_TOP_CONTROLS: [&str; 6] = [
+    "星港", "青森", "琥珀", "暮紫", "自定义主色", "布局密度",
+];
+
+fn ctx() -> Context {
+    let c = Context::default();
+    theme::apply_visuals(&c, ThemeMode::Dark, &AppearanceSettings::default());
+    c
+}
+
+/// 预置离线清单缓存，保证 bootstrap 不触发真实网络请求。
+fn seed_offline_manifest(store: &Store) {
+    let path = store.paths().cache_dir().join("version_manifest_v2.json");
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let manifest = serde_json::json!({
+        "latest": {"release": "1.21.4", "snapshot": "24w45a"},
+        "versions": (1..=4).map(|i| serde_json::json!({
+            "id": format!("1.21.{i}"),
+            "type": "release",
+            "url": "",
+            "time": "2026-01-01T00:00:00+00:00",
+            "releaseTime": "2026-01-01T00:00:00+00:00"
+        })).collect::<Vec<_>>()
+    });
+    let _ = std::fs::write(path, serde_json::to_vec(&manifest).unwrap());
+}
+
+fn drain(ctx: &Context, app: &mut StarTrailApp) {
+    for _ in 0..200 {
+        app.tick(ctx);
+        if !app.worker.busy.values().any(|_| true) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn fixture(
+    name: &str,
+    count: usize,
+    long_names: bool,
+    mode: ThemeMode,
+    c: &Context,
+) -> (std::path::PathBuf, Arc<Store>, StarTrailApp) {
+    let root = std::env::temp_dir().join(format!("startrail-visual-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = Arc::new(Store::open(&root).unwrap());
+    seed_offline_manifest(&store);
+    store.update_settings(SettingsPatch { theme: Some(mode), ..Default::default() }).unwrap();
+    for i in 0..count {
+        let title = if long_names {
+            format!("超长实例名称测试-{i:02}-Minecraft 1.21.4 Fabric 整合包与自定义模组集合路径验证-窄窗口卡片省略号校验")
+        } else {
+            format!("实例 {i:02}")
+        };
+        store.create_instance(InstanceCreate {
+            name: title,
+            version_id: if i % 2 == 0 { "1.21.4" } else { "1.20.1" }.into(),
+            ..Default::default()
+        }).unwrap();
+    }
+    let svc = Arc::new(mock_service(store.clone()));
+    let mut app = StarTrailApp::from_ctx(c, svc);
+    drain(c, &mut app);
+    assert_eq!(app.instances.len(), count, "{name}: 离线夹具实例未就绪");
+    app.settings.appearance.motion = MotionPreference::Reduced;
+    app.sync_visuals(c);
+    (root, store, app)
+}
+
+/// 页面品牌、导航与核心内容的语义断言（全部来自真实 Shape::Text）。
+fn assert_page_labels(frame: &FrameCapture, page: Page) {
+    let label = &frame.label;
+    let text = &frame.text;
+    assert!(
+        text.contains("星轨 StarTrail") || text.contains("星轨启动器"),
+        "{label}: 缺少品牌标题"
+    );
+    assert!(text.contains(page.label()), "{label}: 缺少页面标题 {}", page.label());
+    assert!(text.contains(page.subtitle()), "{label}: 缺少页面副标题 {}", page.subtitle());
+    for nav in Page::ALL {
+        assert!(text.contains(nav.label()), "{label}: 缺少导航项 {}", nav.label());
+    }
+    // 仅断言可见顶部内容：egui 会裁掉滚动区外文本 shape，靠下分区在 800x520 下不应误判。
+    match page {
+        Page::Home => {
+            assert!(
+                text.contains("我的实例") || text.contains("还没有游戏实例") || text.contains("开始使用星轨"),
+                "{label}: 缺少实例列表或空态"
+            );
+        }
+        Page::Download => {
+            for s in ["资源检索", "搜索 CurseForge", "Modrinth"] {
+                assert!(text.contains(s), "{label}: 缺少下载中心内容 {s}");
+            }
+        }
+        Page::Versions => {
+            assert!(text.contains("官方版本清单"), "{label}: 缺少版本管理内容");
+        }
+        Page::Logs => {
+            assert!(text.contains("运行中进程"), "{label}: 缺少运行日志内容");
+        }
+        Page::Settings => {
+            assert!(text.contains("外观与自定义"), "{label}: 缺少外观分区");
+            for s in SETTINGS_TOP_CONTROLS {
+                assert!(text.contains(s), "{label}: 缺少设置控件 {s}");
+            }
+        }
+    }
+}
+
+/// 大视口下设置页全部分区与外观控件必须可见（不因滚动裁剪漏检）。
+fn assert_full_settings(text: &str, label: &str) {
+    for s in SETTINGS_CONTROLS {
+        assert!(text.contains(s), "{label}: 缺少设置控件 {s}");
+    }
+    assert!(
+        text.contains("Java 检测与显式安装") || text.contains("检测 Java"),
+        "{label}: 缺少 Java 分区"
+    );
+    for s in ["CurseForge API", "微软正版账号", "存储与关于"] {
+        assert!(text.contains(s), "{label}: 缺少设置分区 {s}");
+    }
+}
+
+fn assert_frame(frame: &FrameCapture, page: Page) -> usize {
+    frame.assert_geometry();
+    let offscreen_scroll = frame.assert_layout();
+    assert_page_labels(frame, page);
+    offscreen_scroll
+}
+
+#[test]
+fn grid_columns_are_equal_and_last_row_never_stretches() {
+    for net in [260.0, 500.0, 754.0, 900.0, 1160.0, 1600.0] {
+        let (cols, col_w) = grid_layout(net, GRID_GAP, GRID_MIN_CARD, GRID_MAX_COLS);
+        assert!((1..=GRID_MAX_COLS).contains(&cols));
+        let spanned = col_w * cols as f32 + GRID_GAP * (cols - 1) as f32;
+        assert!(spanned <= net + 0.01, "列宽总和不得超过净宽: {spanned} > {net}");
+        for n in 0..=5 {
+            let rows = ((n + cols - 1) / cols).max(1);
+            let last = n - (rows - 1) * cols;
+            let last_w = last as f32 * col_w + (last.saturating_sub(1)) as f32 * GRID_GAP;
+            assert!(last_w <= spanned + 0.01, "最后一行不得拉满整行: {last_w} vs {spanned}");
+        }
+    }
+    let (c1, w1) = grid_layout(760.0, GRID_GAP, GRID_MIN_CARD, GRID_MAX_COLS);
+    let (c2, w2) = grid_layout(1160.0, GRID_GAP, GRID_MIN_CARD, GRID_MAX_COLS);
+    assert!(c2 > c1 && w2 > 0.0 && w1 > 0.0);
+    assert!(card_min_height(LayoutDensity::Compact) < card_min_height(LayoutDensity::Spacious));
+}
+
+#[test]
+fn settings_two_columns_are_bounded_and_collapse_when_narrow() {
+    let (l, r) = settings_columns(1160.0 - 206.0, 14.0).expect("1160 宽应双栏");
+    assert!((l - r).abs() < 0.01 && l > 366.0);
+    assert!(l + 14.0 + r <= 1160.0 - 206.0 + 0.01);
+    assert!(settings_columns(700.0, 14.0).is_none(), "700 窄宽应折叠为单列");
+    assert!(settings_columns(800.0, 14.0).is_some(), "800 宽应容纳双栏");
+    let (l2, r2) = settings_columns(1600.0 - 206.0, 14.0).unwrap();
+    assert!(l2 > l && r2 > r);
+    let desktop_content = |w: f32| w - 222.0 - 40.0;
+    assert!(800.0 - 28.0 < 900.0 && desktop_content(1160.0) < 900.0, "800/1160 应折叠为单列");
+    assert!(desktop_content(1600.0) >= 900.0 && settings_columns(desktop_content(1600.0), 16.0).is_some());
+}
+
+#[test]
+fn viewport_matrix_real_meshes_are_finite_clipped_and_labeled() {
+    let started = Instant::now();
+    let mut scroll_shapes = 0usize;
+    // 深浅两套 Context 各只应用一次视觉；避免反复 set_visuals 触发 egui galley 缓存失效。
+    let c_dark = ctx();
+    let c_light = ctx();
+    theme::apply_visuals(&c_light, ThemeMode::Light, &AppearanceSettings::default());
+    for (count, long_names) in [(0, false), (1, false), (3, false), (5, false), (5, true)] {
+        let name = format!("matrix-n{count}-{}", if long_names { "long" } else { "short" });
+        for (mode, c) in [(ThemeMode::Dark, &c_dark), (ThemeMode::Light, &c_light)] {
+            let (root, _store, mut app) = fixture(&name, count, long_names, mode, c);
+            for (vi, &size) in VIEWPORTS.iter().enumerate() {
+                for page in Page::ALL {
+                    app.page = page;
+                    let label = format!("{name}-v{vi}-{mode:?}-{page:?}");
+                    let frame = capture(c, size, &mut app, &label);
+                    scroll_shapes += assert_frame(&frame, page);
+                    assert!(frame.stats.meshes > 0 && frame.stats.visible_triangles > 0);
+                    if long_names && page == Page::Home {
+                        assert!(frame.text.contains("超长实例名称"), "{label}: 长名称未渲染");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "矩阵耗时超过 30s: {:?}",
+        started.elapsed()
+    );
+    assert!(scroll_shapes > 0, "矩阵中应存在被有效滚动裁剪的离屏形状");
+}
+
+#[test]
+fn settings_sections_and_appearance_controls_are_visible() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("settings-full", 1, false, ThemeMode::Dark, &c);
+    app.page = Page::Settings;
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        app.settings.theme = mode;
+        app.sync_visuals(&c);
+        let label = format!("settings-full-{mode:?}");
+        let frame = capture(&c, VIEWPORTS[2], &mut app, &label);
+        assert_frame(&frame, Page::Settings);
+        assert_full_settings(&frame.text, &label);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn interaction_and_geometry_smoke() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("smoke", 3, false, ThemeMode::Dark, &c);
+    let size = VIEWPORTS[1];
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
+
+    // 真实快捷键输入驱动页面切换，并逐页检查实际 mesh 与布局。
+    for (key, page) in [
+        (Key::Num2, Page::Download),
+        (Key::Num3, Page::Versions),
+        (Key::Num4, Page::Logs),
+        (Key::Num5, Page::Settings),
+        (Key::Num1, Page::Home),
+    ] {
+        let events = vec![
+            Event::ModifiersChanged(Modifiers::CTRL),
+            Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            },
+        ];
+        let frame = capture_with_events(&c, size, &mut app, &format!("smoke-{key:?}"), events);
+        assert_eq!(app.page, page, "Ctrl+{key:?} 未切换页面");
+        assert_frame(&frame, page);
+    }
+
+    // 同一状态连续两帧的真实 mesh 几何/颜色指纹必须一致（无随机/时间漂移）。
+    let a = capture(&c, size, &mut app, "smoke-det-a");
+    let b = capture(&c, size, &mut app, "smoke-det-b");
+    assert_eq!(a.mesh_signature(), b.mesh_signature(), "同状态帧几何必须确定性一致");
+
+    // 用实际 theme 按钮文本包围盒中心点击，验证浅色主题切换与真实绘制。
+    let toggle = a.text_entries.iter()
+        .find(|(t, _)| t == "浅色主题")
+        .map(|(_, r)| r.center())
+        .expect("缺少浅色主题按钮");
+    let events = vec![
+        Event::ModifiersChanged(Modifiers::NONE),
+        Event::PointerMoved(toggle),
+        Event::PointerButton { pos: toggle, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        Event::PointerButton { pos: toggle, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+    ];
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        time: Some(0.0),
+        events,
+        ..Default::default()
+    };
+    let mut out = c.run_ui(input, |ui| app.draw(ui));
+    out.textures_delta.clear();
+    assert_eq!(app.settings.theme, ThemeMode::Light, "点击浅色主题按钮未生效");
+    let after = capture(&c, size, &mut app, "smoke-light");
+    assert_frame(&after, Page::Home);
+    assert_ne!(a.mesh_signature(), after.mesh_signature(), "深浅主题应改变真实 mesh 输出");
+    assert_eq!(c.theme(), egui::Theme::Light, "egui 全局主题未同步");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn appearance_draft_persistence_and_custom_palette_in_real_meshes() {
+    let root = std::env::temp_dir().join(format!("startrail-visual-appearance-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // 旧版配置（无 appearance 字段），验证旧配置平滑迁移到新外观字段。
+    let legacy = serde_json::json!({"theme": "dark", "downloadConcurrency": 4});
+    std::fs::write(root.join("config.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let store = Arc::new(Store::open(&root).unwrap());
+    seed_offline_manifest(&store);
+    assert_eq!(store.settings().appearance, AppearanceSettings::default());
+    let c = ctx();
+    let mut app = StarTrailApp::from_ctx(&c, Arc::new(mock_service(store.clone())));
+    drain(&c, &mut app);
+    let old_palette = app.palette;
+
+    // 草稿即时预览不落盘；设置页显示取消草稿控件。
+    app.page = Page::Settings;
+    let mut draft = app.active_appearance();
+    draft.preset = AppearancePreset::Twilight;
+    draft.corner_radius = 16.0;
+    draft.background = BackgroundKind::None;
+    app.settings_ui.appearance_draft = Some(draft.clone());
+    app.sync_visuals(&c);
+    assert_eq!(app.palette.accent, theme::palette_for(ThemeMode::Dark, &draft).accent);
+    assert_eq!(store.settings().appearance, AppearanceSettings::default(), "草稿不得提前写盘");
+    let draft_frame = capture(&c, VIEWPORTS[2], &mut app, "appearance-draft");
+    assert_frame(&draft_frame, Page::Settings);
+    assert_full_settings(&draft_frame.text, "appearance-draft");
+    assert!(draft_frame.text.contains("取消草稿"), "草稿态应显示取消草稿");
+
+    // 取消草稿恢复旧外观。
+    app.settings_ui.appearance_draft = None;
+    app.sync_visuals(&c);
+    assert_eq!(app.palette.accent, old_palette.accent);
+
+    // 应用自定义主色 + Aomori 预设，通过 worker 原子落盘并在重开 Store 后保留。
+    let mut custom = AppearanceSettings::with_preset(AppearancePreset::Aomori);
+    custom.accent = Some("#ef476f".into());
+    custom.corner_radius = 14.0;
+    custom.density = LayoutDensity::Compact;
+    custom.motion = MotionPreference::Reduced;
+    custom.background = BackgroundKind::Procedural;
+    app.apply_appearance_now(&c, custom.clone());
+    drain(&c, &mut app);
+    let reopened = Store::open(&root).unwrap();
+    assert_eq!(reopened.settings().appearance, custom);
+    assert_eq!(reopened.settings().download_concurrency, 4, "旧配置字段不得丢失");
+    assert_eq!(app.settings.appearance, custom);
+    let expected_accent = theme::palette_for(ThemeMode::Dark, &custom).accent;
+    assert_eq!(app.palette.accent, expected_accent, "自定义主色未生效");
+    assert_ne!(app.palette.accent, theme::palette_for(ThemeMode::Dark, &AppearanceSettings::default()).accent);
+    assert!(theme::contrast_ratio(app.palette.accent, app.palette.surface) >= 4.5, "自定义主色对比度不足");
+    assert_eq!(c.style_of(c.theme()).visuals.hyperlink_color, app.palette.accent);
+
+    let mut custom_sig = None;
+    for page in [Page::Home, Page::Settings] {
+        app.page = page;
+        let frame = capture(&c, VIEWPORTS[1], &mut app, &format!("custom-{page:?}"));
+        assert_frame(&frame, page);
+        assert!(frame.has_vertex_color(app.palette.accent), "{}: 真实 mesh 未出现自定义主色", frame.label);
+        if page == Page::Home {
+            custom_sig = Some(frame.mesh_signature());
+        }
+    }
+
+    // 切换预设后，实际 mesh 颜色与几何指纹变化。
+    let amber = AppearanceSettings::with_preset(AppearancePreset::Amber);
+    app.apply_appearance_now(&c, amber.clone());
+    drain(&c, &mut app);
+    app.page = Page::Home;
+    let amber_frame = capture(&c, VIEWPORTS[1], &mut app, "appearance-amber");
+    assert_frame(&amber_frame, Page::Home);
+    assert_ne!(amber_frame.mesh_signature(), custom_sig.unwrap(), "预设切换未改变真实 mesh");
+    assert!(amber_frame.has_vertex_color(theme::palette_for(ThemeMode::Dark, &amber).accent));
+
+    // 恢复默认同样持久化，且不破坏其他旧字段。
+    app.apply_appearance_now(&c, AppearanceSettings::default());
+    drain(&c, &mut app);
+    let final_store = Store::open(&root).unwrap();
+    assert_eq!(final_store.settings().appearance, AppearanceSettings::default());
+    assert_eq!(final_store.settings().download_concurrency, 4);
+    let default_frame = capture(&c, VIEWPORTS[1], &mut app, "appearance-default");
+    assert_frame(&default_frame, Page::Home);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn account_modal_and_offline_home_geometry_across_themes_and_sizes() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let c = ctx();
+        theme::apply_visuals(&c, mode, &AppearanceSettings::default());
+        let (root, store, mut app) = fixture(&format!("account-modal-{mode:?}"), 3, false, mode, &c);
+        store.create_offline_profile("StarTrailDev").unwrap();
+        store.create_offline_profile("TestPlayer").unwrap();
+        store.create_offline_profile("VoxelLab").unwrap();
+        app.refresh_account(&c);
+        drain(&c, &mut app);
+        assert_eq!(app.account.mode, startrail_core::model::AccountMode::Offline);
+
+        for &size in &[VIEWPORTS[0], VIEWPORTS[1]] {
+            // 1) 离线模式下首页横幅与网格几何完整、不误报未登录
+            app.page = Page::Home;
+            app.dialogs.account_center = false;
+            let home_frame = capture(&c, size, &mut app, &format!("offline-home-{mode:?}-{size:?}"));
+            assert_frame(&home_frame, Page::Home);
+            assert!(home_frame.text.contains("仅单人/离线服"));
+            assert!(!home_frame.text.contains("正版已登录"));
+
+            // 2) 独立账号中心弹窗（与 tools/visual-preview Account 场景同构；egui::Modal 首帧为 sizing pass，次帧稳定居中绘制）
+            app.dialogs.account_center = true;
+            let _ = capture(&c, size, &mut app, &format!("account-modal-warmup-{mode:?}-{size:?}"));
+            let modal_frame = capture(&c, size, &mut app, &format!("account-modal-{mode:?}-{size:?}"));
+            modal_frame.assert_geometry();
+            let _ = modal_frame.assert_layout();
+            assert!(modal_frame.text.contains("账号中心"), "{}: 缺少账号中心标题", modal_frame.label);
+            assert!(modal_frame.text.contains("关闭"), "{}: 缺少关闭按钮", modal_frame.label);
+            assert!(modal_frame.text.contains("本地离线档案"), "{}: 缺少本地离线档案标签", modal_frame.label);
+            assert!(modal_frame.text.contains("VoxelLab"), "{}: 缺少当前启用离线档案昵称", modal_frame.label);
+            assert!(!modal_frame.text.contains("微软正版 · 已登录"));
+            app.dialogs.account_center = false;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn responsive_dialogs_keep_actions_visible_and_clipped_across_matrix() {
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let c = ctx();
+        let (root, _store, mut app) = fixture(&format!("modal-matrix-{mode:?}"), 5, true, mode, &c);
+        let inst = app.instances[0].clone();
+        app.page = Page::Home;
+        for &size in VIEWPORTS.iter() {
+            for kind in ["editor", "clone", "delete"] {
+                match kind {
+                    "editor" => app.dialogs.open_instance_editor(Some(&inst)),
+                    "clone" => app.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
+                    _ => app.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone()),
+                }
+                let label = format!("modal-{kind}-{mode:?}-{:?}", size);
+                let _ = capture(&c, size, &mut app, &format!("{label}-warmup"));
+                let frame = capture(&c, size, &mut app, &label);
+                assert_frame(&frame, Page::Home);
+                assert!(frame.text.contains("关闭"), "{label}: 弹窗缺少关闭按钮");
+                let expected = match kind {
+                    "editor" => ["编辑实例", "保存修改", "取消"],
+                    "clone" => ["克隆实例", "确认克隆", "取消"],
+                    _ => ["确认删除实例", "永久删除", "取消"],
+                };
+                for s in expected {
+                    assert!(frame.text.contains(s), "{label}: 弹窗缺少 {s}");
+                }
+                if kind == "editor" {
+                    assert!(frame.text.contains(&inst.name), "{label}: 编辑器未显示长实例名");
+                }
+                app.dialogs.instance_editor = None;
+                app.dialogs.clone = None;
+                app.dialogs.delete_instance = None;
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn hero_primary_cta_is_visible_and_unoccluded_at_target_viewports() {
+    let cta_labels = [
+        "安装游戏与加载器", "选择离线档案", "登录微软账号", "前往配置",
+        "启动游戏", "停止游戏", "创建第一个实例",
+    ];
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let c = ctx();
+        let (root, _store, mut app) = fixture(&format!("cta-{mode:?}"), 5, true, mode, &c);
+        app.page = Page::Home;
+        for &size in VIEWPORTS.iter() {
+            let label = format!("cta-{mode:?}-{:?}", size);
+            let frame = capture(&c, size, &mut app, &label);
+            assert_frame(&frame, Page::Home);
+            let cta = cta_labels.iter().find_map(|l| {
+                frame.text_entries.iter()
+                    .find(|(t, r)| t == l && r.is_positive())
+                    .map(|(_, r)| (*l, *r))
+            }).unwrap_or_else(|| panic!("{label}: 主按钮标题缺失"));
+            assert!(
+                cta.1.min.x >= 0.0 && cta.1.min.y >= 0.0
+                    && cta.1.max.x <= frame.screen.max.x - 2.0
+                    && cta.1.max.y <= frame.screen.max.y - 2.0,
+                "{label}: 主按钮 `{}` 越出视口 {:?}", cta.0, cta.1
+            );
+            let area = cta.1.area();
+            for (text, r) in &frame.text_entries {
+                if text == &cta.0 || !r.is_positive() || !r.intersects(cta.1) {
+                    continue;
+                }
+                let overlap = r.intersect(cta.1).area();
+                assert!(overlap < area * 0.25, "{label}: 文本 `{text}` 遮挡主按钮 `{}`", cta.0);
+            }
+            assert!(frame.has_vertex_color(app.palette.accent), "{label}: 主按钮强调色缺失");
+
+            app.toasts.push((BannerLevel::Error, "超长错误横幅用于验证通知浮层不得覆盖首页主启动按钮与关键操作区".into()));
+            let toast_frame = capture(&c, size, &mut app, &format!("{label}-toast"));
+            assert_frame(&toast_frame, Page::Home);
+            for (text, r) in &toast_frame.text_entries {
+                if text.contains("超长错误横幅") && r.is_positive() && r.intersects(cta.1) {
+                    assert!(r.intersect(cta.1).area() < area * 0.25, "{label}: 通知浮层遮挡主按钮");
+                }
+            }
+            app.toasts.clear();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn hidpi_scaling_preserves_finite_clipped_geometry() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("hidpi", 5, true, ThemeMode::Dark, &c);
+    for &size in &[VIEWPORTS[0], VIEWPORTS[2]] {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for page in [Page::Home, Page::Settings, Page::Download] {
+                app.page = page;
+                let label = format!("hidpi-{:?}-ppp{ppp}-{page:?}", size);
+                let frame = capture_with_scale(&c, size, ppp, &mut app, &label, Vec::new());
+                assert_frame(&frame, page);
+                assert!(frame.stats.meshes > 0 && frame.stats.visible_triangles > 0);
+                assert!((frame.screen.max.x - size[0] * ppp).abs() < 0.01);
+                assert!((frame.screen.max.y - size[1] * ppp).abs() < 0.01);
+            }
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

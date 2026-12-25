@@ -1192,3 +1192,36 @@ fn official_policy_rejects_unknown_tls_hosts() {
     assert!(official_policy("http://piston-meta.mojang.com/x", &hosts).is_err());
     assert!(official_policy("http://127.0.0.1:8080/fixture", &hosts).is_ok());
 }
+
+#[test]
+fn concurrent_native_classifiers_all_published() {
+    let server = TestServer::start();
+    let _f = build_fixture(&server, "1.20.1", default_native_zip());
+    let second_zip = make_zip(&[("org/lwjgl/openal.dll", b"openal-payload")]);
+    let second = server.put("libs/lwjgl-openal-3.3.3-natives-windows.jar", second_zip);
+    let mut version: serde_json::Value = serde_json::from_slice(&server.get("1.20.1.json").unwrap()).unwrap();
+    let mut second_lib = version["libraries"].as_array().unwrap().iter()
+        .find(|l| l["name"] == "org.lwjgl:lwjgl-glfw:3.3.3")
+        .unwrap()
+        .clone();
+    second_lib["name"] = serde_json::json!("org.lwjgl:lwjgl-openal:3.3.3");
+    second_lib["downloads"]["artifact"]["path"] =
+        serde_json::json!("org/lwjgl/lwjgl-openal/3.3.3/lwjgl-openal-3.3.3.jar");
+    let cls = &mut second_lib["downloads"]["classifiers"]["natives-windows"];
+    cls["path"] = serde_json::json!("org/lwjgl/lwjgl-openal/3.3.3/lwjgl-openal-3.3.3-natives-windows.jar");
+    cls["sha1"] = serde_json::json!(second.sha1);
+    cls["size"] = serde_json::json!(second.size);
+    cls["url"] = serde_json::json!(second.url);
+    version["libraries"].as_array_mut().unwrap().push(second_lib);
+    let spec = server.put("1.20.1.json", serde_json::to_vec(&version).unwrap());
+    write_manifest(&server, "1.20.1", &spec);
+
+    let root = temp_root("native-multi");
+    let (store, tasks, svc) = make_service(&root, &server);
+    let task = svc.install_version("1.20.1", LoaderType::Vanilla, None).unwrap();
+    assert_eq!(wait_status(&tasks, &task.id), TaskStatus::Done, "{:?}", svc.task_error(&task.id));
+    let natives = version_natives_dir(store.paths(), "1.20.1").unwrap();
+    assert_eq!(std::fs::read(natives.join("glfw.dll")).unwrap(), b"dll-payload");
+    assert_eq!(std::fs::read(natives.join("openal.dll")).unwrap(), b"openal-payload");
+    assert_eq!(ManifestProvider::verify_version(&svc, "1.20.1").unwrap(), (true, Vec::new()));
+}

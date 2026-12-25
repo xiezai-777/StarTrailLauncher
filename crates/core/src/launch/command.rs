@@ -4,8 +4,8 @@
 use crate::constants::{LAUNCHER_NAME, LAUNCHER_VERSION};
 use crate::error::{CoreError, Result};
 use crate::http::redact_secrets;
-use crate::launch::ResolvedLaunchData;
-use crate::model::{Instance, StoredAuth};
+use crate::launch::{LaunchIdentity, ResolvedLaunchData};
+use crate::model::Instance;
 use crate::paths::LauncherPaths;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -22,7 +22,8 @@ pub(crate) struct BuildInput<'a> {
     pub paths: &'a LauncherPaths,
     pub game_dir: &'a Path,
     pub instance: &'a Instance,
-    pub auth: &'a StoredAuth,
+    pub identity: &'a LaunchIdentity,
+    /// 仅 Microsoft 分支注入；离线分支强制忽略此值。
     pub client_id: &'a str,
     pub is_windows: bool,
 }
@@ -377,20 +378,33 @@ fn launch_vars(input: &BuildInput<'_>) -> Result<BTreeMap<String, String>> {
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(sep);
-    let uuid = input.auth.uuid.replace('-', "");
+    let uuid = input.identity.uuid_hex();
     let game_assets = if resolved.legacy_assets {
         input.paths.assets_dir().join("virtual").join("legacy")
     } else {
         input.paths.assets_dir().join("objects")
     };
     let mut vars = BTreeMap::new();
-    vars.insert("auth_player_name".into(), input.auth.username.clone());
+    vars.insert("auth_player_name".into(), input.identity.username().to_owned());
     vars.insert("auth_uuid".into(), uuid);
-    vars.insert("auth_access_token".into(), input.auth.access_token.clone());
-    vars.insert("auth_session".into(), input.auth.access_token.clone());
-    vars.insert("auth_xuid".into(), input.auth.xuid.clone().unwrap_or_default());
-    vars.insert("clientid".into(), input.client_id.to_owned());
-    vars.insert("user_type".into(), "msa".into());
+    match input.identity {
+        LaunchIdentity::Microsoft(auth) => {
+            vars.insert("auth_access_token".into(), auth.access_token.clone());
+            vars.insert("auth_session".into(), auth.access_token.clone());
+            vars.insert("auth_xuid".into(), auth.xuid.clone().unwrap_or_default());
+            vars.insert("clientid".into(), input.client_id.to_owned());
+            vars.insert("user_type".into(), "msa".into());
+        }
+        LaunchIdentity::Offline(_) => {
+            // 仅本地单人/有权使用的游戏：空 access token 与 offline/legacy userType，
+            // 绝不伪造服务认可的令牌、不注入 clientid/xuid、不绕过在线服务器认证。
+            vars.insert("auth_access_token".into(), String::new());
+            vars.insert("auth_session".into(), String::new());
+            vars.insert("auth_xuid".into(), String::new());
+            vars.insert("clientid".into(), String::new());
+            vars.insert("user_type".into(), "legacy".into());
+        }
+    }
     vars.insert("auth_user_properties".into(), "{}".into());
     vars.insert("user_properties".into(), "{}".into());
     vars.insert("assets_root".into(), input.paths.assets_dir().to_string_lossy().into_owned());
@@ -430,19 +444,28 @@ fn valid_main_class(main_class: &str) -> bool {
     })
 }
 
-fn command_secrets(auth: &StoredAuth) -> Vec<String> {
-    let mut v = vec![auth.access_token.clone(), auth.uuid.clone(), auth.uuid.replace('-', "")];
-    if let Some(rt) = &auth.refresh_token {
-        if rt.len() >= 6 {
-            v.push(rt.clone());
+fn command_secrets(identity: &LaunchIdentity) -> Vec<String> {
+    match identity {
+        LaunchIdentity::Microsoft(auth) => {
+            let mut v = vec![
+                auth.access_token.clone(),
+                auth.uuid.clone(),
+                auth.uuid.replace('-', ""),
+            ];
+            if let Some(rt) = &auth.refresh_token {
+                if rt.len() >= 6 {
+                    v.push(rt.clone());
+                }
+            }
+            if let Some(xuid) = &auth.xuid {
+                if xuid.len() >= 6 {
+                    v.push(xuid.clone());
+                }
+            }
+            v
         }
+        LaunchIdentity::Offline(_) => Vec::new(),
     }
-    if let Some(xuid) = &auth.xuid {
-        if xuid.len() >= 6 {
-            v.push(xuid.clone());
-        }
-    }
-    v
 }
 
 /// 构造最终 JVM + 游戏参数。trusted（来自已安装版本解析器的）参数与 user 参数严格分开。
@@ -455,7 +478,7 @@ pub(crate) fn build_launch_command(input: BuildInput<'_>) -> Result<BuiltCommand
         return Err(CoreError::Path("版本 classpath 为空".into()));
     }
     let vars = launch_vars(&input)?;
-    let secrets = command_secrets(input.auth);
+    let secrets = command_secrets(input.identity);
     let mut warnings = Vec::new();
     let mut jvm: Vec<String> = Vec::new();
 
