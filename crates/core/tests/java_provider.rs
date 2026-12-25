@@ -437,38 +437,53 @@ fn java_parser_and_requirements() {
 fn java_windows_quoted_path_and_root_candidates() {
     use std::ffi::OsStr;
     let sep = if cfg!(windows) { ';' } else { ':' };
-    let (bin21, bin8, exe) = if cfg!(windows) {
+    // A rooted Windows path without a drive ("/") is not absolute on
+    // Windows. Use host-native absolute fixtures instead of assuming POSIX
+    // root semantics on both platforms.
+    let (bin21, bin8, middle, exe, root, expected_root_exe) = if cfg!(windows) {
         (
             r"C:\Program Files\Java\jdk-21\bin",
             r"C:\中文 目录\jdk-8\bin",
+            r"C:\Windows\System32",
             r"C:\Program Files\Java 中文\jdk-21\bin\java.exe",
+            r"C:\",
+            r"C:\bin\java.exe",
         )
     } else {
         (
             "/C/Program Files/Java/jdk-21/bin",
             "/C/中文 目录/jdk-8/bin",
+            "/usr/bin",
             "/C/Program Files/Java 中文/jdk-21/bin/java.exe",
+            "/",
+            "/bin/java",
         )
     };
-    let raw = format!("\"{bin21}\"{sep}/usr/bin{sep}\"{bin8}\"");
+    let raw = format!("\"{bin21}\"{sep}{middle}{sep}\"{bin8}\"");
     let entries = normalize_path_entries(OsStr::new(&raw));
     assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry.is_absolute()));
     assert_eq!(entries[0], Path::new(bin21));
-    assert_eq!(entries[1], Path::new("/usr/bin"));
+    assert_eq!(entries[1], Path::new(middle));
     assert_eq!(entries[2], Path::new(bin8));
 
-    let root = candidate_java_exe(Path::new("/"), false);
-    assert!(root.is_absolute());
-    assert_eq!(root, Path::new("/bin/java"));
-    #[cfg(windows)]
-    {
-        let win_root = candidate_java_exe(Path::new(r"C:\"), true);
-        assert!(win_root.is_absolute());
-        assert_eq!(win_root, Path::new(r"C:\bin\java.exe"));
-    }
+    assert!(Path::new(root).is_absolute());
+    let root_exe = candidate_java_exe(Path::new(root), cfg!(windows));
+    assert!(root_exe.is_absolute());
+    assert_eq!(root_exe, Path::new(expected_root_exe));
+
+    // Detecting a JAVA_HOME already ending in bin must not append bin twice.
+    let expected_bin_exe =
+        Path::new(bin21).join(if cfg!(windows) { "java.exe" } else { "java" });
+    assert_eq!(
+        candidate_java_exe(Path::new(bin21), cfg!(windows)),
+        expected_bin_exe
+    );
+    assert!(expected_bin_exe.is_absolute());
 
     let spaced = validate_full_java_path(&format!("  \"{exe}\"  ")).unwrap();
     assert!(spaced.is_absolute());
+    assert_eq!(spaced, Path::new(exe));
     assert!(spaced.to_string_lossy().contains("Java 中文"));
 }
 

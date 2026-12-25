@@ -1638,8 +1638,11 @@ fn switching_back_to_microsoft_restores_original_online_auth_path() {
     let fx = Fixture::new("offline-to-online", "1.20.1", false);
     let secrets_path = fx.store.paths().root().join("secrets.json");
     let secrets_before = std::fs::read(&secrets_path).unwrap();
+    let original_auth = fx.store.get_auth().expect("fixture has online auth");
     fx.store.create_offline_profile("Steve").unwrap();
     fx.store.select_microsoft_account().unwrap();
+    // Switching identity alone must not touch the credential file.
+    assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before);
     assert!(LaunchIdentity::from_store(&fx.store).unwrap().is_offline() == false);
 
     let spawner = Arc::new(FakeSpawner::immediate(0, b"online ok\n", b""));
@@ -1649,7 +1652,10 @@ fn switching_back_to_microsoft_restores_original_online_auth_path() {
     assert!(res.ok);
     assert_eq!(fx.refresh_calls.load(Ordering::Relaxed), 1, "切回微软必须走原 auth 路径");
     assert_eq!(fx.store.get_auth(), Some(fx.auth.clone()), "原 access token 未被抹除");
-    assert_eq!(std::fs::read(&secrets_path).unwrap(), secrets_before);
+    // The mock refresh deliberately rewrites the same auth; DPAPI produces new
+    // randomized ciphertext. Verify persisted semantic equality on reopen.
+    let reopened = Store::open(fx.store.paths().root()).unwrap();
+    assert_eq!(reopened.get_auth(), Some(original_auth));
     let args = spawner.args()[0].clone();
     assert_eq!(arg_value(&args, "--username"), Some("TestPlayer"));
     assert_eq!(arg_value(&args, "--accessToken"), Some(FAKE_TOKEN));

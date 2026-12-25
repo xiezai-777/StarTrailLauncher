@@ -5,7 +5,7 @@
 use super::home::{card_min_height, grid_layout, GRID_GAP, GRID_MAX_COLS, GRID_MIN_CARD};
 use super::settings::settings_columns;
 use super::theme;
-use super::visual::{capture, capture_with_events, capture_with_scale, FrameCapture};
+use super::visual::{capture, capture_with_events, capture_with_scale, capture_with_scale_at_time, FrameCapture};
 use super::widgets::BannerLevel;
 use super::{Page, StarTrailApp};
 use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2};
@@ -536,4 +536,53 @@ fn hidpi_scaling_preserves_finite_clipped_geometry() {
         }
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Exercise the real scroll area, not just its initially offscreen shapes. A narrow
+/// Windows Download page can create painter rectangles below the viewport; when
+/// scrolling reveals the import section, geometry must still pass the visible checks.
+#[test]
+fn download_wheel_scroll_reveals_import_without_visible_overflow() {
+    let size = VIEWPORTS[0];
+    // Place the pointer inside the scroll body, away from its edge/scrollbar.
+    let pointer = Pos2::new(size[0] - 80.0, 300.0);
+    for long_names in [false, true] {
+        let c = ctx();
+        let label = format!("download-scroll-{}", if long_names { "long" } else { "short" });
+        let (root, _store, mut app) = fixture(&label, if long_names { 5 } else { 0 }, long_names, ThemeMode::Dark, &c);
+        app.page = Page::Download;
+        let first = capture(&c, size, &mut app, &format!("{label}-top"));
+        assert_frame(&first, Page::Download);
+        let initial_signature = first.mesh_signature();
+        let import_is_visible = |frame: &FrameCapture| {
+            frame.has_unclipped_text("整合包导入（ZIP 预览 / Modrinth .mrpack）")
+        };
+        assert!(!import_is_visible(&first), "{label}: 导入区应最初位于下方，保证滚动测试真实有意义");
+        let mut revealed = false;
+        let mut changed = false;
+        for n in 0..30 {
+            let events = vec![
+                Event::PointerMoved(pointer),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -140.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let frame = capture_with_scale_at_time(
+                &c, size, 1.0, &mut app, &format!("{label}-wheel-{n}"), events,
+                f64::from(n + 1) / 30.0,
+            );
+            frame.assert_geometry();
+            frame.assert_layout();
+            changed |= frame.mesh_signature() != initial_signature;
+            revealed |= import_is_visible(&frame);
+            if revealed { break; }
+        }
+        assert!(changed, "{label}: 鼠标滚轮事件未改变真实页面几何");
+        assert!(revealed, "{label}: 鼠标滚轮未把整合包导入标题滚入可视区");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

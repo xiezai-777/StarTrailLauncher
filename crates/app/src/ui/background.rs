@@ -33,8 +33,27 @@ fn allowed_format(path: &Path) -> Result<image::ImageFormat, String> {
 }
 
 fn looks_like_url(path: &Path) -> bool {
+    // Windows canonicalize() yields a verbatim drive path (\\?\C:\...).
+    // Accept only this absolute local-drive prefix, never UNC, device namespaces,
+    // or generic verbatim prefixes (including GLOBALROOT).
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimDisk(_) if path.is_absolute() => return false,
+                Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+                | Prefix::UNC(_, _) | Prefix::VerbatimDisk(_) => return true,
+                Prefix::Disk(_) => {}
+            }
+        }
+    }
     let s = path.to_string_lossy();
-    if s.starts_with("//") || s.starts_with("\\\\") || s.to_ascii_lowercase().starts_with("data:") {
+    let mut chars = s.chars();
+    if chars.next().is_some_and(|c| c == '/' || c == '\\')
+        && chars.next().is_some_and(|c| c == '/' || c == '\\')
+        || s.to_ascii_lowercase().starts_with("data:")
+    {
         return true;
     }
     // 任意 scheme://（http、https、file、ftp 等）
@@ -520,6 +539,29 @@ mod tests {
         let ok = root.join("ok.PNG");
         fs::write(&ok, tiny_png()).unwrap();
         assert!(validate_local_image(&ok).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_local_drive_is_allowed_but_unc_and_devices_are_rejected() {
+        let root = temp_root("verbatim-drive");
+        let source = root.join("source.png");
+        fs::write(&source, tiny_png()).unwrap();
+        let canonical = fs::canonicalize(&source).unwrap();
+        assert!(validate_local_image(&canonical).is_ok());
+        for bad in [
+            r"\\?\UNC\server\share\a.png",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.png",
+            r"\\.\C:\a.png",
+            r"\\server\share\a.png",
+            r"\/server/share/a.png",
+        ] {
+            assert!(looks_like_url(Path::new(bad)), "must reject {bad:?}");
+            assert!(validate_local_image(Path::new(bad)).is_err());
+        }
+        let (rel, _) = process_local_image(&canonical, &root).unwrap();
+        assert_eq!(load_stored_image(&root, &rel).unwrap().resolution(), [8, 6]);
         let _ = fs::remove_dir_all(&root);
     }
 

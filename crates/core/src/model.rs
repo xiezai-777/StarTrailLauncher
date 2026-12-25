@@ -1024,11 +1024,12 @@ mod tests {
         }
         #[cfg(windows)]
         assert_eq!(
-            safe_background_image(r"BACKGROUND\a.png").as_deref(),
+            safe_background_image(r"BACKGROUNDS\a.png").as_deref(),
             Some("backgrounds/a.png")
         );
 
         for bad in [
+            r"BACKGROUND\a.png",
             "backgrounds\\a\\b.png",
             "backgrounds/a/b.png",
             "backgrounds\\..\\a.png",
