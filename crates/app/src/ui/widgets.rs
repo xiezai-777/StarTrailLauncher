@@ -9,12 +9,47 @@ use egui::{
     Shadow, Stroke, StrokeKind, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
+pub fn font_id(size: f32, bold: bool) -> egui::FontId {
+    egui::FontId {
+        size,
+        family: if bold {
+            theme::fonts::bold_family()
+        } else {
+            egui::FontFamily::Proportional
+        },
+    }
+}
+
+pub fn body_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(theme::fonts::BODY_SIZE)
+}
+
+pub fn aux_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(theme::fonts::AUX_SIZE)
+}
+
+pub fn bold_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).family(theme::fonts::bold_family())
+}
+
+pub fn hero_title_text(text: impl Into<String>) -> RichText {
+    bold_text(text).size(theme::fonts::HERO_TITLE_SIZE)
+}
+
+pub fn section_title_text(text: impl Into<String>) -> RichText {
+    bold_text(text).size(theme::fonts::SECTION_TITLE_SIZE)
+}
+
+pub fn card_title_text(text: impl Into<String>) -> RichText {
+    bold_text(text).size(theme::fonts::CARD_TITLE_SIZE)
+}
+
 pub fn card_frame(p: &Palette, selected: bool) -> Frame {
     Frame::default()
         .fill(if selected { p.surface_elevated } else { p.surface })
         .stroke(Stroke::new(
             if selected { 1.6 } else { 1.0 },
-            if selected { p.accent } else { p.border },
+            if selected { p.accent } else { p.border_subtle },
         ))
         .corner_radius(CornerRadius::same(p.radius as u8))
         .inner_margin(Margin::symmetric(12, 10))
@@ -24,7 +59,7 @@ pub fn panel_frame(p: &Palette) -> Frame {
     let shadow_alpha = if p.is_dark { 30 } else { 12 };
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(p.radius as u8))
         .inner_margin(Margin::symmetric(14, 12))
         .shadow(Shadow {
@@ -50,19 +85,19 @@ pub fn modal_frame(p: &Palette) -> Frame {
 }
 
 pub fn title(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(17.5).strong().color(p.text));
+    ui.label(card_title_text(text).color(p.text));
 }
 
 pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(11.5).strong().color(p.faint));
+    ui.label(bold_text(text).size(theme::fonts::AUX_SIZE).color(p.muted));
 }
 
 pub fn muted(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(12.5).color(p.muted));
+    ui.label(aux_text(text).color(p.muted));
 }
 
 pub fn faint(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(11.5).color(p.faint));
+    ui.label(RichText::new(text.into()).size(12.0).color(p.faint));
 }
 
 /// 精致圆角胶囊徽章：柔和色调底板 + 细描边 + 实心状态点 + 文本；
@@ -166,8 +201,8 @@ pub fn launch_cta(
     );
     let text_x = badge_r.right() + 11.0;
     let text_budget = (rect.right() - text_x - 12.0).max(20.0);
-    let head_font = egui::FontId::proportional(16.0);
-    let sub_font = egui::FontId::proportional(11.2);
+    let head_font = egui::FontId { size: 16.0, family: theme::fonts::bold_family_for(ui.ctx()) };
+    let sub_font = egui::FontId::proportional(12.0);
     let head_shown = elide_string(ui, heading, head_font.clone(), text_budget);
     let sub_shown = if subtitle.is_empty() {
         String::new()
@@ -358,10 +393,13 @@ pub fn elide_string(ui: &mut Ui, text: &str, font_id: egui::FontId, available: f
 /// 按实际字体度量截断单行文本（CJK 全角字符按真实字宽计算），避免长实例名/路径撑破布局；
 /// 可点击选中，悬停显示完整原文，并向辅助技术暴露完整可访问名称。
 pub fn elided_label(ui: &mut Ui, p: &Palette, text: &str, size: f32, available: f32) -> egui::Response {
-    let font_id = egui::FontId::proportional(size);
-    let shown = elide_string(ui, text, font_id, available);
+    let font_id = egui::FontId {
+        size,
+        family: theme::fonts::bold_family_for(ui.ctx()),
+    };
+    let shown = elide_string(ui, text, font_id.clone(), available);
     let elided = shown != text;
-    let label = egui::Label::new(RichText::new(shown).size(size).strong().color(p.text))
+    let label = egui::Label::new(RichText::new(shown).font(font_id).color(p.text))
         .sense(Sense::click());
     let resp = ui.add(label).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text.to_owned()));
@@ -510,10 +548,10 @@ pub fn empty_state(ui: &mut Ui, p: &Palette, icon: Icon, head: &str, hint: &str)
         ui.painter().rect_stroke(badge, br, Stroke::new(1.0, p.border), StrokeKind::Inside);
         icons::paint(ui.painter(), badge.shrink(12.0), icon, p.accent_soft_text);
         ui.add_space(8.0);
-        ui.label(RichText::new(head).size(15.0).strong().color(p.text));
+        ui.label(card_title_text(head).color(p.text));
         ui.add_space(3.0);
         if !hint.is_empty() {
-            ui.label(RichText::new(hint).size(12.0).color(p.faint));
+            ui.label(aux_text(hint).color(p.muted));
         }
         ui.add_space(14.0);
     });
@@ -641,8 +679,10 @@ pub fn page_header(
 ) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title_text).size(20.5).strong().color(p.text));
-            ui.label(RichText::new(subtitle).size(11.8).color(p.faint));
+            ui.label(section_title_text(title_text).color(p.text));
+            if !subtitle.is_empty() {
+                ui.label(aux_text(subtitle).color(p.muted));
+            }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| right(ui));
     });
@@ -958,5 +998,57 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|cs| matches!(&cs.shape, Shape::Text(t) if t.galley.job.text == "启动游戏")));
+    }
+
+    #[test]
+    fn typography_helpers_use_body_size_and_real_bold_family() {
+        let ctx = test_ctx();
+        let p = theme::for_mode(ThemeMode::Light);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            ui.label(body_text("正文内容").color(p.text));
+            ui.label(aux_text("辅助说明").color(p.muted));
+            ui.label(hero_title_text("铸星协议 · 测试实例").color(p.text));
+            ui.label(section_title_text("当前选中实例").color(p.text));
+            ui.label(card_title_text("实例卡片").color(p.text));
+        });
+        out.textures_delta.clear();
+        let mut found = 0;
+        for cs in &out.shapes {
+            if let Shape::Text(t) = &cs.shape {
+                let first = t.galley.job.sections.first().unwrap();
+                match t.galley.job.text.as_str() {
+                    "正文内容" => {
+                        assert_eq!(first.format.font_id.size, theme::fonts::BODY_SIZE);
+                        assert_eq!(first.format.font_id.family, egui::FontFamily::Proportional);
+                        found += 1;
+                    }
+                    "辅助说明" => {
+                        assert_eq!(first.format.font_id.size, theme::fonts::AUX_SIZE);
+                        found += 1;
+                    }
+                    "铸星协议 · 测试实例" => {
+                        assert_eq!(first.format.font_id.size, theme::fonts::HERO_TITLE_SIZE);
+                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
+                        found += 1;
+                    }
+                    "当前选中实例" => {
+                        assert_eq!(first.format.font_id.size, theme::fonts::SECTION_TITLE_SIZE);
+                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
+                        found += 1;
+                    }
+                    "实例卡片" => {
+                        assert_eq!(first.format.font_id.size, theme::fonts::CARD_TITLE_SIZE);
+                        assert_eq!(first.format.font_id.family, theme::fonts::bold_family());
+                        found += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(found, 5);
+        let bold_id = font_id(theme::fonts::CARD_TITLE_SIZE, true);
+        assert_eq!(bold_id.family, theme::fonts::bold_family());
+        assert_eq!(font_id(theme::fonts::BODY_SIZE, false).family, egui::FontFamily::Proportional);
     }
 }

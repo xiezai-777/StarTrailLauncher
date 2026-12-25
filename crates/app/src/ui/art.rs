@@ -595,11 +595,7 @@ fn compose_scene(
         time
     };
     let brightness = a.background_brightness.to_f32().clamp(0.0, 2.0);
-    let opacity = if hero_mode {
-        a.background_opacity.to_f32().clamp(0.45, 1.0)
-    } else {
-        a.background_opacity.to_f32().clamp(0.0, 1.0)
-    };
+    let opacity = a.background_opacity.to_f32().clamp(0.0, 1.0);
     if !hero_mode && opacity <= 0.001 {
         return vec![Shape::rect_filled(rect, CornerRadius::ZERO, p.bg)];
     }
@@ -896,21 +892,14 @@ fn compose_scene(
     shapes
 }
 
-/// Hero 可读性方向遮罩：左侧文字信息区稳重易读，中右侧星轨/天体/浮岛充分展现。
+/// Hero 中性方向遮罩：左侧文字信息区完全中性易读，星轨/浮岛仅在右侧渐显。
 fn scrim_mesh(rect: Rect, p: &Palette) -> Shape {
-    let (left_a, mid_a, right_a) = if p.is_dark {
-        (0.76_f32, 0.38_f32, 0.14_f32)
-    } else {
-        (0.84_f32, 0.46_f32, 0.18_f32)
-    };
-    grid_mesh(rect, 8, 4, |tx, ty| {
-        let horiz = if tx < 0.55 {
-            left_a + (mid_a - left_a) * (tx / 0.55)
+    grid_mesh(rect, 10, 3, |tx, _ty| {
+        let alpha = if tx < 0.56 {
+            1.0_f32
         } else {
-            mid_a + (right_a - mid_a) * ((tx - 0.55) / 0.45)
+            1.0 - ((tx - 0.56) / 0.22).clamp(0.0, 1.0)
         };
-        let bottom_boost = 0.20 * ((ty - 0.72) / 0.28).clamp(0.0, 1.0);
-        let alpha = (horiz + bottom_boost).clamp(0.0, 0.92);
         with_alpha(p.surface, alpha)
     })
 }
@@ -936,7 +925,7 @@ pub fn draw_background(ui: &mut Ui, p: &Palette, a: &AppearanceSettings, time: f
     painter.extend(background_shapes(rect, p, a, time));
 }
 
-/// 首页 Hero 视觉舞台：完整原创星轨构图 + 方向可读遮罩 + 顶部光泽细线 + 子布局容器。
+/// 首页 Hero 视觉舞台：中性底板 + 右 48% 受控星轨/浮岛景观 + 左侧中性遮罩 + 子布局容器。
 pub fn hero_card(
     ui: &mut Ui,
     p: &Palette,
@@ -952,12 +941,22 @@ pub fn hero_card(
     }
     let radius = CornerRadius::same(p.radius.clamp(0.0, 24.0) as u8);
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, radius, p.bg);
-    painter.extend(compose_scene(rect, p, a, time, true));
-    painter.add(scrim_mesh(rect, p));
-    // 细腻内描边与高光边框，呈现精致质感
-    let border_col = theme::blend(p.border, p.accent, if p.is_dark { 0.28 } else { 0.22 });
-    painter.rect_stroke(rect, radius, Stroke::new(1.2, border_col), StrokeKind::Inside);
+    painter.rect_filled(rect, radius, p.surface);
+
+    // 宽窗在右半区呈现景观，窄窗淡出直至隐藏，保证标题与主按钮始终可用。
+    let strength = ((width - 680.0) / 180.0).clamp(0.0, 1.0);
+    if strength > 0.02 {
+        let art_w = rect.width() * 0.48;
+        let art_rect = Rect::from_min_max(
+            pos2(rect.right() - art_w, rect.top() + 1.0),
+            pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+        );
+        let mut art_a = a.clone();
+        art_a.background_opacity = (a.background_opacity.to_f32().clamp(0.45, 1.0) * strength).clamp(0.0, 1.0);
+        painter.with_clip_rect(art_rect).extend(compose_scene(art_rect, p, &art_a, time, true));
+        painter.add(scrim_mesh(rect, p));
+    }
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
 
     let inner = rect.shrink2(vec2(20.0, 16.0));
     let mut child = ui.new_child(

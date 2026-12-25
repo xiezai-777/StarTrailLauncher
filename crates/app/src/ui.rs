@@ -83,7 +83,7 @@ impl Page {
     }
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Home => "实例总览与快速启动",
+            Page::Home => "",
             Page::Download => "CurseForge / Modrinth / 本地模组 / 整合包",
             Page::Versions => "官方版本清单、加载器与完整性校验",
             Page::Logs => "启动命令与游戏输出实时追踪",
@@ -893,9 +893,14 @@ impl StarTrailApp {
             .frame(egui::Frame::default().fill(p.bg))
             .show(ui, |ui| {
                 // 背景最先绘制，始终位于所有文字与控件之下；不使用透明窗口或系统玻璃合成。
+                // 首页默认程序化背景只保留 hero 右侧景观，画布保持中性；用户显式调过的背景与自选图片照常生效。
+                let default_procedural = (appearance.background_brightness - 1.0).abs() < 0.01
+                    && (appearance.background_opacity - 0.85).abs() < 0.01;
                 match appearance.background {
                     startrail_core::model::BackgroundKind::Procedural => {
-                        if appearance.background_opacity > 0.01 {
+                        if appearance.background_opacity > 0.01
+                            && (self.page != Page::Home || !default_procedural)
+                        {
                             art::draw_background(ui, &p, &appearance, time);
                         }
                     }
@@ -1079,21 +1084,14 @@ impl StarTrailApp {
                                 egui::Color32::TRANSPARENT
                             };
                             painter.rect_filled(rect, radius, fill);
-                            let stroke = if active {
-                                egui::Stroke::new(1.3, p.accent)
-                            } else if hovered {
+                            let stroke = if resp.has_focus() {
+                                egui::Stroke::new(1.6, p.accent)
+                            } else if hovered && !active {
                                 egui::Stroke::new(1.0, p.border_subtle)
                             } else {
                                 egui::Stroke::NONE
                             };
                             painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
-                            if active {
-                                let rail = egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 5.0, rect.top() + 9.0),
-                                    egui::vec2(3.5, rect.height() - 18.0),
-                                );
-                                painter.rect_filled(rail, egui::CornerRadius::same(2), p.accent);
-                            }
                             let fg = if active { p.accent_soft_text } else if hovered { p.text } else { p.muted };
                             let icon_col = if active { p.accent } else { fg };
                             let ir = egui::Rect::from_min_size(

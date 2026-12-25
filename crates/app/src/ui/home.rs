@@ -64,7 +64,7 @@ pub fn hero_content_width(available: f32) -> f32 {
     if avail < 620.0 {
         avail
     } else {
-        (avail * 0.60).clamp(340.0, 540.0)
+        (avail * 0.52).clamp(340.0, 480.0)
     }
 }
 
@@ -210,15 +210,15 @@ impl HeroAction {
                 "首次启动前需要下载所需文件；安装后需选择本地离线档案".into()
             }
             Self::Install if !account_ready && !client_id_configured => {
-                "首次启动前需要下载所需文件；安装后需配置 Microsoft Client ID 并登录".into()
+                "首次启动前需要下载所需文件；安装后需配置 Client ID 并登录".into()
             }
             Self::Install if !account_ready => {
                 "首次启动前需要下载所需文件；安装后需登录微软账号".into()
             }
             Self::Install => "首次启动前需要下载所需文件".into(),
-            Self::ConfigClientId => "完成 Microsoft Client ID 配置后即可登录".into(),
-            Self::SelectOffline => "请在账号中心选择或创建本地离线档案".into(),
-            Self::Login => "登录后即可验证游戏所有权".into(),
+            Self::ConfigClientId => "配置 Client ID 后即可登录".into(),
+            Self::SelectOffline => "在账号中心选择离线档案".into(),
+            Self::Login => "登录后即可启动".into(),
             Self::Launch if mode == AccountMode::Offline => {
                 format!("离线档案「{}」· 仅单人/离线服", offline_name.unwrap_or("未选择"))
             }
@@ -293,13 +293,9 @@ impl StarTrailApp {
             art::hero_card(ui, &p, &appearance, time, |ui| {
                 let width = hero_content_width(ui.available_width());
                 ui.set_width(width);
-                ui.label(RichText::new("还没有游戏实例").size(31.0).strong().color(p.text));
+                ui.label(widgets::hero_title_text("还没有游戏实例").color(p.text));
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new("创建实例并选择 Minecraft 版本与加载器，安装后即可启动。")
-                        .size(13.0)
-                        .color(p.muted),
-                );
+                ui.label(widgets::aux_text("创建实例并选择 Minecraft 版本与加载器，安装后即可启动。").color(p.muted));
                 ui.add_space(18.0);
                 if widgets::launch_cta(
                     ui,
@@ -335,8 +331,10 @@ impl StarTrailApp {
                     );
                 }
             });
-            ui.add_space(16.0);
-            self.draw_task_panel(ctx, ui, false);
+            if !self.tasks.is_empty() {
+                ui.add_space(16.0);
+                self.draw_task_panel(ctx, ui, false);
+            }
             return;
         }
 
@@ -423,8 +421,10 @@ impl StarTrailApp {
             },
         );
 
-        ui.add_space(12.0);
-        self.draw_task_panel(ctx, ui, true);
+        if !self.tasks.is_empty() {
+            ui.add_space(12.0);
+            self.draw_task_panel(ctx, ui, true);
+        }
     }
 
     fn draw_hero(&mut self, ctx: &egui::Context, ui: &mut Ui, inst: &Instance) {
@@ -616,7 +616,7 @@ impl StarTrailApp {
                 let name_w = (inner_w - 30.0 - 7.0 - menu_w - 7.0).max(48.0);
                 ui.vertical(|ui| {
                     ui.set_width(name_w);
-                    let name_resp = widgets::elided_label(ui, &p, &inst.name, 15.5, name_w);
+                    let name_resp = widgets::elided_label(ui, &p, &inst.name, 16.0, name_w);
                     if name_resp.clicked() {
                         self.select_instance(ctx, &inst.id);
                     }
@@ -626,7 +626,7 @@ impl StarTrailApp {
                         loader_label(inst.loader),
                         inst.memory_mb
                     );
-                    let shown_spec = widgets::elide_string(ui, &spec, egui::FontId::proportional(11.2), name_w);
+                    let shown_spec = widgets::elide_string(ui, &spec, egui::FontId::proportional(12.0), name_w);
                     widgets::faint(ui, &p, shown_spec);
                 });
 

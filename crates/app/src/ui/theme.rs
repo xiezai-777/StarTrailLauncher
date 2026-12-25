@@ -3,10 +3,13 @@
 //! 所有颜色与美术色板均为原创程序化配置，不引用任何第三方图像或标志。
 
 use egui::{
-    Color32, CornerRadius, FontData, FontFamily, FontInsert, FontPriority, InsertFontFamily,
-    Spacing, Stroke, Style, Theme, ThemePreference, Visuals,
+    Color32, CornerRadius, FontData, FontFamily, FontId, FontInsert, FontPriority,
+    InsertFontFamily, Spacing, Stroke, Style, TextStyle, Theme, ThemePreference, Visuals,
 };
 use startrail_core::model::{AppearancePreset, AppearanceSettings, LayoutDensity, ThemeMode};
+
+#[path = "fonts.rs"]
+pub mod fonts;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -101,7 +104,7 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
     match preset {
         AppearancePreset::Starport => PresetColors {
             dark: PresetSide {
-                bg: rgb(0x0b, 0x10, 0x1b),
+                bg: rgb(0x15, 0x17, 0x1b),
                 surface: rgb(0x13, 0x1a, 0x28),
                 surface_elevated: rgb(0x1a, 0x24, 0x37),
                 surface_alt: rgb(0x1d, 0x27, 0x3b),
@@ -553,6 +556,7 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
         ThemeMode::Light => ThemePreference::Light,
     });
     let (item_spacing, button_padding) = density_spacing(appearance.density);
+    let heading_family = fonts::bold_family_for(ctx);
     for theme in [Theme::Dark, Theme::Light] {
         ctx.style_mut_of(theme, |style: &mut Style| {
             style.spacing = Spacing {
@@ -561,67 +565,34 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
                 slider_width: 148.0,
                 ..Spacing::default()
             };
+            style.text_styles.insert(
+                TextStyle::Body,
+                FontId::proportional(fonts::BODY_SIZE),
+            );
+            style.text_styles.insert(
+                TextStyle::Button,
+                FontId::proportional(fonts::BUTTON_SIZE),
+            );
+            style.text_styles.insert(
+                TextStyle::Heading,
+                FontId {
+                    size: fonts::SECTION_TITLE_SIZE,
+                    family: heading_family.clone(),
+                },
+            );
         });
     }
 }
 
-/// 系统字体候选列表；纯函数，便于测试与跨平台审查。
 pub fn system_font_candidates() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    #[cfg(windows)]
-    {
-        out.extend([
-            "C:\\Windows\\Fonts\\msyh.ttc",
-            "C:\\Windows\\Fonts\\msyhbd.ttc",
-            "C:\\Windows\\Fonts\\Deng.ttf",
-            "C:\\Windows\\Fonts\\simhei.ttf",
-            "C:\\Windows\\Fonts\\simsun.ttc",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
-        ]);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        out.extend([
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ]);
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        out.extend([
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ]);
-    }
-    out
+    fonts::font_candidates().iter().map(|c| c.path).collect()
 }
 
-/// 尝试从操作系统目录读取一个可用字体；返回文件名和字节。
 pub fn load_system_font() -> Option<(String, Vec<u8>)> {
-    for path in system_font_candidates() {
-        if let Ok(bytes) = std::fs::read(path) {
-            if bytes.len() > 1024 {
-                let name = std::path::Path::new(path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "system-font".into());
-                return Some((name, bytes));
-            }
-        }
-    }
-    None
+    fonts::load_font_for_role(fonts::FontRole::Regular)
+        .map(|font| (font.name, font.bytes.to_vec()))
 }
 
-/// 在 UI 线程安装由 worker 读取到的系统字体字节；不下载、不嵌入、不写磁盘。
 pub fn install_font_bytes(ctx: &egui::Context, name: &str, bytes: Vec<u8>) -> bool {
     if bytes.len() <= 1024 {
         return false;
@@ -644,12 +615,8 @@ pub fn install_font_bytes(ctx: &egui::Context, name: &str, bytes: Vec<u8>) -> bo
     true
 }
 
-/// 同步加载入口（仅用于测试或非 UI 环境）；生产 UI 在 worker 线程调用 load_system_font。
 pub fn install_system_font(ctx: &egui::Context) -> bool {
-    let Some((name, bytes)) = load_system_font() else {
-        return false;
-    };
-    install_font_bytes(ctx, &name, bytes)
+    fonts::install_system_fonts(ctx)
 }
 
 #[cfg(test)]
@@ -722,5 +689,70 @@ mod tests {
         assert_eq!(parse_hex_accent("4f8cff"), None);
         assert_eq!(parse_hex_accent("#fff"), None);
         assert_eq!(parse_hex_accent("#gggggg"), None);
+    }
+
+    #[test]
+    fn font_candidates_use_simplified_chinese_faces() {
+        use fonts::FontRole;
+        let all = fonts::font_candidates();
+        assert!(!all.is_empty());
+        assert_eq!(system_font_candidates().len(), all.len());
+        assert!(all.iter().any(|c| c.role == FontRole::Regular));
+        assert!(all.iter().any(|c| c.role == FontRole::Bold));
+        assert!(all.iter().any(|c| c.role == FontRole::Latin));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let regular = all.iter().find(|c| c.path.ends_with("NotoSansCJK-Regular.ttc")).unwrap();
+            let bold = all.iter().find(|c| c.path.ends_with("NotoSansCJK-Bold.ttc")).unwrap();
+            assert_eq!(regular.face_index, 2);
+            assert_eq!(bold.face_index, 2);
+            assert_eq!(regular.role, FontRole::Regular);
+            assert_eq!(bold.role, FontRole::Bold);
+            assert_eq!(all.first().unwrap().face_index, 2);
+        }
+        #[cfg(windows)]
+        {
+            let regular = all.iter().find(|c| c.path.ends_with("msyh.ttc")).unwrap();
+            let bold = all.iter().find(|c| c.path.ends_with("msyhbd.ttc")).unwrap();
+            assert_eq!(regular.role, FontRole::Regular);
+            assert_eq!(bold.role, FontRole::Bold);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let regular = all.iter().find(|c| c.path.ends_with("PingFang.ttc") && c.role == FontRole::Regular).unwrap();
+            let bold = all.iter().find(|c| c.path.ends_with("PingFang.ttc") && c.role == FontRole::Bold).unwrap();
+            assert_eq!(regular.face_index, 2);
+            assert_eq!(bold.face_index, 8);
+        }
+        if let Some(font) = fonts::load_font_for_role(FontRole::Regular) {
+            assert!(font.bytes.len() > 1024);
+            assert!(!font.name.is_empty());
+        }
+    }
+
+    #[test]
+    fn install_system_font_registers_bold_family_and_body_sizes() {
+        let ctx = egui::Context::default();
+        let installed = install_system_font(&ctx);
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").exists() {
+            assert!(installed);
+            assert!(fonts::has_bold_face());
+        }
+        if fonts::has_bold_face() {
+            assert_eq!(fonts::bold_family(), FontFamily::Name(std::sync::Arc::from(fonts::BOLD_FAMILY_NAME)));
+        } else if !installed {
+            assert_eq!(fonts::bold_family(), FontFamily::Proportional);
+        }
+        apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
+        let style = ctx.style_of(ctx.theme());
+        assert_eq!(style.text_styles[&TextStyle::Body].size, fonts::BODY_SIZE);
+        assert_eq!(style.text_styles[&TextStyle::Button].size, fonts::BUTTON_SIZE);
+        assert_eq!(style.text_styles[&TextStyle::Heading].size, fonts::SECTION_TITLE_SIZE);
+        assert_eq!(style.text_styles[&TextStyle::Heading].family, fonts::bold_family());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label(egui::RichText::new("星轨").family(fonts::bold_family()).size(fonts::HERO_TITLE_SIZE));
+        });
+        out.textures_delta.clear();
     }
 }
