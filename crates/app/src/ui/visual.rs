@@ -337,6 +337,21 @@ fn analyze(primitives: &[ClippedPrimitive], screen: Rect) -> (GeometryStats, Vec
 }
 
 impl FrameCapture {
+    /// Prove a text shape is fully inside its own effective painter clip.
+    /// Merely intersecting the screen is insufficient for scrolled content.
+    pub fn has_unclipped_text(&self, needle: &str) -> bool {
+        self.shape_text_idx.iter().zip(&self.shape_clip_rects).any(|(idx, clip)| {
+            let Some((text, rect)) = idx.and_then(|i| self.text_entries.get(i)) else {
+                return false;
+            };
+            text.contains(needle)
+                && rect_finite(*rect)
+                && rect_finite(*clip)
+                && rect.is_positive()
+                && clip.intersect(self.screen).contains_rect(*rect)
+        })
+    }
+
     /// 实际 mesh 顶点/索引有限性、索引边界与有效视口裁剪断言。
     pub fn assert_geometry(&self) {
         assert!(

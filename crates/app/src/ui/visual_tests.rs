@@ -544,7 +544,8 @@ fn hidpi_scaling_preserves_finite_clipped_geometry() {
 #[test]
 fn download_wheel_scroll_reveals_import_without_visible_overflow() {
     let size = VIEWPORTS[0];
-    let pointer = Pos2::new(size[0] - 40.0, size[1] - 55.0);
+    // Place the pointer inside the scroll body, away from its edge/scrollbar.
+    let pointer = Pos2::new(size[0] - 80.0, 300.0);
     for long_names in [false, true] {
         let c = ctx();
         let label = format!("download-scroll-{}", if long_names { "long" } else { "short" });
@@ -554,14 +555,7 @@ fn download_wheel_scroll_reveals_import_without_visible_overflow() {
         assert_frame(&first, Page::Download);
         let initial_signature = first.mesh_signature();
         let import_is_visible = |frame: &FrameCapture| {
-            frame.text_entries.iter().any(|(text, r)| {
-                text.contains("整合包导入（ZIP 预览 / Modrinth .mrpack）")
-                    && r.is_positive()
-                    && r.top() >= 55.0
-                    && r.bottom() < frame.screen.bottom() - 4.0
-                    && r.left() >= frame.screen.left() - 2.0
-                    && r.right() <= frame.screen.right() + 2.0
-            })
+            frame.has_unclipped_text("整合包导入（ZIP 预览 / Modrinth .mrpack）")
         };
         assert!(!import_is_visible(&first), "{label}: 导入区应最初位于下方，保证滚动测试真实有意义");
         let mut revealed = false;
