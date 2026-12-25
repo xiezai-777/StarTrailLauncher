@@ -56,6 +56,11 @@ export function assertRelativeSafe(rel: string): string {
     if (ILLEGAL_CHARS.test(seg)) throw new PathSafetyError('路径包含非法字符');
     if (isReservedStem(seg)) throw new PathSafetyError('路径包含 Windows 保留设备名');
   }
+  // Node's win32.normalize prefixes ".\" for reserved-derived stems (e.g. "CON_")
+  // when no colon is present; reject those instead of returning a prefixed path.
+  if (path.win32.normalize(segments.join('\\')).startsWith('.\\')) {
+    throw new PathSafetyError('路径包含 Windows 保留设备名');
+  }
   const result = path.normalize(segments.join(path.sep));
   if (result === '..' || result.startsWith(`..${path.sep}`) || path.isAbsolute(result)) {
     throw new PathSafetyError('目标路径超出允许目录');
@@ -160,16 +165,31 @@ export function isSubpath(root: string, candidate: string): boolean {
   return isInside(path.resolve(root), path.resolve(candidate));
 }
 
+/** Ensure the result is one safe path segment on both POSIX and Win32 (including Node's reserved-name rewrites). */
+function isSafeSingleSegment(name: string): boolean {
+  if (!name || name.length > 160 || name === '.' || name === '..') return false;
+  if (CONTROL_CHARS.test(name) || ILLEGAL_CHARS.test(name)) return false;
+  if (name.includes('\\') || name.includes(':') || /^[. ]|[. ]$/.test(name)) return false;
+  if (isReservedStem(name)) return false;
+  // Win32 normalization prefixes ".\" for device-derived stems such as "CON_"
+  // or "PRN_" (Node compares the name minus its last character when no colon
+  // is present), which would break single-segment and idempotency guarantees.
+  return path.win32.normalize(name) === name;
+}
+
 export function sanitizeFileName(name: string): string {
   if (typeof name !== 'string') return 'file';
-  const base = path.basename(name.replace(/\\/g, '/'));
-  const cleaned = base
+  const base = path.win32.basename(name.replace(/\\/g, '/'));
+  let result = base
     .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_')
     .trim()
     .replace(/^\.+/, '')
-    .replace(/[. ]+$/, '_');
-  let result = cleaned.slice(0, 160) || 'file';
-  result = result.replace(/[. ]+$/, '_').trim() || 'file';
-  if (isReservedStem(result)) return `_${result.slice(0, 159)}`;
-  return result;
+    .replace(/[. ]+$/, '_')
+    .slice(0, 160)
+    .replace(/[. ]+$/, '_')
+    .trim() || 'file';
+  for (let attempt = 0; attempt < 4 && !isSafeSingleSegment(result); attempt++) {
+    result = `_${result.slice(0, 159)}`;
+  }
+  return isSafeSingleSegment(result) ? result : 'file';
 }

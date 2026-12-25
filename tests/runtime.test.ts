@@ -1148,9 +1148,21 @@ describe('版本感知复用、原子发布、并发与取消', () => {
 
   it('生产环境仅允许 Windows x64', async () => {
     const roots = freshRoots('host-guard');
-    await expect(ensureWindowsRuntime(roots, { major: 21 })).rejects.toThrow(/Windows x64/);
-    await expect(ensureWindowsRuntime(roots, { major: 21, platform: 'win32', architecture: 'arm64' }))
-      .rejects.toThrow(/Windows x64/);
+    const spy = vi.spyOn(axios, 'request');
+    try {
+      // On non-Windows hosts, omitting platform exercises the real process.platform
+      // guard; on actual Windows runners, inject a non-Windows platform so the guard
+      // rejects before any Adoptium metadata request (which would hit HTTP 403).
+      const hostRequest = process.platform === 'win32'
+        ? { major: 21, platform: 'linux' as NodeJS.Platform }
+        : { major: 21 };
+      await expect(ensureWindowsRuntime(roots, hostRequest)).rejects.toThrow(/Windows x64/);
+      await expect(ensureWindowsRuntime(roots, { major: 21, platform: 'win32', architecture: 'arm64' }))
+        .rejects.toThrow(/Windows x64/);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('取消元数据、下载、解压与校验阶段均抛出精确已取消并清理暂存，保留旧安装', async () => {

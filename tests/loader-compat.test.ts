@@ -6,6 +6,50 @@ import axios from 'axios';
 import { FABRIC_META } from '../src/shared/constants';
 
 const routed = vi.hoisted(() => ({ baseUrl: '' }));
+// Windows CreateProcess cannot execute "#!/usr/bin/env node" scripts, and
+// execFile/spawn cannot run .cmd/.bat without a shell. The Java fixtures below
+// are real Node scripts: on POSIX they execute directly via shebang; on Windows
+// this adapter runs the same script through process.execPath (no JRE download).
+const fakeJava = vi.hoisted(() => ({ scripts: new Set<string>() }));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const pathMod = await import('node:path');
+  const utilMod = await import('node:util');
+  const customSymbol = utilMod.promisify.custom;
+  const keyOf = (file: string) => {
+    const resolved = pathMod.default.resolve(file);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const redirect = (file: string, args: readonly string[]) => {
+    if (process.platform !== 'win32' || !fakeJava.scripts.has(keyOf(file))) {
+      return { file, args: [...args] };
+    }
+    return { file: process.execPath, args: [pathMod.default.resolve(file), ...args] };
+  };
+  const execFileMock = ((file: string, args: string[], options: unknown, callback?: unknown) => {
+    const r = redirect(file, args ?? []);
+    return callback
+      ? (actual.execFile as any)(r.file, r.args, options, callback)
+      : (actual.execFile as any)(r.file, r.args, options);
+  }) as typeof actual.execFile;
+  // java.ts uses promisify(execFile); preserve Node's custom promisified
+  // implementation so results keep both stdout and stderr.
+  Object.defineProperty(execFileMock, customSymbol, {
+    value: (file: string, args: readonly string[], options?: unknown) => {
+      const r = redirect(file, args ?? []);
+      return (actual.execFile as any)[customSymbol](r.file, r.args, options);
+    },
+  });
+  return {
+    ...actual,
+    execFile: execFileMock,
+    spawn: ((file: string, args: readonly string[], options?: unknown) => {
+      const r = redirect(file, args ?? []);
+      return (actual.spawn as any)(r.file, r.args, options);
+    }) as typeof actual.spawn,
+  };
+});
 
 vi.mock('../src/main/http', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/http')>();
@@ -55,31 +99,42 @@ function makeCtx() {
   return ctx;
 }
 
-function makeFakeJava(name: string, versionOutput: string): string {
+function makeFakeJava(name: string, versionOutput: string, targetPath?: string): string {
   fs.mkdirSync(TMP, { recursive: true });
-  const script = path.join(TMP, name);
-  fs.writeFileSync(script, `#!/bin/sh
-if [ "$1" = "-version" ]; then
-  printf '%s\\n' '${versionOutput.replace(/'/g, "'\\''")}' >&2
-  exit 0
-fi
-if [ "$1" = "-jar" ]; then
-  printf '%s\\n' "$*" >> "$FAKE_INSTALLER_LOG"
-  if [ ! -f "$4/launcher_profiles.json" ]; then
-    echo "missing launcher_profiles.json" >&2
-    exit 42
-  fi
-  id="$FAKE_INSTALLER_ID"
-  mc="$FAKE_INSTALLER_MC"
-  mkdir -p "$4/versions/$id"
-  cat > "$4/versions/$id/$id.json" <<EOF
-{"id":"$id","inheritsFrom":"$mc","mainClass":"$FAKE_INSTALLER_MAINCLASS","libraries":[]}
-EOF
-  exit \${FAKE_INSTALLER_EXIT:-0}
-fi
-exit 1
+  const script = targetPath ?? path.join(TMP, name);
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, `#!/usr/bin/env node
+'use strict';
+const args = process.argv.slice(2);
+if (args[0] === '-version') {
+  process.stderr.write(${JSON.stringify(`${versionOutput}\n`)});
+  process.exit(0);
+}
+if (args[0] === '-jar') {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  if (process.env.FAKE_INSTALLER_LOG) {
+    fs.appendFileSync(process.env.FAKE_INSTALLER_LOG, args.join(' ') + '\\n');
+  }
+  const dataDir = args[3];
+  if (!dataDir || !fs.existsSync(path.join(dataDir, 'launcher_profiles.json'))) {
+    process.stderr.write('missing launcher_profiles.json\\n');
+    process.exit(42);
+  }
+  const id = process.env.FAKE_INSTALLER_ID;
+  const mc = process.env.FAKE_INSTALLER_MC;
+  const versionDir = path.join(dataDir, 'versions', id);
+  fs.mkdirSync(versionDir, { recursive: true });
+  fs.writeFileSync(path.join(versionDir, id + '.json'), JSON.stringify({
+    id, inheritsFrom: mc, mainClass: process.env.FAKE_INSTALLER_MAINCLASS, libraries: [],
+  }));
+  process.exit(Number(process.env.FAKE_INSTALLER_EXIT || 0));
+}
+process.exit(1);
 `, 'utf8');
   fs.chmodSync(script, 0o755);
+  const resolved = path.resolve(script);
+  fakeJava.scripts.add(process.platform === 'win32' ? resolved.toLowerCase() : resolved);
   return script;
 }
 
@@ -158,8 +213,9 @@ describe('Java 发现、版本与 Windows 路径', () => {
     }
   });
 
-  it('真实执行 java -version 并通过 PATH/JAVA_HOME/manual 发现运行时', async () => {
-    const java = makeFakeJava('java21', 'openjdk version "21.0.5" 2024-10-15\nOpenJDK 64-Bit Server VM');
+  it('真实执行 java -version 并通过 PATH/JAVA_HOME/manual 发现运行时（Windows 使用 Node 进程适配器）', async () => {
+    const versionOutput = 'openjdk version "21.0.5" 2024-10-15\nOpenJDK 64-Bit Server VM';
+    const java = makeFakeJava('java21', versionOutput);
     const info = await inspectJava(java, 'manual');
     expect(info).toMatchObject({ major: 21, version: '21.0.5', architecture: 'x64', source: 'manual', valid: true });
     expect(info?.path).toBe(path.resolve(java));
@@ -167,17 +223,20 @@ describe('Java 发现、版本与 Windows 路径', () => {
     const oldJava = await detectJava(java);
     expect(oldJava.some((j) => j.major === 21 && j.source === 'manual')).toBe(true);
 
+    const isWin = process.platform === 'win32';
+    const exeName = isWin ? 'java.exe' : 'java';
     const binDir = path.join(TMP, 'path-bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    fs.copyFileSync(java, path.join(binDir, 'java'));
+    const pathJava = makeFakeJava('path-java', versionOutput, path.join(binDir, exeName));
+    const homeJava = makeFakeJava('home-java', versionOutput, path.join(binDir, 'bin', exeName));
     const previousPath = process.env.PATH;
     const previousHome = process.env.JAVA_HOME;
     try {
       process.env.PATH = `${binDir}${path.delimiter}${previousPath ?? ''}`;
-      process.env.JAVA_HOME = `"${binDir}"`;
-      expect(await findOnPath('java')).toBe(path.join(binDir, 'java'));
+      process.env.JAVA_HOME = `"${isWin ? binDir : path.join(binDir, 'bin')}"`;
+      expect((await findOnPath(exeName))?.toLowerCase()).toBe(pathJava.toLowerCase());
       const found = await detectJava();
-      expect(found.some((j) => j.major === 21 && j.path === path.join(binDir, 'java'))).toBe(true);
+      expect(found.some((j) => j.major === 21 && j.path.toLowerCase() === pathJava.toLowerCase())).toBe(true);
+      expect(found.some((j) => j.major === 21 && j.path.toLowerCase() === homeJava.toLowerCase())).toBe(true);
       const paths = found.map((j) => j.path);
       expect(new Set(paths.map((p) => p.toLowerCase())).size).toBe(paths.length);
     } finally {
@@ -245,8 +304,9 @@ describe('官方安装器调用 fixture 模拟（非真实 Forge/NeoForge 安装
   const envBackup: Record<string, string | undefined> = {};
 
   beforeAll(() => {
-    java21 = makeFakeJava('java21-installer', 'openjdk version "21.0.5" 2024-10-15\nOpenJDK 64-Bit Server VM');
-    java8x86 = makeFakeJava('java8-x86-installer', 'java version "1.8.0_392"\nJava HotSpot(TM) Client VM (32-Bit)');
+    const exeExt = process.platform === 'win32' ? '.exe' : '';
+    java21 = makeFakeJava(`java21-installer${exeExt}`, 'openjdk version "21.0.5" 2024-10-15\nOpenJDK 64-Bit Server VM');
+    java8x86 = makeFakeJava(`java8-x86-installer${exeExt}`, 'java version "1.8.0_392"\nJava HotSpot(TM) Client VM (32-Bit)');
     files.set('/neoforge-21.1.1-installer.jar', installerBody);
     files.set('/neoforge-21.1.1-installer.jar.sha1', Buffer.from(`${installerSha1}\n`));
     files.set('/forge-1.12.2-14.23.5.2859-installer.jar', installerBody);

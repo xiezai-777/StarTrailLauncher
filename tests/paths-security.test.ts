@@ -158,7 +158,24 @@ describe('sanitizeFileName 清洁与幂等性', () => {
       expect(clean.length).toBeLessThanOrEqual(160);
       expect(assertRelativeSafe(clean)).toBe(clean);
       expect(sanitizeFileName(clean)).toBe(clean);
+      // Validate the Win32 rules even when the test runs on POSIX, because a
+      // ".\\"-prefixed result would not be a single safe segment on Windows.
+      expect(path.win32.normalize(clean)).toBe(clean);
+      expect(path.win32.basename(clean)).toBe(clean);
     }
+  });
+
+  it('修复 Win32 对设备名派生段（CON_/PRN_）加 ".\\" 前缀导致的非幂等回归', () => {
+    // Node's win32.normalize("CON_") === ".\\CON_" (it checks the stem minus
+    // the final char when no colon is present), so "CON_" and "PRN_" are unsafe.
+    expect(sanitizeFileName('../CON.')).toBe('_CON_');
+    expect(sanitizeFileName('PRN.')).toBe('_PRN_');
+    expect(sanitizeFileName('..\\..\\NUL.jar')).toBe('_NUL.jar');
+    expect(sanitizeFileName('mod.jar:stream')).toBe('mod.jar_stream');
+    expect(sanitizeFileName('a\\b\\CON_')).toBe('_CON_');
+    expect(sanitizeFileName('CON_.txt')).toBe('CON_.txt');
+    expect(() => assertRelativeSafe('CON_')).toThrow(PathSafetyError);
+    expect(() => assertRelativeSafe('PRN_')).toThrow(PathSafetyError);
   });
 });
 

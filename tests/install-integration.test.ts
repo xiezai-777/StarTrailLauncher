@@ -272,11 +272,17 @@ describe('安装链路 fixture 集成测试', () => {
       .toBe(f.assetHash);
     expect(hits.get(`/objects/${f.assetHash.slice(0, 2)}/${f.assetHash}`)).toBe(1); // duplicate hash deduped
 
-    const ext = process.platform === 'win32' ? '.dll' : '.so';
+    const isWin = process.platform === 'win32';
+    const nativeFixture = isWin ? f.winNative : f.linuxNative;
+    const ext = isWin ? '.dll' : '.so';
+    const expectedNativeFile = isWin ? 'glfw.dll' : 'libglfw.so';
     const nativesDir = path.join(f.roots.natives, '1.20.1', 'lib');
-    expect(fs.readdirSync(nativesDir)).toContain(process.platform === 'win32' ? 'glfw.dll' : 'libglfw.so');
-    expect(sha1Buffer(fs.readFileSync(path.join(f.roots.temp, 'native-jars', path.basename(f.linuxNative.path)))))
-      .toBe(process.platform === 'win32' ? f.winNative.sha1 : f.linuxNative.sha1);
+    expect(fs.readdirSync(nativesDir)).toEqual([expectedNativeFile]);
+    expect(path.extname(expectedNativeFile)).toBe(ext);
+    expect(fs.readFileSync(path.join(nativesDir, expectedNativeFile), 'utf8'))
+      .toBe(isWin ? 'dll-payload' : 'so-payload');
+    expect(sha1Buffer(fs.readFileSync(path.join(f.roots.temp, 'native-jars', path.basename(nativeFixture.path)))))
+      .toBe(nativeFixture.sha1);
 
     const check = await verifyVersionFiles(f.roots, '1.20.1');
     expect(check.problems).toEqual([]);
