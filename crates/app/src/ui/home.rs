@@ -7,7 +7,10 @@ use super::theme;
 use super::widgets::{self, BannerLevel, MenuAction};
 use super::worker::{Payload, RequestKind};
 use super::StarTrailApp;
-use egui::{Align, CursorIcon, Layout, RichText, Sense, Ui, Vec2, vec2};
+use egui::{
+    Align, Align2, CornerRadius, CursorIcon, FontId, Id, Layout, Rect, RichText, Role,
+    Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+};
 use startrail_core::constants::PLACEHOLDER_MS_CLIENT_ID;
 use startrail_core::model::{
     AccountMode, InstalledVersion, Instance, InstanceDirSummary, LayoutDensity, LoaderType,
@@ -15,9 +18,9 @@ use startrail_core::model::{
 };
 use startrail_core::tasks::now_millis;
 
-/// 网格常量：由净宽推导等宽列，最后一行不放宽补齐。
-pub const GRID_GAP: f32 = 12.0;
-pub const GRID_MIN_CARD: f32 = 244.0;
+/// 网格常量：由净宽推导等宽列，最后一行不放宽补齐（800 宽 2 列、1160 宽 3 列、1600 宽 4 列）。
+pub const GRID_GAP: f32 = 14.0;
+pub const GRID_MIN_CARD: f32 = 256.0;
 pub const GRID_MAX_COLS: usize = 4;
 
 /// 纯函数布局求解：输入为已扣除 frame padding 的净宽，输出 (列数, 每列等宽)。
@@ -34,12 +37,20 @@ pub fn grid_layout(net_width: f32, gap: f32, min_card: f32, max_cols: usize) -> 
     (cols, width.max(0.0))
 }
 
-/// 卡片固定高度：单行规格、状态与选择/编辑/目录操作始终可见，不堆砌留白。
+/// 实例陈列卡片高度：顶部微景观封面 + 简洁标题、规格与状态，去除冗余底部按钮行。
 pub fn card_min_height(density: LayoutDensity) -> f32 {
     match density {
-        LayoutDensity::Compact => 160.0,
-        LayoutDensity::Comfortable => 168.0,
-        LayoutDensity::Spacious => 180.0,
+        LayoutDensity::Compact => 126.0,
+        LayoutDensity::Comfortable => 136.0,
+        LayoutDensity::Spacious => 148.0,
+    }
+}
+
+fn format_memory_short(memory_mb: u32) -> String {
+    if memory_mb >= 1024 && memory_mb % 1024 == 0 {
+        format!("{} GiB", memory_mb / 1024)
+    } else {
+        format!("{memory_mb} MiB")
     }
 }
 
@@ -310,22 +321,22 @@ impl StarTrailApp {
                     "",
                     false,
                     true,
-                    width.min(248.0),
+                    width.min(228.0),
                 ) {
                     self.dialogs.open_instance_editor(None);
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if icons::compact_button(ui, Icon::Versions, "浏览官方版本", &p, false, true) {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if icons::quiet_button(ui, Icon::Versions, "浏览官方版本", &p, true) {
                         self.page = super::Page::Versions;
                     }
-                    if icons::compact_button(ui, Icon::Download, "前往下载中心", &p, false, true) {
+                    if icons::quiet_button(ui, Icon::Download, "前往下载中心", &p, true) {
                         self.page = super::Page::Download;
                     }
                 });
                 if self.account.mode == AccountMode::Offline && self.account.active_offline.is_some() {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     widgets::faint(
                         ui,
                         &p,
@@ -349,7 +360,7 @@ impl StarTrailApp {
             }
         });
 
-        ui.add_space(20.0);
+        ui.add_space(22.0);
 
         let total_count = self.instances.len();
         widgets::section_plain(
@@ -359,11 +370,11 @@ impl StarTrailApp {
             &format!("我的实例 ({total_count})"),
             self,
             |app, ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if icons::button(ui, Icon::Plus, "新建实例", &p, true, true) {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if icons::compact_button(ui, Icon::Plus, "新建实例", &p, false, true) {
                     app.dialogs.open_instance_editor(None);
                 }
-                if icons::button(ui, Icon::Download, "下载中心", &p, false, true) {
+                if icons::quiet_button(ui, Icon::Download, "下载中心", &p, true) {
                     app.page = super::Page::Download;
                 }
             },
@@ -383,7 +394,7 @@ impl StarTrailApp {
                             app.home.instance_filter.clear();
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 }
 
                 let q = app.home.instance_filter.trim().to_ascii_lowercase();
@@ -421,13 +432,13 @@ impl StarTrailApp {
                             }
                         }
                     });
-                    ui.add_space(GRID_GAP * 0.55);
+                    ui.add_space(GRID_GAP * 0.72);
                 }
             },
         );
 
         if !self.tasks.is_empty() {
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             self.draw_task_panel(ctx, ui, true);
         }
     }
@@ -436,7 +447,7 @@ impl StarTrailApp {
         let width = hero_content_width(ui.available_width());
         ui.set_width(width);
         self.draw_hero_info(ui, inst, width);
-        ui.add_space(10.0);
+        ui.add_space(16.0);
         self.draw_hero_actions(ctx, ui, inst, width);
     }
 
@@ -444,26 +455,31 @@ impl StarTrailApp {
         let p = self.palette;
         ui.set_width(width);
         let custom_accent = theme::parse_hex_accent(&inst.accent);
+        let loader_tint = custom_accent.unwrap_or_else(|| icons::loader_color(inst.loader, &p));
+        let running = self.is_running(&inst.id);
 
+        // 克制规格眉标：直接矢量加载器图标 + 版本与内存，不额外套盒
         ui.horizontal(|ui| {
-            let (emblem_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-            icons::loader_emblem(ui.painter(), emblem_rect, inst.loader, custom_accent, &p);
-            ui.add_space(10.0);
-            let title_w = (width - 46.0).max(80.0);
-            ui.vertical(|ui| {
-                ui.set_width(title_w);
-                widgets::elided_label(ui, &p, &inst.name, 31.0, title_w);
-            });
+            ui.spacing_mut().item_spacing.x = 6.0;
+            icons::icon(ui, icons::loader_icon(inst.loader), 14.0, theme::readable_on(p.surface, loader_tint));
+            let spec = format!(
+                "Minecraft {} · {} · {}",
+                inst.version_id,
+                loader_label(inst.loader),
+                format_memory_short(inst.memory_mb),
+            );
+            let spec_budget = (width - if running { 76.0 } else { 22.0 }).max(60.0);
+            let shown_spec = widgets::elide_string(ui, &spec, FontId::proportional(theme::fonts::AUX_SIZE), spec_budget);
+            widgets::muted(ui, &p, shown_spec);
+            if running {
+                let (dot_r, _) = ui.allocate_exact_size(vec2(6.0, 12.0), Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 3.0, p.ok);
+                ui.label(RichText::new("运行中").size(theme::fonts::AUX_SIZE).color(p.ok));
+            }
         });
 
-        ui.add_space(2.0);
-        let spec = format!(
-            "Minecraft {} · {} · {} GiB",
-            inst.version_id,
-            loader_label(inst.loader),
-            inst.memory_mb / 1024
-        );
-        widgets::muted(ui, &p, spec);
+        ui.add_space(4.0);
+        widgets::elided_label(ui, &p, &inst.name, theme::fonts::HERO_TITLE_SIZE, width);
     }
 
     fn hero_action(&self, inst: &Instance) -> HeroAction {
@@ -509,7 +525,7 @@ impl StarTrailApp {
             "",
             step == HeroAction::Stop,
             enabled,
-            width.min(280.0),
+            width.min(236.0),
         ) {
             match step {
                 HeroAction::Stop => self.stop_instance(ctx, &inst.id),
@@ -523,7 +539,7 @@ impl StarTrailApp {
                 HeroAction::Launch => self.launch_instance(ctx, inst),
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(7.0);
         let hint = step.hint(
             self.account.mode,
             account_ready(
@@ -535,7 +551,7 @@ impl StarTrailApp {
             self.account.display_name(),
         );
         if step.needs_attention() {
-            ui.label(RichText::new(hint).size(12.5).color(p.warn));
+            ui.label(RichText::new(hint).size(theme::fonts::AUX_SIZE).color(p.warn));
         } else {
             widgets::muted(ui, &p, hint);
         }
@@ -552,20 +568,19 @@ impl StarTrailApp {
                 ),
             );
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
-        // 次要操作与主操作沿同一左侧竖线对齐
+        // 次要操作：直接无边框图标+文本动作与单一上下文溢出菜单，零嵌套边框按钮
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            if icons::compact_button(ui, Icon::Edit, "编辑实例", &p, false, true) {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            if icons::quiet_button(ui, Icon::Edit, "编辑实例", &p, true) {
                 self.dialogs.open_instance_editor(Some(inst));
             }
-            if icons::compact_button(
+            if icons::quiet_button(
                 ui,
                 Icon::Folder,
                 "打开目录",
                 &p,
-                false,
                 !self.busy(RequestKind::OpenLocal),
             ) {
                 self.open_instance_dir(ctx, &inst.id);
@@ -596,131 +611,223 @@ impl StarTrailApp {
         });
     }
 
+    /// 设计感实例陈列卡片：整卡可点/键盘可选、右键与单一「⋯」触发同一上下文菜单、
+    /// 顶部原创微景观封面与加载器纹章、底部零重复按钮行。
+    #[allow(deprecated)]
     fn draw_instance_card(&mut self, ctx: &egui::Context, ui: &mut Ui, inst: &Instance, width: f32, card_h: f32) {
         let p = self.palette;
         let selected = self.selected_instance.as_deref() == Some(inst.id.as_str());
         let running = self.is_running(&inst.id);
         let installed = instance_installed(&self.installed_versions, inst);
-        let inner_w = (width - 24.0).max(80.0);
         let custom_accent = theme::parse_hex_accent(&inst.accent);
+        let menu_salt = format!("inst-card-menu-{}", inst.id);
+        let menu_open = widgets::is_overflow_menu_open(ctx, &menu_salt);
 
-        widgets::card_frame(&p, selected).show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_min_height((card_h - 20.0).max(1.0));
+        let tile_rect = Rect::from_min_size(ui.cursor().min, vec2(width, card_h));
+        let tile_id = Id::new("startrail-inst-tile").with(&inst.id);
+        let tile_resp = ui.interact(tile_rect, tile_id, Sense::click());
+        let tile_hovered = tile_resp.hovered() || menu_open;
 
-            // 顶行：加载器徽标 + 省略实例名与单行普通参数 + 右上「⋯」菜单
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                let (emblem_rect, emblem_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                icons::loader_emblem(ui.painter(), emblem_rect, inst.loader, custom_accent, &p);
-                emblem_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        true,
-                        format!("选择实例 {}", inst.name),
-                    )
-                });
-                ui.painter().rect_stroke(
-                    emblem_rect,
-                    egui::CornerRadius::same(6),
-                    widgets::focus_stroke(&p, &emblem_resp),
-                    egui::StrokeKind::Outside,
-                );
-                if emblem_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    self.select_instance(ctx, &inst.id);
-                }
+        // 预先测量并截断文本，避免与 painter 借用冲突
+        let pad_x = 14.0_f32;
+        let text_w = (tile_rect.width() - pad_x * 2.0).max(40.0);
+        let title_font = FontId {
+            size: theme::fonts::CARD_TITLE_SIZE,
+            family: theme::fonts::bold_family_for(ctx),
+        };
+        let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_w);
+        let name_elided = shown_name != inst.name;
+        let spec = format!(
+            "{} · {} · {}",
+            inst.version_id,
+            loader_label(inst.loader),
+            format_memory_short(inst.memory_mb),
+        );
+        let spec_font = FontId::proportional(theme::fonts::AUX_SIZE);
+        let shown_spec = widgets::elide_string(ui, &spec, spec_font.clone(), text_w);
 
-                let menu_w = 29.0_f32;
-                let name_w = (inner_w - 30.0 - 7.0 - menu_w - 7.0).max(48.0);
-                ui.vertical(|ui| {
-                    ui.set_width(name_w);
-                    let name_resp = widgets::elided_label(ui, &p, &inst.name, 16.0, name_w);
-                    if name_resp.clicked() {
-                        self.select_instance(ctx, &inst.id);
-                    }
-                    let spec = format!(
-                        "{} · {} · {} MiB",
-                        inst.version_id,
-                        loader_label(inst.loader),
-                        inst.memory_mb
-                    );
-                    let shown_spec = widgets::elide_string(ui, &spec, egui::FontId::proportional(12.0), name_w);
-                    widgets::faint(ui, &p, shown_spec);
-                });
+        // 1) 整卡底层表面：以柔和色调抬升与细微印记区分选中态，告别粗重边框
+        let radius = CornerRadius::same(p.radius.clamp(6.0, 14.0) as u8);
+        let base_fill = if selected {
+            theme::blend(
+                if p.is_dark { p.surface_elevated } else { p.surface },
+                p.accent,
+                if p.is_dark { 0.09 } else { 0.05 },
+            )
+        } else if tile_hovered {
+            p.surface_elevated
+        } else {
+            p.surface
+        };
+        let border_stroke = if selected {
+            Stroke::new(1.0, theme::blend(p.border_subtle, p.accent, 0.52))
+        } else if p.is_dark {
+            Stroke::NONE
+        } else {
+            Stroke::new(0.8, p.border_subtle)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(tile_rect, radius, base_fill);
 
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let mut items = vec![
-                        MenuAction { id: "edit", icon: Icon::Edit, label: "编辑实例", danger: false, enabled: true },
-                        MenuAction { id: "clone", icon: Icon::CloneIcon, label: "克隆实例", danger: false, enabled: true },
-                        MenuAction { id: "dir", icon: Icon::Folder, label: "打开游戏目录", danger: false, enabled: !self.busy(RequestKind::OpenLocal) },
-                    ];
-                    if !installed {
-                        items.push(MenuAction {
-                            id: "install",
-                            icon: Icon::Download,
-                            label: "安装 MC / 加载器",
-                            danger: false,
-                            enabled: !self.busy(RequestKind::VersionInstall),
-                        });
-                    }
-                    items.push(MenuAction { id: "delete", icon: Icon::Trash, label: "删除实例", danger: true, enabled: true });
+        // 2) 顶部微景观封面带（含原创星轨与等轴测体素剪影 + 左侧加载器纹章）
+        let cover_h = (card_h * 0.36).clamp(44.0, 54.0);
+        let cover_rect = Rect::from_min_size(tile_rect.min, vec2(tile_rect.width(), cover_h));
+        art::draw_instance_motif(painter, cover_rect, &inst.id, inst.loader, custom_accent, selected, &p);
 
-                    if let Some(action) = widgets::overflow_menu_accessible(
-                        ui,
-                        &p,
-                        &format!("inst-card-menu-{}", inst.id),
-                        "",
-                        &format!("{} 更多操作", inst.name),
-                        &items,
-                    ) {
-                        match action {
-                            "edit" => {
-                                self.select_instance(ctx, &inst.id);
-                                self.dialogs.open_instance_editor(Some(inst));
-                            }
-                            "clone" => self.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
-                            "dir" => self.open_instance_dir(ctx, &inst.id),
-                            "install" => self.install_for_instance(ctx, inst),
-                            "delete" => self.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone()),
-                            _ => {}
-                        }
-                    }
-                });
-            });
+        let emblem_r = Rect::from_min_size(
+            pos2(cover_rect.left() + 14.0, cover_rect.center().y - 13.0),
+            vec2(26.0, 26.0),
+        );
+        let loader_tint = custom_accent.unwrap_or_else(|| icons::loader_color(inst.loader, &p));
+        let emblem_bg = theme::blend(p.surface, loader_tint, if p.is_dark { 0.22 } else { 0.14 });
+        painter.rect_filled(emblem_r, CornerRadius::same(7), emblem_bg);
+        icons::paint(
+            painter,
+            emblem_r.shrink(5.5),
+            icons::loader_icon(inst.loader),
+            theme::readable_on(emblem_bg, loader_tint),
+        );
 
-            if running || !installed {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if running {
-                        widgets::badge(ui, &p, "运行中", Some(p.ok));
-                    } else {
-                        widgets::badge(ui, &p, "未安装", Some(p.warn));
-                    }
-                });
+        // 选中轻标记：封面右上角小圆点 + “当前”字标（留出右侧菜单按钮位）
+        let menu_w = 28.0_f32;
+        if selected {
+            let mark_right = cover_rect.right() - 10.0 - menu_w - 6.0;
+            let mark_font = FontId {
+                size: 11.0,
+                family: theme::fonts::bold_family_for(ctx),
+            };
+            let mark_col = theme::readable_on(
+                theme::blend(p.surface_alt, loader_tint, if p.is_dark { 0.16 } else { 0.12 }),
+                p.accent,
+            );
+            painter.text(
+                pos2(mark_right, cover_rect.center().y),
+                Align2::RIGHT_CENTER,
+                "当前",
+                mark_font,
+                mark_col,
+            );
+            let dot_x = mark_right - 26.0;
+            if dot_x > emblem_r.right() + 8.0 {
+                painter.circle_filled(pos2(dot_x, cover_rect.center().y), 2.8, mark_col);
             }
+        }
 
-            ui.add_space(6.0);
-            widgets::hairline(ui, &p);
-            ui.add_space(4.0);
+        if border_stroke != Stroke::NONE {
+            painter.rect_stroke(tile_rect, radius, border_stroke, StrokeKind::Inside);
+        }
+        painter.rect_stroke(
+            tile_rect.expand(1.5),
+            radius,
+            widgets::focus_stroke(&p, &tile_resp),
+            StrokeKind::Outside,
+        );
 
-            // 底行：仅负责选中与辅助编辑；启动/停止统一由顶部主操作触发
-            ui.horizontal(|ui| {
-                let select_text = if selected { "当前选中" } else { "选中" };
-                if icons::compact_button(ui, Icon::Check, select_text, &p, selected, true) {
-                    self.select_instance(ctx, &inst.id);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icons::compact_button(ui, Icon::Edit, "配置", &p, false, true) {
-                        self.select_instance(ctx, &inst.id);
-                        self.dialogs.open_instance_editor(Some(inst));
-                    }
-                    if icons::compact_button(ui, Icon::Folder, "目录", &p, false, !self.busy(RequestKind::OpenLocal)) {
-                        self.select_instance(ctx, &inst.id);
-                        self.open_instance_dir(ctx, &inst.id);
-                    }
-                });
-            });
+        // 3) 卡片正文区：克制标题 + 单行精炼规格 + 无框轻状态指示
+        let title_y = cover_rect.bottom() + 19.0;
+        painter.text(
+            pos2(tile_rect.left() + pad_x, title_y),
+            Align2::LEFT_CENTER,
+            &shown_name,
+            title_font,
+            p.text,
+        );
+
+        let spec_y = title_y + 21.0;
+        painter.text(
+            pos2(tile_rect.left() + pad_x, spec_y),
+            Align2::LEFT_CENTER,
+            &shown_spec,
+            spec_font,
+            p.muted,
+        );
+
+        let (status_label, status_dot, status_fg) = if running {
+            ("运行中", p.ok, p.ok)
+        } else if !installed {
+            ("未安装", p.warn, p.muted)
+        } else {
+            ("已就绪", p.faint, p.faint)
+        };
+        let status_y = (tile_rect.bottom() - 15.0).max(spec_y + 18.0);
+        let dot_c = pos2(tile_rect.left() + pad_x + 3.0, status_y);
+        painter.circle_filled(dot_c, 2.6, status_dot);
+        painter.text(
+            pos2(dot_c.x + 7.5, status_y),
+            Align2::LEFT_CENTER,
+            status_label,
+            FontId::proportional(11.5),
+            status_fg,
+        );
+
+        // 4) 整卡点击选中与右键上下文菜单；无障碍标签始终包含完整实例名
+        tile_resp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, true, format!("选择实例 {}", inst.name))
         });
+        let tile_resp = tile_resp.on_hover_cursor(CursorIcon::PointingHand);
+        if tile_resp.clicked() {
+            self.select_instance(ctx, &inst.id);
+        }
+        if tile_resp.secondary_clicked() {
+            self.select_instance(ctx, &inst.id);
+            widgets::open_overflow_menu(ctx, &menu_salt);
+        }
+        if name_elided {
+            let _ = tile_resp.on_hover_text(inst.name.clone());
+        }
+
+        // 5) 唯一溢出菜单触发器（位于卡片右上角，始终支持键盘 Tab / 点击，无冗余操作按钮）
+        let menu_rect = Rect::from_min_size(
+            pos2(cover_rect.right() - 8.0 - menu_w, cover_rect.center().y - 14.0),
+            vec2(menu_w, 28.0),
+        );
+        let mut items = vec![
+            MenuAction { id: "edit", icon: Icon::Edit, label: "编辑实例", danger: false, enabled: true },
+            MenuAction { id: "dir", icon: Icon::Folder, label: "打开游戏目录", danger: false, enabled: !self.busy(RequestKind::OpenLocal) },
+            MenuAction { id: "clone", icon: Icon::CloneIcon, label: "克隆实例", danger: false, enabled: true },
+        ];
+        if !installed {
+            items.push(MenuAction {
+                id: "install",
+                icon: Icon::Download,
+                label: "安装 MC / 加载器",
+                danger: false,
+                enabled: !self.busy(RequestKind::VersionInstall),
+            });
+        }
+        items.push(MenuAction { id: "delete", icon: Icon::Trash, label: "删除实例", danger: true, enabled: true });
+
+        let mut menu_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(menu_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        if let Some(action) = widgets::overflow_menu_accessible(
+            &mut menu_ui,
+            &p,
+            &menu_salt,
+            "",
+            &format!("{} 更多操作", inst.name),
+            &items,
+        ) {
+            match action {
+                "edit" => {
+                    self.select_instance(ctx, &inst.id);
+                    self.dialogs.open_instance_editor(Some(inst));
+                }
+                "clone" => self.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
+                "dir" => {
+                    self.select_instance(ctx, &inst.id);
+                    self.open_instance_dir(ctx, &inst.id);
+                }
+                "install" => {
+                    self.select_instance(ctx, &inst.id);
+                    self.install_for_instance(ctx, inst);
+                }
+                "delete" => self.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone()),
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn select_instance(&mut self, ctx: &egui::Context, id: &str) {
@@ -1139,12 +1246,14 @@ mod tests {
                 }
                 assert!(!texts.iter().any(|t| t == "启动" || t == "停止"),
                     "{density:?} col {col_w}: cards must not duplicate launch action");
-                assert!(texts.iter().any(|t| t == "配置"), "{density:?} col {col_w}: missing Config action");
-                assert!(texts.iter().any(|t| t == "目录"), "{density:?} col {col_w}: missing Dir action");
-                assert!(texts.iter().any(|t| t == "选中" || t == "当前选中"),
-                    "{density:?} col {col_w}: missing selection action");
+                assert!(!texts.iter().any(|t| matches!(t.as_str(), "配置" | "目录" | "选中" | "当前选中")),
+                    "{density:?} col {col_w}: cards must not render duplicate bottom action buttons ({texts:?})");
                 assert!(texts.iter().any(|t| t.contains("超长实例名称")),
-                    "{density:?} col {col_w}: missing instance name");
+                    "{density:?} col {col_w}: missing elided instance name");
+                assert!(texts.iter().any(|t| t.contains("1.21.4")),
+                    "{density:?} col {col_w}: missing concise version spec");
+                assert!(texts.iter().any(|t| t == "未安装"),
+                    "{density:?} col {col_w}: missing truthful install status");
             }
         }
         std::fs::remove_dir_all(&root).unwrap();
@@ -1173,8 +1282,9 @@ mod tests {
         let col_w = 260.0_f32;
         let card_h = card_min_height(LayoutDensity::Comfortable);
         let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(col_w, card_h));
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(col_w + 40.0, card_h + 40.0));
-        let center = pos2(20.0 + col_w - 12.0 - 14.5, 20.0 + 10.0 + 13.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(col_w + 180.0, card_h + 220.0));
+        let cover_h = (card_h * 0.36).clamp(44.0, 54.0);
+        let center = pos2(20.0 + col_w - 8.0 - 14.0, 20.0 + cover_h * 0.5);
 
         for inst in [&alpha, &beta] {
             let mut draw = |ui: &mut Ui| {
@@ -1186,7 +1296,6 @@ mod tests {
             let mut input = RawInput {
                 screen_rect: Some(screen),
                 focused: true,
-                time: Some(0.0),
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input.clone(), &mut draw);
@@ -1206,14 +1315,154 @@ mod tests {
                 pressed: false,
                 modifiers: Default::default(),
             });
-            let mut out = ctx.run_ui(input, &mut draw);
+            let mut out = ctx.run_ui(input.clone(), &mut draw);
             out.textures_delta.clear();
             let expected = format!("{} 更多操作", inst.name);
             assert!(out.platform_output.events.iter().any(|e| matches!(
                 e,
                 egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some(expected.as_str())
             )), "卡片菜单按钮应暴露含实例名的无障碍标签：{expected}");
+
+            // 下一帧由 egui::Area 完成尺寸计算，再下一帧稳定渲染出编辑/目录/克隆/删除动作
+            input.events.clear();
+            let mut out = ctx.run_ui(input.clone(), &mut draw);
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(input, &mut draw);
+            out.textures_delta.clear();
+            let menu_texts: Vec<String> = out.shapes.iter().filter_map(|cs| match &cs.shape {
+                Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            for action_label in ["编辑实例", "打开游戏目录", "克隆实例", "删除实例"] {
+                assert!(menu_texts.iter().any(|t| t == action_label),
+                    "展开的上下文菜单缺少动作 {action_label}: {menu_texts:?}");
+            }
+            // 按 Esc 关闭以准备下一例
+            let esc = RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(esc, &mut draw);
+            out.textures_delta.clear();
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn instance_tile_supports_whole_tile_selection_right_click_and_keyboard_menu() {
+        let root = std::env::temp_dir().join(format!("startrail-home-tile-ux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        let alpha = store.create_instance(InstanceCreate {
+            name: "Alpha".into(),
+            version_id: "1.21.4".into(),
+            ..Default::default()
+        }).unwrap();
+        let beta = store.create_instance(InstanceCreate {
+            name: "Beta".into(),
+            version_id: "1.20.1".into(),
+            ..Default::default()
+        }).unwrap();
+        let ctx = egui::Context::default();
+        theme::install_system_font(&ctx);
+        theme::apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
+        let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
+        app.instances = vec![alpha.clone(), beta.clone()];
+        app.selected_instance = Some(alpha.id.clone());
+
+        let col_w = 260.0_f32;
+        let card_h = card_min_height(LayoutDensity::Comfortable);
+        let rect_a = Rect::from_min_size(pos2(20.0, 20.0), vec2(col_w, card_h));
+        let rect_b = Rect::from_min_size(pos2(300.0, 20.0), vec2(col_w, card_h));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 420.0));
+
+        let draw_both = |app: &mut StarTrailApp, ui: &mut Ui| {
+            let mut ca = ui.new_child(egui::UiBuilder::new().max_rect(rect_a).layout(Layout::top_down(Align::LEFT)));
+            app.draw_instance_card(&ctx, &mut ca, &alpha, col_w, card_h);
+            let mut cb = ui.new_child(egui::UiBuilder::new().max_rect(rect_b).layout(Layout::top_down(Align::LEFT)));
+            app.draw_instance_card(&ctx, &mut cb, &beta, col_w, card_h);
+        };
+
+        // 1) 左键点击 Beta 卡片主体任意位置 -> 选中 Beta
+        let body_b = pos2(rect_b.left() + 80.0, rect_b.bottom() - 32.0);
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| draw_both(&mut app, ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events: vec![egui::Event::PointerMoved(body_b)],
+            ..Default::default()
+        }, |ui| draw_both(&mut app, ui));
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(body_b),
+                egui::Event::PointerButton { pos: body_b, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: body_b, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        }, |ui| draw_both(&mut app, ui));
+        out.textures_delta.clear();
+        assert_eq!(app.selected_instance.as_deref(), Some(beta.id.as_str()), "点击整张卡片应选中 Beta");
+
+        // 2) 右键点击 Alpha 卡片主体 -> 选中 Alpha 并展开同一上下文菜单
+        let body_a = pos2(rect_a.left() + 80.0, rect_a.bottom() - 32.0);
+        let mut out = ctx.run_ui(RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(body_a),
+                egui::Event::PointerButton { pos: body_a, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerButton { pos: body_a, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        }, |ui| draw_both(&mut app, ui));
+        out.textures_delta.clear();
+        assert_eq!(app.selected_instance.as_deref(), Some(alpha.id.as_str()), "右键卡片应同步选中 Alpha");
+        assert!(widgets::is_overflow_menu_open(&ctx, &format!("inst-card-menu-{}", alpha.id)), "右键卡片应打开上下文菜单");
+
+        // 3) Esc 关闭菜单后，通过键盘 Tab + Enter 触发菜单按钮并进入「编辑实例」
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, events: vec![key(egui::Key::Escape)], ..Default::default() }, |ui| draw_both(&mut app, ui));
+        out.textures_delta.clear();
+        assert!(!widgets::is_overflow_menu_open(&ctx, &format!("inst-card-menu-{}", alpha.id)));
+
+        // 清空焦点后 Tab 至 Alpha 卡片 -> Tab 至 Alpha 更多操作按钮 -> Enter 打开 -> Enter 触发编辑实例
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+        let mut opened_editor = false;
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, events: vec![key(egui::Key::Tab)], ..Default::default() }, |ui| draw_both(&mut app, ui));
+            out.textures_delta.clear();
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, events: vec![key(egui::Key::Enter)], ..Default::default() }, |ui| draw_both(&mut app, ui));
+            out.textures_delta.clear();
+            if widgets::is_overflow_menu_open(&ctx, &format!("inst-card-menu-{}", alpha.id))
+                || widgets::is_overflow_menu_open(&ctx, &format!("inst-card-menu-{}", beta.id))
+            {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| draw_both(&mut app, ui));
+                out.textures_delta.clear();
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, events: vec![key(egui::Key::Enter)], ..Default::default() }, |ui| draw_both(&mut app, ui));
+                out.textures_delta.clear();
+                opened_editor = app.dialogs.instance_editor.is_some();
+                break;
+            }
+        }
+        assert!(opened_editor, "键盘 Tab + Enter 应能打开卡片上下文菜单并激活编辑实例弹窗");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

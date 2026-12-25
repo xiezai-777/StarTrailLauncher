@@ -155,22 +155,22 @@ impl G {
     }
 }
 
-/// 原创「星轨 StarTrail」双弧四芒星徽标：外主轨 + 内伴轨 + 起点星尘 + 领航四芒星。
+/// 原创「星轨 StarTrail」双弧四芒星徽标：克制利落的外主轨 + 纤细内伴轨 + 起点星尘 + 领航四芒星。
 fn brand(g: &G) {
-    let cx = 0.48_f32;
+    let cx = 0.50_f32;
     let cy = 0.52_f32;
-    let r_outer = 0.35_f32;
-    let a0 = -0.58_f32;
-    let a1 = 3.74_f32;
-    g.arc((cx, cy), r_outer, a0, a1, 30, g.sw * 1.15);
-    let inner = g.with_color(g.color.gamma_multiply(0.55));
-    inner.arc((cx, cy), 0.21, 0.35, 3.15, 20, (g.sw * 0.85).max(1.0));
-    // 轨迹起点星点
-    g.circle_fill((cx + r_outer * a0.cos(), cy + r_outer * a0.sin()), 0.055, g.color);
+    let r_outer = 0.36_f32;
+    let a0 = -0.46_f32;
+    let a1 = 3.56_f32;
+    g.arc((cx, cy), r_outer, a0, a1, 32, g.sw * 1.1);
+    let inner = g.with_color(g.color.gamma_multiply(0.48));
+    inner.arc((cx, cy), 0.22, 0.42, 3.05, 22, (g.sw * 0.78).max(1.0));
+    // 轨迹起点微星
+    g.circle_fill((cx + r_outer * a0.cos(), cy + r_outer * a0.sin()), 0.048, g.color.gamma_multiply(0.85));
     // 弧末端领航四芒星
     let sx = cx + r_outer * a1.cos();
     let sy = cy + r_outer * a1.sin();
-    g.star((sx, sy), 0.18, 0.048, 4, -std::f32::consts::FRAC_PI_4, g.color);
+    g.star((sx, sy), 0.175, 0.042, 4, -std::f32::consts::FRAC_PI_4, g.color);
 }
 
 /// 绘制一枚弯月：两条圆弧围成的条带网格。
@@ -467,7 +467,7 @@ pub fn loader_color(loader: LoaderType, p: &Palette) -> Color32 {
     }
 }
 
-/// 绘制实例/版本的加载器身份图形徽章（圆角底卡 + 柔和色晕 + 专属几何纹章）。
+/// 绘制实例/版本的加载器身份图形徽章（无外框柔和色调底卡 + 专属几何纹章）。
 pub fn loader_emblem(
     painter: &Painter,
     rect: Rect,
@@ -479,13 +479,11 @@ pub fn loader_emblem(
         return;
     }
     let tint = custom_accent.unwrap_or_else(|| loader_color(loader, p));
-    let bg = theme::blend(p.surface_alt, tint, if p.is_dark { 0.22 } else { 0.15 });
-    let border = theme::blend(p.border, tint, if p.is_dark { 0.55 } else { 0.45 });
+    let bg = theme::blend(p.surface_alt, tint, if p.is_dark { 0.16 } else { 0.11 });
     let fg = theme::readable_on(bg, tint);
-    let r = CornerRadius::same((p.radius.clamp(4.0, 12.0) * 0.85).round() as u8);
+    let r = CornerRadius::same((p.radius.clamp(4.0, 12.0) * 0.8).round() as u8);
     painter.rect_filled(rect, r, bg);
-    painter.rect_stroke(rect, r, Stroke::new(1.1, border), StrokeKind::Inside);
-    paint(painter, rect.shrink(rect.width().min(rect.height()) * 0.21), loader_icon(loader), fg);
+    paint(painter, rect.shrink(rect.width().min(rect.height()) * 0.22), loader_icon(loader), fg);
 }
 
 /// Allocates `size` x `size` and paints the icon; returns the Response.
@@ -493,6 +491,77 @@ pub fn icon(ui: &mut Ui, kind: Icon, size: f32, color: Color32) -> egui::Respons
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     paint(ui.painter(), rect, kind, color);
     resp
+}
+
+/// 无边框轻量化直接操作（图标 + 文字）：静默态零框线，悬停显露克制色调底板，键盘聚焦绘制清晰焦点环。
+pub fn quiet_button(
+    ui: &mut Ui,
+    kind: Icon,
+    label: &str,
+    p: &Palette,
+    enabled: bool,
+) -> bool {
+    let icon_size = 14.0_f32;
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
+    let pad = vec2(if label.is_empty() { 6.0 } else { 8.0 }, 5.0);
+    let font_id = egui::FontId::proportional(theme::fonts::BUTTON_SIZE - 0.5);
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x)
+    };
+    let size = Vec2::new(
+        (icon_size + gap + text_w + 2.0 * pad.x).ceil(),
+        (icon_size.max(font_id.size) + 2.0 * pad.y).max(28.0).ceil(),
+    );
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let accessible = if label.is_empty() { format!("{kind:?}") } else { label.to_owned() };
+
+    let fill = if !enabled {
+        Color32::TRANSPARENT
+    } else if resp.hovered() {
+        p.surface_alt
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        p.faint
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    let radius = CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(rect.expand(1.0), radius, Stroke::new(1.6, p.accent), StrokeKind::Outside);
+    }
+
+    let ir = Rect::from_min_size(
+        pos2(rect.left() + pad.x, rect.center().y - icon_size * 0.5),
+        vec2(icon_size, icon_size),
+    );
+    paint(painter, ir, kind, fg);
+    if !label.is_empty() {
+        painter.text(
+            pos2(ir.right() + gap, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font_id,
+            fg,
+        );
+    }
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible.clone()));
+    enabled && resp.clicked()
 }
 
 /// Icon + optional text button. `primary` uses p.accent fill + p.accent_text text/icon.
@@ -505,7 +574,7 @@ pub fn button(
     primary: bool,
     enabled: bool,
 ) -> bool {
-    button_sized(ui, kind, label, p, primary, enabled, 15.0, None)
+    button_sized(ui, kind, label, p, primary, enabled, 14.5, None)
 }
 
 /// 窄列内的紧凑图标按钮：保持完整文本与可访问标签，同时减少内边距避免溢出。
@@ -517,7 +586,7 @@ pub fn compact_button(
     primary: bool,
     enabled: bool,
 ) -> bool {
-    button_sized(ui, kind, label, p, primary, enabled, 14.0, Some(vec2(7.0, 4.0)))
+    button_sized(ui, kind, label, p, primary, enabled, 13.5, Some(vec2(8.0, 5.0)))
 }
 
 fn button_sized(
@@ -534,8 +603,12 @@ fn button_sized(
     let pad = compact_pad.unwrap_or_else(|| ui.style().spacing.button_padding);
     let base_font = TextStyle::Button.resolve(ui.style());
     let font_id = egui::FontId {
-        size: if compact_pad.is_some() { base_font.size * 0.92 } else { base_font.size },
-        ..base_font
+        size: if compact_pad.is_some() { base_font.size * 0.94 } else { base_font.size },
+        family: if primary {
+            theme::fonts::bold_family_for(ui.ctx())
+        } else {
+            base_font.family
+        },
     };
     let text_w = if label.is_empty() {
         0.0
@@ -555,30 +628,33 @@ fn button_sized(
     } else if primary {
         if resp.hovered() { p.accent_hover } else { p.accent }
     } else if resp.hovered() {
-        p.accent_soft
+        p.surface_elevated
     } else {
         p.surface_alt
     };
-    let stroke = if !enabled {
-        p.border_subtle
-    } else if primary || resp.hovered() {
-        p.accent
+    let stroke = if !enabled || primary || p.is_dark {
+        Stroke::NONE
+    } else if resp.hovered() {
+        Stroke::new(0.8, p.border)
     } else {
-        p.border
+        Stroke::new(0.8, p.border_subtle)
     };
     let fg = if !enabled {
         p.faint
     } else if primary {
         p.accent_text
-    } else if resp.hovered() {
-        p.accent_soft_text
     } else {
         p.text
     };
-    let radius = CornerRadius::same((p.radius - 2.0).clamp(2.0, 14.0) as u8);
+    let radius = CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8);
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(rect.expand(1.5), radius, Stroke::new(1.6, p.accent), StrokeKind::Outside);
+    }
 
     let ir = Rect::from_min_size(
         pos2(rect.left() + pad.x, rect.center().y - icon_size * 0.5),
@@ -721,5 +797,39 @@ mod tests {
         assert_eq!(clicks.len(), 1, "one allocation must produce exactly one click event");
         assert!(clicks.iter().any(|e| matches!(e, egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some("启动游戏"))),
             "button must expose accessible text");
+    }
+
+    #[test]
+    fn quiet_button_has_accessible_label_and_click_target() {
+        let ctx = test_ctx();
+        let p = theme::for_mode(ThemeMode::Light);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 120.0));
+        let center = pos2(36.0, 16.0);
+        let mut input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        input.events.push(egui::Event::PointerMoved(center));
+        let mut warmup = ctx.run_ui(input.clone(), |ui| { quiet_button(ui, Icon::Edit, "编辑实例", &p, true); });
+        warmup.textures_delta.clear();
+        input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        input.events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        });
+        let mut clicked = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            clicked = quiet_button(ui, Icon::Edit, "编辑实例", &p, true);
+        });
+        out.textures_delta.clear();
+        assert!(clicked);
+        assert!(out.platform_output.events.iter().any(|e| matches!(
+            e,
+            egui::output::OutputEvent::Clicked(info) if info.label.as_deref() == Some("编辑实例")
+        )));
     }
 }

@@ -1,18 +1,19 @@
-//! 原创程序化「星轨 StarTrail」视觉艺术引擎：
-//! - 三段式大气天空渐变网格 + 星云/极光羽化光带
-//! - 可一眼辨识的双层发光同心星轨弧 + 领航四芒星彗头 + 星座连线
-//! - 主题差异化天体（行星环/新月/星盘/紫月）与等轴测三面光影体素浮岛/晶体方碑
-//! - 分层低多边形光影群山与地平线薄雾 + 迷你预设预览渲染
+//! 原创程序化「星轨 StarTrail」建筑感视觉艺术引擎：
+//! - 克制大气天空过渡 + 刻意留白的星野
+//! - 3–4 道利落同心星轨弧 + 领航四芒星 + 极简天体剪影
+//! - 阶梯式体素地平线与等轴测三面建筑体素景观（四套预设独立建筑轮廓）
+//! - 实例陈列库封面微景观与设置页迷你预设预览
 //! 全部几何由确定性 PRNG 生成，所有圆弧与连线经 Liang-Barsky 严格裁剪并拆分去重，
 //! 保证 egui painter / tessellator 仅收到有限、非退化、严格位于目标矩形内的顶点。
 
-use crate::ui::theme::Palette;
+use crate::ui::icons;
+use crate::ui::theme::{self, Palette};
 use egui::epaint::PathShape;
 use egui::{
     Align, Color32, CornerRadius, Layout, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, pos2, vec2,
 };
-use startrail_core::model::{AppearancePreset, AppearanceSettings, MotionPreference};
+use startrail_core::model::{AppearancePreset, AppearanceSettings, LoaderType, MotionPreference};
 use std::sync::Arc;
 
 trait ToF32 {
@@ -262,85 +263,21 @@ fn grid_mesh(rect: Rect, cols: usize, rows: usize, color_at: impl Fn(f32, f32) -
     Shape::Mesh(Arc::new(mesh))
 }
 
-/// 三段式渐变天空 + 天极径向微光。
+/// 克制大气天空渐变，仅向天极方向给出极轻的空气透视过渡。
 fn sky_mesh(rect: Rect, p: &Palette, pole_uv: (f32, f32), look: impl Fn(Color32) -> Color32) -> Shape {
-    grid_mesh(rect, 8, 8, |tx, ty| {
-        let base = if ty < 0.52 {
-            mix(p.sky_top, p.sky_mid, ty / 0.52)
+    grid_mesh(rect, 8, 6, |tx, ty| {
+        let base = if ty < 0.56 {
+            mix(p.sky_top, p.sky_mid, ty / 0.56)
         } else {
-            mix(p.sky_mid, p.sky_bottom, (ty - 0.52) / 0.48)
+            mix(p.sky_mid, p.sky_bottom, (ty - 0.56) / 0.44)
         };
-        let dx = (tx - pole_uv.0) * 1.15;
-        let dy = (ty - pole_uv.1) * 1.35;
+        let dx = (tx - pole_uv.0) * 1.1;
+        let dy = (ty - pole_uv.1) * 1.3;
         let dist = (dx * dx + dy * dy).sqrt();
-        let glow = (1.0 - dist * 1.35).clamp(0.0, 1.0).powf(1.8);
-        let lit = mix(base, p.nebula, glow * if p.is_dark { 0.24 } else { 0.14 });
+        let lift = (1.0 - dist * 1.25).clamp(0.0, 1.0).powf(2.0);
+        let lit = mix(base, p.nebula, lift * if p.is_dark { 0.11 } else { 0.06 });
         look(lit)
     })
-}
-
-/// 羽化星云/极光光带：上下边界与两端 alpha 平滑归零，呈柔美银河/极光层。
-fn nebula_ribbon_mesh(
-    rect: Rect,
-    _p: &Palette,
-    time: f32,
-    y_start: f32,
-    y_end: f32,
-    half_thickness: f32,
-    wave_amp: f32,
-    alpha_peak: f32,
-    tint: Color32,
-    look: impl Fn(Color32) -> Color32,
-) -> Shape {
-    let steps = 20_usize;
-    let mut mesh = Mesh::default();
-    let base_col = look(tint);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let x = rect.left() + rect.width() * t;
-        let wave = (t * std::f32::consts::TAU * 1.15 + time * 0.12).sin() * wave_amp * rect.height();
-        let cy = rect.top() + rect.height() * (y_start + (y_end - y_start) * t) + wave;
-        let env = (t * std::f32::consts::PI).sin().max(0.0).powf(0.85);
-        let thick = rect.height() * half_thickness * (0.65 + 0.35 * env);
-        let y_top = (cy - thick).clamp(rect.top(), rect.bottom());
-        let y_mid = cy.clamp(rect.top(), rect.bottom());
-        let y_bot = (cy + thick).clamp(rect.top(), rect.bottom());
-        let zero = Color32::TRANSPARENT;
-        let core = with_alpha(base_col, alpha_peak * env);
-        mesh.colored_vertex(pos2(x, y_top), zero);
-        mesh.colored_vertex(pos2(x, y_mid), core);
-        mesh.colored_vertex(pos2(x, y_bot), zero);
-    }
-    for i in 0..steps {
-        let k = (i * 3) as u32;
-        // 上半羽化带
-        mesh.add_triangle(k, k + 3, k + 1);
-        mesh.add_triangle(k + 1, k + 3, k + 4);
-        // 下半羽化带
-        mesh.add_triangle(k + 1, k + 4, k + 2);
-        mesh.add_triangle(k + 2, k + 4, k + 5);
-    }
-    Shape::Mesh(Arc::new(mesh))
-}
-
-/// 柔光径向光晕（严格限制在 rect 内的三角扇，中心不透明、边缘透明）。
-fn radial_glow_mesh(rect: Rect, center: Pos2, radius: f32, color: Color32, alpha: f32) -> Option<Shape> {
-    if radius <= 1.0 || alpha <= 0.002 || !center.x.is_finite() || !center.y.is_finite() {
-        return None;
-    }
-    let c = clamp_pos(center, rect);
-    let segs = 24_usize;
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(c, with_alpha(color, alpha));
-    for i in 0..=segs {
-        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let pt = clamp_pos(pos2(center.x + radius * ang.cos(), center.y + radius * ang.sin()), rect);
-        mesh.colored_vertex(pt, Color32::TRANSPARENT);
-    }
-    for i in 0..segs {
-        mesh.add_triangle(0, (i + 1) as u32, (i + 2) as u32);
-    }
-    Some(Shape::Mesh(Arc::new(mesh)))
 }
 
 /// 四芒星闪耀（纯三角网格，严格位于 rect 内）。
@@ -391,7 +328,7 @@ fn push_iso_cube(
     push_quad(mesh, t_s, t_e, b_e, b_s, right_c);
 }
 
-/// 绘制体素浮岛/晶体建筑群（每套主题拥有独立轮廓：星港天文台 / 青森阶梯岛 / 琥珀烽火塔 / 暮紫浮晶群）。
+/// 绘制沉稳建筑感等轴测体素景观（星港观星台 / 青森阶梯雪松 / 琥珀砂岩烽火台 / 暮紫玄武晶碑）。
 fn voxel_island_shapes(
     rect: Rect,
     p: &Palette,
@@ -405,108 +342,102 @@ fn voxel_island_shapes(
     }
     let mut out = Vec::new();
     let unit = if hero_mode {
-        (min_dim * 0.056).clamp(7.0, 15.0)
+        (min_dim * 0.062).clamp(8.0, 16.0)
     } else {
         (min_dim * 0.028).clamp(7.0, 14.0)
     };
     let rx = unit;
-    let ry = unit * 0.52;
-    let h = unit * 0.92;
+    let ry = unit * 0.50;
+    let h = unit * 0.90;
 
-    let bob = (time * 0.9).sin() * (unit * 0.14);
+    let bob = (time * 0.65).sin() * (unit * 0.08);
     let anchor = if hero_mode {
-        pos2(rect.left() + rect.width() * 0.65, rect.top() + rect.height() * 0.58 + bob)
+        pos2(rect.left() + rect.width() * 0.66, rect.top() + rect.height() * 0.72 + bob)
     } else {
-        pos2(rect.left() + rect.width() * 0.82, rect.top() + rect.height() * 0.54 + bob)
+        pos2(rect.left() + rect.width() * 0.80, rect.top() + rect.height() * 0.66 + bob)
     };
 
     let c_top = look(p.voxel_top);
     let c_left = look(p.voxel_left);
     let c_right = look(p.voxel_right);
+    let c_muted_top = look(mix(p.voxel_top, p.mountain_far, 0.38));
+    let c_muted_left = look(mix(p.voxel_left, p.mountain_far, 0.34));
+    let c_muted_right = look(mix(p.voxel_right, p.mountain_near, 0.30));
     let c_beacon = look(p.trail_bright);
     let c_beacon_l = look(p.trail);
     let c_beacon_r = look(p.accent);
 
-    // 浮岛底座微弱托光
-    if let Some(glow) = radial_glow_mesh(
-        rect,
-        pos2(anchor.x, anchor.y + h * 1.4),
-        unit * 4.2,
-        look(p.nebula),
-        if p.is_dark { 0.22 } else { 0.14 },
-    ) {
-        out.push(glow);
-    }
-
     let mut mesh = Mesh::default();
-    let place = |mesh: &mut Mesh, gx: f32, gy: f32, gz: f32, scale: f32, beacon: bool| {
+    let place = |mesh: &mut Mesh, gx: f32, gy: f32, gz: f32, scale: f32, tone: u8| {
         let cx = anchor.x + (gx - gy) * rx * 0.98;
         let cy = anchor.y + (gx + gy) * ry * 0.98 - gz * h * 0.96;
-        let (tc, lc, rc) = if beacon {
-            (c_beacon, c_beacon_l, c_beacon_r)
-        } else {
-            (c_top, c_left, c_right)
+        let (tc, lc, rc) = match tone {
+            2 => (c_beacon, c_beacon_l, c_beacon_r),
+            1 => (c_muted_top, c_muted_left, c_muted_right),
+            _ => (c_top, c_left, c_right),
         };
         push_iso_cube(mesh, rect, pos2(cx, cy), rx * scale, ry * scale, h * scale, tc, lc, rc);
     };
 
-    // 按由后到前、由下到上的画家顺序堆叠等轴测体素块
     match p.preset {
         AppearancePreset::Starport => {
-            // 底部锥尖浮岛基座
-            place(&mut mesh, 0.0, 0.0, -2.0, 0.85, false);
-            place(&mut mesh, 0.0, 0.0, -1.0, 1.0, false);
-            place(&mut mesh, -1.0, 0.0, -1.0, 0.95, false);
-            place(&mut mesh, 0.0, -1.0, -1.0, 0.95, false);
-            // 中层观测台平台
-            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 1.0), (1.0, 0.0), (0.0, 1.0)] {
-                place(&mut mesh, gx, gy, 0.0, 1.0, false);
+            // 阶梯式星港观星台基座 + 纤细星光信标
+            for &(gx, gy) in &[(-2.0, -1.0), (-1.0, -2.0), (0.0, -2.0), (-2.0, 0.0), (1.0, -2.0)] {
+                place(&mut mesh, gx, gy, -0.8, 1.0, 1);
             }
-            // 星港发光信标塔
-            place(&mut mesh, 0.0, 0.0, 1.0, 0.95, false);
-            place(&mut mesh, 0.0, 0.0, 2.0, 0.78, true);
-            // 轨道伴飞体素小块
-            place(&mut mesh, -2.4, -1.2, 1.8, 0.48, true);
-            place(&mut mesh, 2.3, -1.8, 2.2, 0.42, false);
+            for &(gx, gy) in &[
+                (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0),
+                (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0),
+                (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0),
+            ] {
+                place(&mut mesh, gx, gy, 0.0, 1.0, 0);
+            }
+            // 上层观星露台与灯塔
+            place(&mut mesh, 0.0, -1.0, 1.0, 1.0, 1);
+            place(&mut mesh, 0.0, 0.0, 1.0, 1.0, 0);
+            place(&mut mesh, 0.0, 0.0, 2.0, 0.88, 0);
+            place(&mut mesh, 0.0, 0.0, 2.95, 0.64, 2);
+            // 伴随星轨漂浮的微小体素块
+            place(&mut mesh, -2.5, -1.5, 2.1, 0.42, 2);
+            place(&mut mesh, 2.1, -1.9, 2.6, 0.36, 1);
         }
         AppearancePreset::Aomori => {
-            // 青森层叠梯田浮岛 + 几何雪松 + 灯笼块
-            place(&mut mesh, 0.0, 0.0, -1.7, 0.9, false);
-            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                place(&mut mesh, gx, gy, -0.4, 1.0, false);
+            // 青森层叠山台 + 几何雪松 + 暖光灯笼
+            for &(gx, gy) in &[(-2.0, -1.0), (-1.0, -2.0), (0.0, -2.0)] {
+                place(&mut mesh, gx, gy, -0.8, 1.0, 1);
             }
-            place(&mut mesh, -0.5, -0.5, 0.6, 0.95, false);
-            place(&mut mesh, 0.5, -0.5, 0.6, 0.95, false);
-            // 几何体素树冠
-            place(&mut mesh, -0.5, -0.5, 1.5, 0.72, false);
-            place(&mut mesh, -0.5, -0.5, 2.2, 0.46, true);
-            // 崖边暖灯体素块
-            place(&mut mesh, 1.2, 0.8, 0.55, 0.46, true);
-            place(&mut mesh, -2.2, 0.4, 1.4, 0.38, false);
+            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                place(&mut mesh, gx, gy, 0.0, 1.0, 0);
+            }
+            place(&mut mesh, -0.5, -0.5, 1.0, 0.95, 0);
+            place(&mut mesh, 0.5, -0.5, 1.0, 0.95, 1);
+            place(&mut mesh, -0.5, -0.5, 1.9, 0.72, 0);
+            place(&mut mesh, -0.5, -0.5, 2.65, 0.44, 2);
+            place(&mut mesh, 1.15, 0.75, 0.9, 0.44, 2);
         }
         AppearancePreset::Amber => {
-            // 琥珀阶梯圣殿/烽火观测塔
-            place(&mut mesh, 0.0, 0.0, -1.5, 1.0, false);
-            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
-                place(&mut mesh, gx, gy, -0.3, 1.0, false);
+            // 琥珀阶梯砂岩台地与守望塔
+            for &(gx, gy) in &[(-2.0, -1.0), (-1.0, -2.0), (0.0, -2.0), (1.0, -2.0)] {
+                place(&mut mesh, gx, gy, -0.7, 1.0, 1);
             }
-            place(&mut mesh, 0.0, 0.0, 0.7, 1.0, false);
-            place(&mut mesh, 0.0, 0.0, 1.65, 0.85, false);
-            place(&mut mesh, 0.0, 0.0, 2.55, 0.62, true);
-            place(&mut mesh, 2.0, -0.9, 1.1, 0.45, true);
-            place(&mut mesh, -2.1, -0.6, 1.6, 0.40, false);
+            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+                place(&mut mesh, gx, gy, 0.0, 1.0, 0);
+            }
+            place(&mut mesh, 0.0, 0.0, 1.0, 0.98, 0);
+            place(&mut mesh, 0.0, 0.0, 1.95, 0.80, 1);
+            place(&mut mesh, 0.0, 0.0, 2.8, 0.56, 2);
+            place(&mut mesh, 2.0, -1.0, 1.4, 0.40, 2);
         }
         AppearancePreset::Twilight => {
-            // 暮紫悬浮棱晶簇 + 环绕魔方
-            place(&mut mesh, 0.0, 0.0, -1.6, 0.8, false);
-            for &(gx, gy) in &[(-1.0, 0.0), (0.0, -1.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
-                place(&mut mesh, gx, gy, -0.3, 0.95, false);
+            // 暮紫玄武岩台地与双晶碑
+            for &(gx, gy) in &[(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+                place(&mut mesh, gx, gy, 0.0, 1.0, 1);
             }
-            place(&mut mesh, 0.0, 0.0, 0.9, 0.92, true);
-            place(&mut mesh, 0.0, 0.0, 1.9, 0.64, true);
-            place(&mut mesh, -1.8, -1.1, 1.5, 0.52, false);
-            place(&mut mesh, 1.9, -0.7, 1.9, 0.48, true);
-            place(&mut mesh, 1.4, 1.5, 0.9, 0.42, false);
+            place(&mut mesh, -0.4, -0.3, 1.0, 0.85, 0);
+            place(&mut mesh, -0.4, -0.3, 1.9, 0.60, 2);
+            place(&mut mesh, 0.85, -0.5, 1.0, 0.62, 0);
+            place(&mut mesh, 0.85, -0.5, 1.7, 0.44, 2);
+            place(&mut mesh, -1.9, -1.3, 1.8, 0.42, 0);
         }
     }
 
@@ -516,48 +447,44 @@ fn voxel_island_shapes(
     out
 }
 
-/// 分层低多边形光影山脊（交替受光面/背光面，清晰可读而不暗沉）。
-fn ridge_mesh(
+/// 建筑感阶梯式体素地平线轮廓：干净的方阶台地，彻底替代尖刺低多边形锯齿山峰。
+fn stepped_horizon_mesh(
     rect: Rect,
     base_y: f32,
     amp_y: f32,
-    segments: usize,
+    steps: usize,
     color: Color32,
-    highlight: Color32,
+    shade: Color32,
     rng: &mut Rng,
     look: impl Fn(Color32) -> Color32,
-) -> (Shape, Vec<Pos2>) {
+) -> Shape {
     let bottom = rect.bottom();
-    let mut ridge = Vec::with_capacity(segments + 1);
-    let mut prev = 0.42_f32;
-    for i in 0..=segments {
-        let tx = i as f32 / segments as f32;
-        let x = rect.left() + rect.width() * tx;
-        let raw = rng.range(0.18, 1.0);
-        let h = prev * 0.38 + raw * 0.62;
-        prev = h;
-        let y = (base_y - amp_y * h).clamp(rect.top(), bottom);
-        ridge.push(pos2(x, y));
-    }
     let mut mesh = Mesh::default();
-    let lit_col = mix(color, highlight, 0.22);
-    let shade_col = mix(color, Color32::BLACK, 0.22);
-    for i in 0..segments {
-        let p0 = ridge[i];
-        let p1 = ridge[i + 1];
-        let b0 = pos2(p0.x, bottom);
-        let b1 = pos2(p1.x, bottom);
-        // 面向右上天极光的一侧受光更亮
-        let rising = p1.y < p0.y;
-        let c1 = look(if rising { lit_col } else { color });
-        let c2 = look(if rising { color } else { shade_col });
-        push_tri(&mut mesh, p0, p1, b1, c1);
-        push_tri(&mut mesh, p0, b1, b0, c2);
+    let step_w = rect.width() / steps.max(1) as f32;
+    let main_c = look(color);
+    let alt_c = look(mix(color, shade, 0.14));
+    let mut prev_h = 0.45_f32;
+    for i in 0..steps {
+        let x0 = rect.left() + step_w * i as f32;
+        let x1 = if i + 1 == steps { rect.right() } else { x0 + step_w };
+        let raw = rng.range(0.18, 0.92);
+        let h = prev_h * 0.45 + raw * 0.55;
+        prev_h = h;
+        let y_top = (base_y - amp_y * h).clamp(rect.top(), bottom);
+        let col = if i % 2 == 0 { main_c } else { alt_c };
+        push_quad(
+            &mut mesh,
+            pos2(x0, y_top),
+            pos2(x1, y_top),
+            pos2(x1, bottom),
+            pos2(x0, bottom),
+            col,
+        );
     }
-    (Shape::Mesh(Arc::new(mesh)), ridge)
+    Shape::Mesh(Arc::new(mesh))
 }
 
-/// 水平薄雾层：柔和分隔远近山脊，增强空气透视感。
+/// 柔和水平空气薄雾，自然衔接天空与体素地平线。
 fn horizon_mist_mesh(rect: Rect, y_top_frac: f32, y_bot_frac: f32, color: Color32, alpha: f32) -> Shape {
     let y0 = rect.top() + rect.height() * y_top_frac;
     let y1 = rect.top() + rect.height() * y_bot_frac;
@@ -573,9 +500,9 @@ fn horizon_mist_mesh(rect: Rect, y_top_frac: f32, y_bot_frac: f32, color: Color3
     Shape::Mesh(Arc::new(mesh))
 }
 
-/// 构造完整程序化「星轨」艺术场景。
-/// `hero_mode` 为 true 时聚焦于首页横幅构图（星轨更醒目、体素浮岛更靠近右视觉中心）；
-/// 为 false 时作为窗口底层全局画布，节奏更克制耐看。
+/// 构造克制建筑感「星轨」程序化艺术场景。
+/// `hero_mode` 为 true 时服务首页舞台右景（刻意留白、3–4 道干净轨道弧、体素台地）；
+/// 为 false 时作为全局自定义程序化画布。
 fn compose_scene(
     rect: Rect,
     p: &Palette,
@@ -611,56 +538,21 @@ fn compose_scene(
         rect.min
     ));
     let mut rng = Rng::new(seed);
-    let mut shapes = Vec::with_capacity(140);
+    let mut shapes = Vec::with_capacity(64);
 
-    let pole_uv = if hero_mode { (0.78_f32, 0.24_f32) } else { (0.76_f32, 0.18_f32) };
+    let pole_uv = if hero_mode { (0.83_f32, 0.21_f32) } else { (0.79_f32, 0.18_f32) };
     let pole = pos2(rect.left() + rect.width() * pole_uv.0, rect.top() + rect.height() * pole_uv.1);
 
-    // 1) 三段式渐变天空 + 天极径向光晕
+    // 1) 克制大气天空底板
     shapes.push(sky_mesh(rect, p, pole_uv, &look));
 
-    // 2) 星云 / 极光羽化光带
-    let (neb_y0, neb_y1, neb_alpha) = match p.preset {
-        AppearancePreset::Starport => (0.58, 0.14, if p.is_dark { 0.26 } else { 0.16 }),
-        AppearancePreset::Aomori => (0.36, 0.20, if p.is_dark { 0.30 } else { 0.18 }),
-        AppearancePreset::Amber => (0.64, 0.24, if p.is_dark { 0.24 } else { 0.16 }),
-        AppearancePreset::Twilight => (0.52, 0.12, if p.is_dark { 0.30 } else { 0.18 }),
-    };
-    shapes.push(nebula_ribbon_mesh(
-        rect,
-        p,
-        time,
-        neb_y0,
-        neb_y1,
-        0.24,
-        0.045,
-        neb_alpha * if hero_mode { 1.15 } else { 0.85 },
-        p.nebula,
-        &look,
-    ));
-    // 第二道细辅光带，增加星河层次
-    shapes.push(nebula_ribbon_mesh(
-        rect,
-        p,
-        time + 4.0,
-        (neb_y0 + 0.12).min(0.85),
-        (neb_y1 + 0.14).min(0.70),
-        0.13,
-        -0.032,
-        neb_alpha * 0.55,
-        p.trail_bright,
-        &look,
-    ));
-
-    // 3) 繁星点点与星座连线
-    let area = rect.width() * rect.height();
-    let n_stars = (area / 5200.0).clamp(18.0, if hero_mode { 72.0 } else { 110.0 }) as usize;
+    // 2) 刻意留白的静谧微星（克制数量，拒绝杂乱星海与星座蛛网）
+    let n_stars = if hero_mode { 14_usize } else { 26_usize };
     let star_base = if p.is_dark { p.trail_bright } else { p.trail };
-    let mut anchors: Vec<Pos2> = Vec::with_capacity(8);
-    for idx in 0..n_stars {
-        let r = rng.range(0.6, 1.9);
-        let x = rect.left() + rng.range(0.03, 0.97) * rect.width();
-        let y = rect.top() + rng.range(0.03, 0.68) * rect.height();
+    for _ in 0..n_stars {
+        let r = rng.range(0.55, 1.25);
+        let x = rect.left() + rng.range(0.08, 0.95) * rect.width();
+        let y = rect.top() + rng.range(0.06, 0.56) * rect.height();
         let bound = if rect.width() > 2.0 * r && rect.height() > 2.0 * r {
             Rect::from_min_max(
                 pos2(rect.left() + r, rect.top() + r),
@@ -670,101 +562,60 @@ fn compose_scene(
             rect
         };
         let c = clamp_pos(pos2(x, y), bound);
-        let freq = rng.range(0.6, 2.0);
+        let freq = rng.range(0.4, 1.2);
         let phase = rng.range(0.0, std::f32::consts::TAU);
-        let twinkle = 0.66 + 0.34 * (time * freq + phase).sin();
-        let a_mul = if p.is_dark { 0.62 } else { 0.34 } * twinkle;
-        let star_col = with_alpha(look(star_base), a_mul);
-        shapes.push(Shape::circle_filled(c, r, star_col));
-        if idx < 7 && x > rect.left() + rect.width() * 0.36 && y < rect.top() + rect.height() * 0.54 {
-            anchors.push(c);
-            if r > 1.25 {
-                if let Some(flare) = four_point_star_shape(
-                    rect,
-                    c,
-                    r * 3.4,
-                    r * 0.75,
-                    with_alpha(look(p.trail_bright), if p.is_dark { 0.72 } else { 0.42 } * twinkle),
-                ) {
-                    shapes.push(flare);
-                }
-            }
-        }
-    }
-    // 细腻星座连线
-    if anchors.len() >= 3 {
-        anchors.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let const_stroke = Stroke::new(
-            0.9,
-            with_alpha(look(p.trail), if p.is_dark { 0.24 } else { 0.18 }),
-        );
-        for pair in anchors.windows(2) {
-            if (pair[1] - pair[0]).length() < rect.width() * 0.34 {
-                if let Some((s, e)) = clip_segment(pair[0], pair[1], rect) {
-                    shapes.push(Shape::Path(PathShape::line(vec![s, e], const_stroke)));
-                }
-            }
-        }
+        let twinkle = 0.78 + 0.22 * (time * freq + phase).sin();
+        let a_mul = if p.is_dark { 0.42 } else { 0.22 } * twinkle;
+        shapes.push(Shape::circle_filled(c, r, with_alpha(look(star_base), a_mul)));
     }
 
-    // 4) 核心标志：双层发光同心星轨弧 + 彗星领航四芒星
+    // 3) 精选同心星轨弧：3–4 道干净建筑感圆弧 + 仅主轨末端一枚精致四芒领航星
     let span = rect.width().max(rect.height());
-    let n_arcs = if hero_mode { 11_usize } else { 12_usize };
+    let arc_specs: [(f32, f32, f32, f32, f32, bool); 4] = [
+        (0.24, 1.32, 2.74, 1.75, 0.80, true),
+        (0.40, 1.56, 3.04, 1.15, 0.46, false),
+        (0.58, 1.82, 3.12, 0.85, 0.30, false),
+        (0.76, 2.02, 3.06, 0.65, 0.18, false),
+    ];
     let steps = 40_usize;
-    for i in 0..n_arcs {
-        let frac = i as f32 / n_arcs as f32;
-        let radius = span * (0.095 + frac * 0.68) + rng.range(-4.0, 4.0);
-        let a0 = rng.range(0.0, std::f32::consts::TAU) + time * (0.012 + (1.0 - frac) * 0.014);
-        let arc_len = rng.range(0.55, 1.48);
-        let a1 = a0 + arc_len;
-        let is_major = i % 2 == 0 || i == 1;
-        let core_w = if is_major { rng.range(1.6, 2.5) } else { rng.range(0.95, 1.45) };
+    for (idx, &(rad_frac, a0_base, a1_base, stroke_w, alpha_factor, is_primary)) in
+        arc_specs.iter().enumerate()
+    {
+        let radius = span * rad_frac;
+        let drift = time * (0.008 + (3 - idx) as f32 * 0.003);
+        let a0 = a0_base + drift;
+        let a1 = a1_base + drift;
         let pts: Vec<Pos2> = (0..=steps)
             .map(|k| {
                 let ang = a0 + (a1 - a0) * (k as f32 / steps as f32);
                 pos2(pole.x + radius * ang.cos(), pole.y + radius * ang.sin())
             })
             .collect();
-        let runs = clipped_polyline(&pts, rect);
         let base_a = if hero_mode {
-            if p.is_dark { 0.62 } else { 0.44 }
+            if p.is_dark { 0.82 } else { 0.66 }
         } else if p.is_dark {
-            0.40
+            0.52
         } else {
-            0.28
+            0.36
         };
-        let core_alpha = (base_a * if is_major { 1.0_f32 } else { 0.58_f32 }).clamp(0.0, 0.92);
-        let halo_w = (core_w * 2.4).min(4.8);
-        let halo_stroke = Stroke::new(halo_w, with_alpha(look(p.trail), core_alpha * 0.24));
-        let core_stroke = Stroke::new(
-            core_w,
-            with_alpha(look(if is_major { p.trail_bright } else { p.trail }), core_alpha),
+        let col = with_alpha(
+            look(if is_primary { p.trail_bright } else { p.trail }),
+            (base_a * alpha_factor).clamp(0.0, 0.90),
         );
-        if is_major && rect.width() > halo_w * 2.0 && rect.height() > halo_w * 2.0 {
-            let halo_rect = rect.shrink(halo_w * 0.55);
-            for run in clipped_polyline(&pts, halo_rect) {
-                shapes.push(Shape::Path(PathShape::line(run, halo_stroke)));
-            }
+        let stroke = Stroke::new(stroke_w, col);
+        for run in clipped_polyline(&pts, rect) {
+            shapes.push(Shape::Path(PathShape::line(run, stroke)));
         }
-        for run in runs {
-            shapes.push(Shape::Path(PathShape::line(run, core_stroke)));
-        }
-        // 主轨末端彗头闪星
-        if is_major {
+        if is_primary {
             if let Some(&tip) = pts.last() {
-                let flare_r = if hero_mode { 5.2 } else { 4.2 };
+                let flare_r = if hero_mode { 4.8 } else { 3.8 };
                 if inside_margin(tip, rect, flare_r + 1.0) {
-                    shapes.push(Shape::circle_filled(
-                        tip,
-                        core_w * 1.15,
-                        with_alpha(look(p.trail_bright), (core_alpha * 1.15).min(0.95)),
-                    ));
                     if let Some(star) = four_point_star_shape(
                         rect,
                         tip,
                         flare_r,
                         flare_r * 0.24,
-                        with_alpha(look(p.trail_bright), (core_alpha * 1.05).min(0.95)),
+                        with_alpha(look(p.trail_bright), if p.is_dark { 0.92 } else { 0.78 }),
                     ) {
                         shapes.push(star);
                     }
@@ -773,133 +624,67 @@ fn compose_scene(
         }
     }
 
-    // 5) 天极主天体（行星环/新月/星盘/紫月）
+    // 4) 极简克制天体剪影（无廉价大光晕，仅干净新月/弦月几何）
     if rect.width() >= 180.0 && rect.height() >= 96.0 {
-        let body_r = (rect.height() * if hero_mode { 0.088 } else { 0.044 }).clamp(8.0, 24.0);
-        if inside_margin(pole, rect, body_r + 4.0) {
-            // 柔和天体光环
-            if let Some(glow) = radial_glow_mesh(
-                rect,
-                pole,
-                body_r * 3.8,
-                look(p.celestial),
-                if p.is_dark { 0.34 } else { 0.26 },
-            ) {
-                shapes.push(glow);
-            }
-            // 主天体本体
+        let body_r = (rect.height() * if hero_mode { 0.056 } else { 0.030 }).clamp(7.0, 14.0);
+        if inside_margin(pole, rect, body_r + 3.0) {
             shapes.push(Shape::circle_filled(
                 pole,
                 body_r,
-                with_alpha(look(p.celestial), if p.is_dark { 0.90 } else { 0.85 }),
+                with_alpha(look(p.celestial), if p.is_dark { 0.88 } else { 0.72 }),
             ));
-            // 暗部阴影或新月遮罩
-            match p.preset {
-                AppearancePreset::Aomori => {
-                    let bite = pos2(pole.x + body_r * 0.36, pole.y - body_r * 0.14);
-                    if inside_margin(bite, rect, body_r * 0.9) {
-                        shapes.push(Shape::circle_filled(bite, body_r * 0.86, look(p.sky_mid)));
-                    }
-                }
-                _ => {
-                    let shadow_c = mix(p.celestial, p.sky_top, 0.42);
-                    let sh_pos = pos2(pole.x - body_r * 0.18, pole.y + body_r * 0.18);
-                    if inside_margin(sh_pos, rect, body_r * 0.72) {
-                        shapes.push(Shape::circle_filled(sh_pos, body_r * 0.68, with_alpha(look(shadow_c), 0.35)));
-                    }
-                }
-            }
-            // 倾斜行星/星盘轨道环（严格裁剪）
-            let tilt = -0.34_f32;
-            let ring_rx = body_r * 2.25;
-            let ring_ry = body_r * 0.62;
-            let ring_pts: Vec<Pos2> = (0..=44)
-                .map(|k| {
-                    let a = (k as f32 / 44.0) * std::f32::consts::TAU;
-                    let lx = ring_rx * a.cos();
-                    let ly = ring_ry * a.sin();
-                    pos2(
-                        pole.x + lx * tilt.cos() - ly * tilt.sin(),
-                        pole.y + lx * tilt.sin() + ly * tilt.cos(),
-                    )
-                })
-                .collect();
-            let ring_stroke = Stroke::new(
-                1.4,
-                with_alpha(look(p.trail_bright), if p.is_dark { 0.70 } else { 0.55 }),
-            );
-            for run in clipped_polyline(&ring_pts, rect) {
-                shapes.push(Shape::Path(PathShape::line(run, ring_stroke)));
-            }
-            // 天极北极星十字星芒
-            if let Some(star) = four_point_star_shape(
-                rect,
-                pos2(pole.x + body_r * 1.7, pole.y - body_r * 1.0),
-                body_r * 0.55,
-                body_r * 0.14,
-                with_alpha(look(p.trail_bright), 0.90),
-            ) {
-                shapes.push(star);
+            let bite = pos2(pole.x + body_r * 0.34, pole.y - body_r * 0.16);
+            if inside_margin(bite, rect, body_r * 0.86) {
+                shapes.push(Shape::circle_filled(bite, body_r * 0.82, look(p.sky_top)));
             }
         }
     }
 
-    // 6) 远景低多边形光影山脊 + 地平线空气薄雾
-    let far_y = rect.top() + rect.height() * if hero_mode { 0.80 } else { 0.79 };
-    let (far_mesh, _) = ridge_mesh(
+    // 5) 远景阶梯式体素台地 + 轻薄地平线空气层
+    let far_y = rect.top() + rect.height() * if hero_mode { 0.86 } else { 0.84 };
+    shapes.push(stepped_horizon_mesh(
         rect,
         far_y,
-        rect.height() * if hero_mode { 0.28 } else { 0.26 },
-        14,
+        rect.height() * if hero_mode { 0.18 } else { 0.16 },
+        9,
         p.mountain_far,
-        p.nebula,
+        p.sky_top,
         &mut rng,
         &look,
-    );
-    shapes.push(far_mesh);
+    ));
     shapes.push(horizon_mist_mesh(
         rect,
         0.58,
         0.92,
         look(p.sky_bottom),
-        if p.is_dark { 0.32 } else { 0.42 },
+        if p.is_dark { 0.18 } else { 0.26 },
     ));
 
-    // 7) 浮空体素建筑/浮岛（在远景山与近景山之间悬浮，富有纵深感）
+    // 6) 原创等轴测建筑体素景观（主体视觉焦点）
     shapes.extend(voxel_island_shapes(rect, p, hero_mode, time, &look));
 
-    // 8) 近景低多边形光影山脊 + 山脊边缘轮廓高光
-    let near_y = rect.top() + rect.height() * if hero_mode { 0.96 } else { 0.94 };
-    let (near_mesh, near_pts) = ridge_mesh(
+    // 7) 低伏前景阶梯地平线，稳住构图底部
+    let near_y = rect.top() + rect.height() * if hero_mode { 0.96 } else { 0.95 };
+    shapes.push(stepped_horizon_mesh(
         rect,
         near_y,
-        rect.height() * if hero_mode { 0.22 } else { 0.24 },
-        11,
+        rect.height() * if hero_mode { 0.08 } else { 0.09 },
+        7,
         p.mountain_near,
-        p.trail,
+        p.sky_top,
         &mut rng,
         &look,
-    );
-    shapes.push(near_mesh);
-    let rim_stroke = Stroke::new(
-        1.1,
-        with_alpha(look(p.trail), if p.is_dark { 0.30 } else { 0.24 }),
-    );
-    for run in clipped_polyline(&near_pts, rect) {
-        shapes.push(Shape::Path(PathShape::line(run, rim_stroke)));
-    }
+    ));
 
     shapes
 }
 
-/// Hero 中性方向遮罩：左侧文字信息区完全中性易读，星轨/浮岛仅在右侧渐显。
+/// Hero 丝滑方向遮罩：左侧文字操作区保持 100% 纯净中性表面，右侧平滑过渡至星轨体素景深。
 fn scrim_mesh(rect: Rect, p: &Palette) -> Shape {
-    grid_mesh(rect, 10, 3, |tx, _ty| {
-        let alpha = if tx < 0.56 {
-            1.0_f32
-        } else {
-            1.0 - ((tx - 0.56) / 0.22).clamp(0.0, 1.0)
-        };
+    grid_mesh(rect, 12, 3, |tx, _ty| {
+        let t = ((tx - 0.50) / 0.24).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let alpha = 1.0 - smooth;
         with_alpha(p.surface, alpha)
     })
 }
@@ -939,7 +724,7 @@ pub fn hero_art_strength(width: f32) -> f32 {
     if width.is_finite() { ((width - 680.0) / 180.0).clamp(0.0, 1.0) } else { 0.0 }
 }
 
-/// 首页 Hero 视觉舞台：中性底板 + 右 48% 受控星轨/浮岛景观 + 左侧中性遮罩 + 子布局容器。
+/// 首页 Hero 舞台：近乎无框的中性陈列面 + 右侧 48% 建筑感星轨/体素地平线 + 丝滑左遮罩。
 pub fn hero_card(
     ui: &mut Ui,
     p: &Palette,
@@ -948,7 +733,7 @@ pub fn hero_card(
     content: impl FnOnce(&mut Ui),
 ) {
     let width: f32 = ui.available_width().max(1.0);
-    let height = (232.0 + ((width - 520.0) * 0.075).clamp(-16.0, 26.0)).clamp(216.0, 258.0);
+    let height = (218.0 + ((width - 520.0) * 0.055).clamp(-12.0, 22.0)).clamp(206.0, 240.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     if !rect.is_positive() {
         return;
@@ -965,15 +750,107 @@ pub fn hero_card(
         painter.with_clip_rect(art_rect).extend(compose_scene(art_rect, p, &art_a, time, true));
         painter.add(scrim_mesh(rect, p));
     }
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    if !p.is_dark {
+        painter.rect_stroke(rect, radius, Stroke::new(0.8, p.border_subtle), StrokeKind::Inside);
+    }
 
-    let inner = rect.shrink2(vec2(20.0, 16.0));
+    let pad = if width < 680.0 { vec2(18.0, 16.0) } else { vec2(26.0, 22.0) };
+    let inner = rect.shrink2(pad);
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::top_down(Align::LEFT)),
     );
     content(&mut child);
+}
+
+/// 实例陈列库卡片顶部的原创微景观封面（克制色调大气底 + 极细星轨弧 + 确定性等轴测体素剪影）。
+pub fn draw_instance_motif(
+    painter: &Painter,
+    rect: Rect,
+    seed_key: &str,
+    loader: LoaderType,
+    custom_accent: Option<Color32>,
+    selected: bool,
+    p: &Palette,
+) {
+    if !rect.is_positive()
+        || !rect.min.x.is_finite()
+        || !rect.max.x.is_finite()
+        || rect.width() < 24.0
+        || rect.height() < 18.0
+    {
+        return;
+    }
+    let r = p.radius.clamp(0.0, 18.0) as u8;
+    let top_r = CornerRadius { nw: r, ne: r, sw: 0, se: 0 };
+    let tint = custom_accent.unwrap_or_else(|| icons::loader_color(loader, p));
+    let base_fill = theme::blend(
+        p.surface_alt,
+        tint,
+        if selected {
+            if p.is_dark { 0.16 } else { 0.12 }
+        } else if p.is_dark {
+            0.09
+        } else {
+            0.07
+        },
+    );
+    let painter = painter.with_clip_rect(rect);
+    painter.rect_filled(rect, top_r, base_fill);
+
+    // 极轻的右上星轨弧线
+    let mut rng = Rng::new(fnv1a(seed_key) ^ (loader as u64).wrapping_mul(0x9e37_79b9));
+    let pole = pos2(
+        rect.right() - rect.width() * rng.range(0.08, 0.22),
+        rect.top() + rect.height() * rng.range(0.14, 0.34),
+    );
+    let span = rect.width().max(rect.height());
+    let arc_col = with_alpha(
+        theme::readable_on(base_fill, tint),
+        if selected { 0.34 } else { 0.22 },
+    );
+    for (rad_mul, sw) in [(0.24_f32, 1.1_f32), (0.42, 0.75)] {
+        let rad = span * rad_mul;
+        let pts: Vec<Pos2> = (0..=20)
+            .map(|k| {
+                let ang = 1.45 + 1.55 * (k as f32 / 20.0);
+                pos2(pole.x + rad * ang.cos(), pole.y + rad * ang.sin())
+            })
+            .collect();
+        for run in clipped_polyline(&pts, rect) {
+            painter.add(Shape::Path(PathShape::line(run, Stroke::new(sw, arc_col))));
+        }
+    }
+
+    // 右下角极简等轴测体素剪影群（每实例按 seed 略微变化布局）
+    let unit = (rect.height() * 0.18).clamp(5.0, 9.5);
+    let rx = unit;
+    let ry = unit * 0.50;
+    let h = unit * 0.88;
+    let anchor = pos2(
+        rect.right() - rect.width() * rng.range(0.19, 0.27),
+        rect.bottom() - unit * 0.85,
+    );
+    let top_c = theme::blend(base_fill, tint, if p.is_dark { 0.44 } else { 0.34 });
+    let left_c = theme::blend(base_fill, tint, if p.is_dark { 0.26 } else { 0.22 });
+    let right_c = theme::blend(base_fill, if p.is_dark { Color32::BLACK } else { tint }, if p.is_dark { 0.28 } else { 0.42 });
+
+    let variant = (rng.next_u64() % 3) as usize;
+    let mut mesh = Mesh::default();
+    let cubes: &[(f32, f32, f32, f32)] = match variant {
+        0 => &[(-1.0, 0.0, 0.0, 0.9), (0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.85), (0.0, 0.0, 1.0, 0.78)],
+        1 => &[(-0.6, -0.4, 0.0, 0.95), (0.5, 0.0, 0.0, 0.95), (-0.6, -0.4, 1.0, 0.72), (0.5, 0.0, 0.95, 0.58)],
+        _ => &[(-1.0, 0.2, 0.0, 0.85), (0.0, -0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 0.8), (0.0, -0.2, 1.0, 0.7)],
+    };
+    for &(gx, gy, gz, sc) in cubes {
+        let cx = anchor.x + (gx - gy) * rx * 0.96;
+        let cy = anchor.y + (gx + gy) * ry * 0.96 - gz * h * 0.94;
+        push_iso_cube(&mut mesh, rect, pos2(cx, cy), rx * sc, ry * sc, h * sc, top_c, left_c, right_c);
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::Mesh(Arc::new(mesh)));
+    }
 }
 
 /// 设置页主题预设卡的真实迷你美术预览（天空渐变 + 星云 + 星轨弧 + 迷你天体与体素峰）。
@@ -1321,5 +1198,57 @@ mod tests {
             &out.shapes.iter().map(|cs| cs.shape.clone()).collect::<Vec<_>>(),
             Rect::from_min_size(Pos2::ZERO, vec2(820.0, 620.0)),
         );
+    }
+
+    #[test]
+    fn instance_motif_tessellates_finite_across_loaders_and_themes() {
+        let ctx = test_ctx();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 260.0));
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = theme::for_mode(mode);
+            for (idx, loader) in [
+                LoaderType::Vanilla,
+                LoaderType::Fabric,
+                LoaderType::Forge,
+                LoaderType::NeoForge,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for selected in [false, true] {
+                    let cover = Rect::from_min_size(pos2(16.0, 16.0), vec2(256.0, 48.0));
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            draw_instance_motif(
+                                ui.painter(),
+                                cover,
+                                &format!("inst-seed-{idx}"),
+                                loader,
+                                None,
+                                selected,
+                                &p,
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                    let shapes: Vec<_> = out.shapes.iter().map(|cs| cs.shape.clone()).collect();
+                    assert!(!shapes.is_empty());
+                    all_points_finite_and_inside(&shapes, cover);
+                    let clipped: Vec<_> = shapes.into_iter().map(|s| egui::epaint::ClippedShape::new(cover, s)).collect();
+                    let primitives = ctx.tessellate(clipped, 1.0);
+                    assert!(!primitives.is_empty());
+                    for cp in primitives {
+                        if let Primitive::Mesh(mesh) = cp.primitive {
+                            assert!(mesh.is_valid());
+                            for v in &mesh.vertices {
+                                assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                                assert!(v.uv.x.is_finite() && v.uv.y.is_finite());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

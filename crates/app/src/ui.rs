@@ -937,7 +937,7 @@ impl StarTrailApp {
                     startrail_core::model::BackgroundKind::None => {}
                 }
 
-                let pad = if compact { 14.0 } else { 20.0 };
+                let pad = if compact { 14.0 } else { 24.0 };
                 let content_rect = ui.available_rect_before_wrap().shrink(pad);
                 ui.allocate_rect(content_rect, egui::Sense::hover());
                 let mut content = ui.new_child(
@@ -946,19 +946,11 @@ impl StarTrailApp {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                 );
 
-                widgets::page_header(&mut content, &p, self.page.label(), self.page.subtitle(), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if !compact {
-                        let (theme_icon, theme_label) = if self.settings.theme == ThemeMode::Dark {
-                            (icons::Icon::Sun, "浅色主题")
-                        } else {
-                            (icons::Icon::Moon, "深色主题")
-                        };
-                        if icons::button(ui, theme_icon, theme_label, &p, false, true) {
-                            self.toggle_theme(&ctx);
-                        }
-                    }
-                    if self.page != Page::Home {
+                // 首页去除后台式顶部标题栏与横贯分割线，直入星轨舞台与实例陈列库；
+                // 其他功能页保留轻量化编辑式页眉（无分割线）。
+                if self.page != Page::Home {
+                    widgets::page_header(&mut content, &p, self.page.label(), self.page.subtitle(), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if self.account.is_official_signed_in() {
                             widgets::chip(ui, &p, true, "正版已登录");
                         } else if self.account.mode == AccountMode::Offline {
@@ -972,11 +964,11 @@ impl StarTrailApp {
                             widgets::chip(ui, &p, false, "未登录");
                         }
                         widgets::chip(ui, &p, self.cf_key.configured, if self.cf_key.configured { "CF 就绪" } else { "CF 需密钥" });
-                    }
-                    if self.active_task_count() > 0 {
-                        widgets::badge(ui, &p, format!("{} 任务", self.active_task_count()), Some(p.accent));
-                    }
-                });
+                        if self.active_task_count() > 0 {
+                            widgets::badge(ui, &p, format!("{} 任务", self.active_task_count()), Some(p.accent));
+                        }
+                    });
+                }
 
                 if !self.font_installed {
                     widgets::banner(
@@ -985,7 +977,7 @@ impl StarTrailApp {
                         BannerLevel::Warn,
                         "未检测到系统 CJK 字体，中文可能显示为方框；请安装系统微软雅黑/苹方/Noto Sans CJK 字体。启动器不会下载或嵌入字库。",
                     );
-                    content.add_space(6.0);
+                    content.add_space(8.0);
                 }
 
                 egui::ScrollArea::vertical()
@@ -1004,95 +996,137 @@ impl StarTrailApp {
     }
 
     fn draw_compact_top_nav(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
-        egui::Panel::top("top_nav")
+        let resp = egui::Panel::top("top_nav")
             .frame(
                 egui::Frame::default()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .fill(p.sidebar_bg)
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                    let prev_pad = ui.spacing().button_padding;
-                    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    let br = egui::CornerRadius::same(6);
-                    ui.painter().rect_filled(badge, br, p.accent_soft);
-                    ui.painter().rect_stroke(badge, br, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
-                    icons::paint(ui.painter(), badge.shrink(4.0), icons::Icon::Brand, p.accent_soft_text);
-                    ui.label(egui::RichText::new("星轨 StarTrail").size(13.0).strong().color(p.text));
+                    ui.painter().rect_filled(badge, egui::CornerRadius::same(7), p.brand_bg);
+                    icons::paint(ui.painter(), badge.shrink(4.0), icons::Icon::Brand, p.brand_fg);
+                    ui.add_space(3.0);
+                    ui.label(widgets::bold_text("星轨 StarTrail").size(13.5).color(p.text));
+                    ui.add_space(6.0);
+
+                    let base_font = egui::FontId::proportional(13.0);
+                    let bold_font = egui::FontId {
+                        size: 13.0,
+                        family: theme::fonts::bold_family_for(ui.ctx()),
+                    };
+                    let pill_r = egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
                     for page in Page::ALL {
-                        if widgets::choice_btn(ui, p, page.label(), self.page == page, true) {
+                        let active = self.page == page;
+                        let font = if active { bold_font.clone() } else { base_font.clone() };
+                        let label = page.label();
+                        let tw = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE).size().x
+                        });
+                        let (rect, item_resp) = ui.allocate_exact_size(
+                            egui::vec2((tw + 16.0).ceil(), 28.0),
+                            egui::Sense::click(),
+                        );
+                        let fill = if active {
+                            p.accent_soft
+                        } else if item_resp.hovered() {
+                            p.surface_elevated
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let fg = if active {
+                            p.accent_soft_text
+                        } else if item_resp.hovered() {
+                            p.text
+                        } else {
+                            p.muted
+                        };
+                        if fill != egui::Color32::TRANSPARENT {
+                            ui.painter().rect_filled(rect, pill_r, fill);
+                        }
+                        ui.painter().rect_stroke(
+                            rect.expand(1.0),
+                            pill_r,
+                            widgets::focus_stroke(p, &item_resp),
+                            egui::StrokeKind::Outside,
+                        );
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+                        item_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, label.to_owned())
+                        });
+                        if item_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.page = page;
                         }
                     }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let (t_icon, t_lbl) = if self.settings.theme == ThemeMode::Dark {
                             (icons::Icon::Sun, "浅色")
                         } else {
                             (icons::Icon::Moon, "深色")
                         };
-                        if icons::compact_button(ui, t_icon, t_lbl, p, false, true) {
+                        if icons::quiet_button(ui, t_icon, t_lbl, p, true) {
                             self.toggle_theme(ctx);
                         }
                         if account_center::draw_compact_account_pill(ui, p, &self.account).clicked() {
                             self.dialogs.account_center = true;
                         }
                     });
-                    ui.spacing_mut().button_padding = prev_pad;
                 });
             });
+        // 仅在顶栏底边保留一条极弱的 1px 界线
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+            egui::Stroke::new(1.0, p.border_subtle),
+        );
     }
 
-    fn draw_desktop_sidebar(&mut self, _ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
-        egui::Panel::left("left_nav")
+    fn draw_desktop_sidebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
+        let resp = egui::Panel::left("left_nav")
             .resizable(false)
-            .exact_size(222.0)
+            .exact_size(214.0)
             .frame(
                 egui::Frame::default()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .inner_margin(egui::Margin { left: 14, right: 14, top: 18, bottom: 14 }),
+                    .fill(p.sidebar_bg)
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin { left: 14, right: 14, top: 20, bottom: 16 }),
             )
             .show(ui, |ui| {
-                // 品牌识别区：发光星轨徽章 + 双行中文/英文品牌标
+                // 品牌印记：深海军蓝仅用于星轨徽章 + 克制精致的中文/英文字标
                 ui.horizontal(|ui| {
-                    let (badge, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                    let br = egui::CornerRadius::same(11);
-                    ui.painter().rect_filled(badge, br, p.accent_soft);
-                    ui.painter().rect_stroke(badge, br, egui::Stroke::new(1.2, p.accent), egui::StrokeKind::Inside);
-                    icons::paint(ui.painter(), badge.shrink(7.0), icons::Icon::Brand, p.accent_soft_text);
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                    ui.painter().rect_filled(badge, egui::CornerRadius::same(9), p.brand_bg);
+                    icons::paint(ui.painter(), badge.shrink(5.5), icons::Icon::Brand, p.brand_fg);
                     ui.add_space(9.0);
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("星轨启动器").size(16.0).strong().color(p.text));
-                        ui.label(egui::RichText::new("StarTrail · Native").size(10.8).color(p.faint));
-                    });
+                    ui.label(widgets::bold_text("星轨 StarTrail").size(14.5).color(p.text));
                 });
 
-                ui.add_space(16.0);
-                widgets::hairline(ui, p);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(6.0);
-                    widgets::section_label(ui, p, "工作区");
-                });
-                ui.add_space(6.0);
+                ui.add_space(22.0);
 
                 let active_tasks = self.active_task_count();
                 let active_procs = self.active_running_count();
+                let regular_font = egui::FontId::proportional(13.5);
+                let bold_font = egui::FontId {
+                    size: 13.5,
+                    family: theme::fonts::bold_family_for(ui.ctx()),
+                };
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        for (idx, page) in Page::ALL.iter().enumerate() {
-                            let active = self.page == *page;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 40.0),
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for page in Page::ALL {
+                            let active = self.page == page;
+                            let (rect, item_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 36.0),
                                 egui::Sense::click(),
                             );
-                            let hovered = resp.hovered();
-                            let radius = egui::CornerRadius::same(p.radius.clamp(4.0, 12.0) as u8);
+                            let hovered = item_resp.hovered();
+                            let radius = egui::CornerRadius::same((p.radius - 1.0).clamp(6.0, 10.0) as u8);
                             let painter = ui.painter();
                             let fill = if active {
                                 p.accent_soft
@@ -1101,37 +1135,49 @@ impl StarTrailApp {
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
-                            painter.rect_filled(rect, radius, fill);
-                            let stroke = if resp.has_focus() {
-                                egui::Stroke::new(1.6, p.accent)
-                            } else if hovered && !active {
-                                egui::Stroke::new(1.0, p.border_subtle)
+                            if fill != egui::Color32::TRANSPARENT {
+                                painter.rect_filled(rect, radius, fill);
+                            }
+                            if active {
+                                let bar = egui::Rect::from_min_size(
+                                    egui::pos2(rect.left() + 3.0, rect.center().y - 7.5),
+                                    egui::vec2(2.5, 15.0),
+                                );
+                                painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+                            }
+                            painter.rect_stroke(
+                                rect.expand(1.0),
+                                radius,
+                                widgets::focus_stroke(p, &item_resp),
+                                egui::StrokeKind::Outside,
+                            );
+                            let fg = if active {
+                                p.accent_soft_text
+                            } else if hovered {
+                                p.text
                             } else {
-                                egui::Stroke::NONE
+                                p.muted
                             };
-                            painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
-                            let fg = if active { p.accent_soft_text } else if hovered { p.text } else { p.muted };
                             let icon_col = if active { p.accent } else { fg };
                             let ir = egui::Rect::from_min_size(
-                                egui::pos2(rect.left() + 16.0, rect.center().y - 8.0),
-                                egui::vec2(16.0, 16.0),
+                                egui::pos2(rect.left() + 14.0, rect.center().y - 7.5),
+                                egui::vec2(15.0, 15.0),
                             );
                             icons::paint(painter, ir, page.icon(), icon_col);
                             painter.text(
                                 egui::pos2(ir.right() + 10.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 page.label(),
-                                egui::FontId::proportional(13.5),
+                                if active { bold_font.clone() } else { regular_font.clone() },
                                 fg,
                             );
 
-                            // 右侧实时徽标或快捷键提示
-                            if *page == Page::Download && active_tasks > 0 {
+                            if page == Page::Download && active_tasks > 0 {
                                 let pill_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.right() - 32.0, rect.center().y - 9.0),
-                                    egui::vec2(24.0, 18.0),
+                                    egui::pos2(rect.right() - 30.0, rect.center().y - 8.5),
+                                    egui::vec2(22.0, 17.0),
                                 );
-                                painter.rect_filled(pill_r, egui::CornerRadius::same(9), p.accent);
+                                painter.rect_filled(pill_r, egui::CornerRadius::same(8), p.accent);
                                 painter.text(
                                     pill_r.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -1139,12 +1185,12 @@ impl StarTrailApp {
                                     egui::FontId::proportional(10.5),
                                     p.accent_text,
                                 );
-                            } else if *page == Page::Logs && active_procs > 0 {
+                            } else if page == Page::Logs && active_procs > 0 {
                                 let pill_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.right() - 32.0, rect.center().y - 9.0),
-                                    egui::vec2(24.0, 18.0),
+                                    egui::pos2(rect.right() - 30.0, rect.center().y - 8.5),
+                                    egui::vec2(22.0, 17.0),
                                 );
-                                painter.rect_filled(pill_r, egui::CornerRadius::same(9), p.ok);
+                                painter.rect_filled(pill_r, egui::CornerRadius::same(8), p.ok);
                                 painter.text(
                                     pill_r.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -1152,40 +1198,81 @@ impl StarTrailApp {
                                     egui::FontId::proportional(10.5),
                                     theme::readable_text_on(p.ok),
                                 );
-                            } else if hovered || active {
-                                painter.text(
-                                    egui::pos2(rect.right() - 10.0, rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    format!("^{}", idx + 1),
-                                    egui::FontId::proportional(10.5),
-                                    p.faint,
-                                );
                             }
 
-                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, page.label().to_owned()));
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                self.page = *page;
+                            item_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, page.label().to_owned())
+                            });
+                            if item_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.page = page;
                             }
                         }
                     });
 
-                // 底部账号入口卡与版本信息（为后续账号页/离线账号入口预留清晰层级）
+                // 底部静谧工具区：无框深浅主题切换 + 账号入口 + 极简版本印记
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
-                    widgets::faint(
-                        ui,
-                        p,
-                        format!("v{} · Ctrl+1–5 切页", startrail_core::constants::LAUNCHER_VERSION),
-                    );
-                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("v{}", startrail_core::constants::LAUNCHER_VERSION))
+                                .size(11.0)
+                                .color(p.faint),
+                        );
+                    });
+                    ui.add_space(8.0);
 
-                    // 底部账号入口卡：接入可复用 AccountCenter 侧栏卡片，离线模式绝不标为正版已登录。
                     if account_center::draw_account_badge_card(ui, p, &self.account, self.account_busy()).clicked() {
                         self.dialogs.account_center = true;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
+
+                    let (theme_icon, theme_label) = if self.settings.theme == ThemeMode::Dark {
+                        (icons::Icon::Sun, "浅色主题")
+                    } else {
+                        (icons::Icon::Moon, "深色主题")
+                    };
+                    let (t_rect, t_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 32.0),
+                        egui::Sense::click(),
+                    );
+                    let t_r = egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
+                    if t_resp.hovered() {
+                        ui.painter().rect_filled(t_rect, t_r, p.surface_elevated);
+                    }
+                    ui.painter().rect_stroke(
+                        t_rect.expand(1.0),
+                        t_r,
+                        widgets::focus_stroke(p, &t_resp),
+                        egui::StrokeKind::Outside,
+                    );
+                    let t_fg = if t_resp.hovered() { p.text } else { p.muted };
+                    let t_ir = egui::Rect::from_min_size(
+                        egui::pos2(t_rect.left() + 12.0, t_rect.center().y - 7.0),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    icons::paint(ui.painter(), t_ir, theme_icon, t_fg);
+                    ui.painter().text(
+                        egui::pos2(t_ir.right() + 9.0, t_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        theme_label,
+                        egui::FontId::proportional(12.5),
+                        t_fg,
+                    );
+                    t_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, theme_label.to_owned())
+                    });
+                    if t_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.toggle_theme(ctx);
+                    }
                 });
             });
+        // 仅在侧栏右侧边缘绘制一条极淡的 1px 界线
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())],
+            egui::Stroke::new(1.0, p.border_subtle),
+        );
     }
 
     pub(super) fn active_task_count(&self) -> usize {

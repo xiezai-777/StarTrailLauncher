@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const BOLD_FAMILY_NAME: &str = "StarTrail-Bold";
-pub const BODY_SIZE: f32 = 14.5;
-pub const BUTTON_SIZE: f32 = 14.0;
-pub const AUX_SIZE: f32 = 12.5;
-pub const CARD_TITLE_SIZE: f32 = 16.0;
-pub const SECTION_TITLE_SIZE: f32 = 20.0;
-pub const HERO_TITLE_SIZE: f32 = 30.0;
+pub const BODY_SIZE: f32 = 14.0;
+pub const BUTTON_SIZE: f32 = 13.5;
+pub const AUX_SIZE: f32 = 12.0;
+pub const CARD_TITLE_SIZE: f32 = 15.0;
+pub const SECTION_TITLE_SIZE: f32 = 18.0;
+pub const HERO_TITLE_SIZE: f32 = 24.0;
 
 static BOLD_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
