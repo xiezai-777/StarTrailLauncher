@@ -27,6 +27,10 @@ const SECRET_CORRUPT_MSG: &str = "凭据文件损坏或无法解密，已拒绝�
 const SECRET_READ_MSG: &str = "无法读取凭据文件，已拒绝覆盖";
 const SECRET_WRITE_MSG: &str = "凭据保护或保存失败，原有数据未被覆盖";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 仅用于 Windows：序列化当前进程的临时文件写入与原子替换，避免同一进程内
+/// 并发 MoveFileExW 相互触发 ACCESS_DENIED / SHARING_VIOLATION。
+#[cfg(windows)]
+static WIN_ATOMIC_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 可被测试注入环境的根目录解析：Windows 只接受绝对路径并优先标准用户配置目录，
 /// 避免落到 System32/Program Files 等不可写目录；其它平台保持原有行为。
@@ -165,7 +169,13 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 /// 原子写入原始字节：唯一临时文件 + 原子替换，失败不破坏目标文件。
+/// Windows 上整个写入临界区由进程内锁序列化；Linux 保持原有无锁语义。
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    // 毒化锁不应导致配置/凭据写入 panic；恢复锁后继续执行。
+    #[cfg(windows)]
+    let _write_guard = WIN_ATOMIC_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let parent = path
         .parent()
         .ok_or_else(|| CoreError::Path("目标文件缺少父目录".into()))?;
@@ -191,16 +201,18 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        if let Err(e) = f
+        let written = f
             .write_all(bytes)
             .and_then(|_| f.flush())
-            .and_then(|_| f.sync_all())
-        {
+            .and_then(|_| f.sync_all());
+        // Windows 上必须先关闭句柄再清理临时文件；句柄仍打开时 remove_file 会失败并遗留 .tmp。
+        drop(f);
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
-        set_private_permissions(&tmp);
     }
+    set_private_permissions(&tmp);
     if let Err(e) = replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -210,13 +222,20 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Windows 的 `std::fs::rename` 不能覆盖已存在文件；使用 MoveFileExW 的
-/// MOVEFILE_REPLACE_EXISTING 实现真正的原子替换，绝不先删除目标文件。
+/// MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH 实现真正的原子替换，
+/// 绝不先删除目标文件；失败保留既有目标且返回固定安全错误（不含路径/凭据）。
 #[cfg(windows)]
 fn replace_file(tmp: &Path, dst: &Path) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+    const MAX_ATTEMPTS: u32 = 8;
+    const REPLACE_FAILED_MSG: &str = "原子替换目标文件失败";
+
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(
@@ -224,24 +243,37 @@ fn replace_file(tmp: &Path, dst: &Path) -> Result<()> {
             lp_new_file_name: *const u16,
             dw_flags: u32,
         ) -> i32;
+        fn GetLastError() -> u32;
     }
     fn to_wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
     let from = to_wide(tmp.as_os_str());
     let to = to_wide(dst.as_os_str());
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(CoreError::Http("原子替换目标文件失败".into()))
-    } else {
-        Ok(())
+    for attempt in 0..MAX_ATTEMPTS {
+        // 立即在同一 unsafe 块中捕获 GetLastError，避免被其它 Win32 调用覆盖。
+        let (ok, code) = unsafe {
+            let ok = MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            );
+            (ok, if ok == 0 { GetLastError() } else { 0 })
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let transient = matches!(
+            code,
+            ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+        );
+        // 非暂态错误立即失败；暂态错误有界指数退避 5..320ms（总等待 635ms < 1s）。
+        if !transient || attempt + 1 == MAX_ATTEMPTS {
+            return Err(CoreError::Http(REPLACE_FAILED_MSG.into()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
     }
+    Err(CoreError::Http(REPLACE_FAILED_MSG.into()))
 }
 
 #[cfg(not(windows))]
@@ -920,37 +952,95 @@ mod tests {
 
     #[test]
     fn resolve_data_dir_prefers_configured_and_safe_roots() {
-        let env = |key: &str| match key {
-            "STARTRAIL_DATA_DIR" => Some(PathBuf::from("/custom/startrail")),
-            _ => None,
-        };
-        assert_eq!(
-            resolve_data_dir(env, PathBuf::from("/work")),
-            PathBuf::from("/custom/startrail")
-        );
-        let blank = |_: &str| Some(PathBuf::from("   "));
-        assert_eq!(
-            resolve_data_dir(blank, PathBuf::from("/work")),
-            PathBuf::from("/work/startrail-data")
-        );
         #[cfg(windows)]
         {
+            // Windows 上必须是带盘符/UNC 的完整绝对路径，Unix 风格 /foo 不算绝对。
+            let configured = |key: &str| match key {
+                "STARTRAIL_DATA_DIR" => Some(PathBuf::from(r"C:\custom\startrail")),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_data_dir(configured, PathBuf::from(r"C:\work")),
+                PathBuf::from(r"C:\custom\startrail")
+            );
+            let blank = |_: &str| Some(PathBuf::from("   "));
+            assert_eq!(
+                resolve_data_dir(blank, PathBuf::from(r"C:\work")),
+                PathBuf::from(r"C:\work").join("startrail-data")
+            );
+            let safe_root = PathBuf::from(r"C:\Users\Fake\AppData\Roaming")
+                .join("StarTrail")
+                .join("startrail-data");
+            for bad in [
+                r"relative\dir",
+                r"\root-relative",
+                "/custom/startrail",
+                "C:relative",
+            ] {
+                assert!(!PathBuf::from(bad).is_absolute());
+                let env = |key: &str| match key {
+                    "STARTRAIL_DATA_DIR" => Some(PathBuf::from(bad)),
+                    "APPDATA" => Some(PathBuf::from(r"C:\Users\Fake\AppData\Roaming")),
+                    _ => None,
+                };
+                assert_eq!(
+                    resolve_data_dir(env, PathBuf::from(r"C:\Windows\System32")),
+                    safe_root
+                );
+            }
+            // APPDATA 优先于 USERPROFILE，且都不会落到 System32。
             let appdata = |key: &str| match key {
                 "APPDATA" => Some(PathBuf::from(r"C:\Users\Fake\AppData\Roaming")),
-                "STARTRAIL_DATA_DIR" => Some(PathBuf::from("relative\\dir")),
+                "USERPROFILE" => Some(PathBuf::from(r"C:\Users\Other")),
+                "STARTRAIL_DATA_DIR" => Some(PathBuf::from(r"relative\dir")),
                 _ => None,
             };
             assert_eq!(
                 resolve_data_dir(appdata, PathBuf::from(r"C:\Windows\System32")),
-                PathBuf::from(r"C:\Users\Fake\AppData\Roaming\StarTrail\startrail-data")
+                safe_root
             );
             let profile = |key: &str| match key {
+                "APPDATA" => Some(PathBuf::from("not-absolute")),
                 "USERPROFILE" => Some(PathBuf::from(r"C:\Users\Fake")),
                 _ => None,
             };
             assert_eq!(
                 resolve_data_dir(profile, PathBuf::from(r"C:\Windows\System32")),
-                PathBuf::from(r"C:\Users\Fake\AppData\Roaming\StarTrail\startrail-data")
+                safe_root
+            );
+            let home_drive = |key: &str| match key {
+                "HOMEDRIVE" => Some(PathBuf::from(r"C:")),
+                "HOMEPATH" => Some(PathBuf::from(r"\Users\Fake")),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_data_dir(home_drive, PathBuf::from(r"C:\Windows\System32")),
+                safe_root
+            );
+            let no_safe_root = |key: &str| match key {
+                "STARTRAIL_DATA_DIR" => Some(PathBuf::from("/custom/startrail")),
+                "APPDATA" => Some(PathBuf::from("relative")),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_data_dir(no_safe_root, PathBuf::from(r"C:\work")),
+                PathBuf::from(r"C:\work").join("startrail-data")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let env = |key: &str| match key {
+                "STARTRAIL_DATA_DIR" => Some(PathBuf::from("/custom/startrail")),
+                _ => None,
+            };
+            assert_eq!(
+                resolve_data_dir(env, PathBuf::from("/work")),
+                PathBuf::from("/custom/startrail")
+            );
+            let blank = |_: &str| Some(PathBuf::from("   "));
+            assert_eq!(
+                resolve_data_dir(blank, PathBuf::from("/work")),
+                PathBuf::from("/work").join("startrail-data")
             );
         }
     }
@@ -1126,23 +1216,105 @@ mod tests {
     fn atomic_writes_survive_concurrent_same_path_updates() {
         let root = temp_root("atomic");
         let path = root.join("state.json");
+        write_json_atomic(&path, &serde_json::json!({"writer": -1, "pad": "x".repeat(512)}))
+            .unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_path = path.clone();
+        let reader_done = done.clone();
+        // 并发读取校验：原子替换保证读者永远看到完整的合法 JSON，不会看到半截文件。
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::Relaxed) {
+                if let Ok(bytes) = std::fs::read(&reader_path) {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&bytes).expect("目标文件出现非原子半截内容");
+                    assert!(v.get("writer").unwrap().as_i64().is_some());
+                    assert_eq!(v["pad"].as_str().unwrap().len(), 512);
+                }
+            }
+        });
+        const WRITERS: u32 = 12;
+        const WRITES_PER_THREAD: u32 = 6;
         let mut handles = Vec::new();
-        for i in 0..12u32 {
+        for i in 0..WRITERS {
             let p = path.clone();
             handles.push(std::thread::spawn(move || {
-                write_json_atomic(
-                    &p,
-                    &serde_json::json!({"writer": i, "pad": "x".repeat(512)}),
-                )
-                .unwrap();
+                for j in 0..WRITES_PER_THREAD {
+                    write_json_atomic(
+                        &p,
+                        &serde_json::json!({"writer": i, "round": j, "pad": "x".repeat(512)}),
+                    )
+                    .unwrap();
+                }
             }));
         }
         for h in handles {
             h.join().unwrap();
         }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(v.get("writer").unwrap().as_u64().is_some());
         let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_existing_target_and_cleans_tmp() {
+        let root = temp_root("atomic-failure");
+        let target = root.join("target.json");
+        // 目标是目录时无法用文件原子替换，必然在 replace_file 阶段失败。
+        std::fs::create_dir_all(&target).unwrap();
+        let sentinel = target.join("keep.txt");
+        std::fs::write(&sentinel, b"original-bytes").unwrap();
+        let err = write_bytes_atomic(&target, b"{\"overwrite\":true}").unwrap_err();
+        // 固定安全错误：不含路径或内容。
+        assert!(!err.to_string().contains("target.json"));
+        assert!(!err.to_string().contains("overwrite"));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"original-bytes");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_secret_writes_stay_encrypted_under_contention() {
+        let root = temp_root("secrets-12way");
+        let store = Arc::new(Store::open(&root).unwrap());
+        let path = store.paths().root().join("secrets.json");
+        let mut handles = Vec::new();
+        for i in 0..12u32 {
+            let s = store.clone();
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..4u32 {
+                    let marker = format!("fake-secret-token-{i:02}-{j:02}");
+                    s.set_auth(StoredAuth {
+                        access_token: marker.clone(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let raw = std::fs::read(&p).unwrap();
+                    assert!(secret::is_protected_envelope(&raw));
+                    assert!(!raw.windows(marker.len()).any(|w| w == marker.as_bytes()));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        assert!(secret::is_protected_envelope(&raw));
+        assert!(store.get_auth().is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(store.paths().root())
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))

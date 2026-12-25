@@ -736,6 +736,27 @@ pub fn build_maven_url(coords: &str, base_url: &str) -> Option<String> {
     Some(format!("{base}{group_path}/{artifact}/{version}/{file}"))
 }
 
+/// 将已通过 `safe_relative_path` 校验的仓库相对路径统一为 `/` 分隔的 URL 组件。
+/// 不依赖 `PathBuf::to_string_lossy()`：Windows 上相对 `PathBuf` 会渲染为 `\`，
+/// 从而破坏 `DownloadDescriptor.path` 的 Maven 仓库相对路径/URL 语义。
+fn safe_maven_repo_rel(input: &str) -> Option<String> {
+    let rel = safe_relative_path(input).ok()?;
+    let mut out = String::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                let s = part.to_str()?;
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(s);
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn maven_repo_path(file_url: &str, base_url: &str) -> Option<String> {
     let base = crate::http::UrlParts::parse(base_url).ok()?;
     let file = crate::http::UrlParts::parse(file_url).ok()?;
@@ -755,7 +776,7 @@ fn maven_repo_path(file_url: &str, base_url: &str) -> Option<String> {
     if rel.is_empty() {
         None
     } else {
-        safe_relative_path(rel).ok().map(|p| p.to_string_lossy().into_owned())
+        safe_maven_repo_rel(rel)
     }
 }
 
@@ -776,7 +797,7 @@ fn coords_repo_path(coords: &str, ext: &str) -> Option<String> {
         None => format!("{artifact}-{version}.{ext}"),
     };
     let rel = format!("{}/{artifact}/{version}/{file}", group.replace('.', "/"));
-    safe_relative_path(&rel).ok().map(|p| p.to_string_lossy().into_owned())
+    safe_maven_repo_rel(&rel)
 }
 
 /// 普通 classpath artifact（含 Fabric / 旧版 Maven 坐标回退与顶层 sha1/size）。
@@ -1518,6 +1539,135 @@ mod tests {
         assert!(regex_is_match(r"^11\.[0-9]+$", "11.3"));
         assert!(regex_is_match(r"Windows 10", "Windows 10 Pro"));
         assert!(!regex_is_match(r"^(", "10.0"));
+    }
+
+    #[test]
+    fn maven_repo_relative_paths_always_use_forward_slashes() {
+        let ctx = VersionContext::default();
+        let expected = "net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar";
+        assert_eq!(safe_maven_repo_rel(expected), Some(expected.into()));
+        assert_eq!(
+            safe_maven_repo_rel(r"net\fabricmc\.\fabric-loader//0.16.10\fabric-loader-0.16.10.jar"),
+            Some(expected.into())
+        );
+        for bad in [
+            "../escape.jar",
+            "com/example/../../evil.jar",
+            "/abs/path.jar",
+            "C:/evil.jar",
+            r"\\server\share\evil.jar",
+            "net/fabricmc/CON.jar",
+        ] {
+            assert_eq!(safe_maven_repo_rel(bad), None, "should reject {bad:?}");
+        }
+
+        // Maven 回退（base URL 与 direct URL 分支）始终产出 '/' 相对路径
+        let fabric = LibrarySpec {
+            name: "net.fabricmc:fabric-loader:0.16.10".into(),
+            url: Some("https://maven.fabricmc.net/".into()),
+            ..Default::default()
+        };
+        let spec = library_artifact_spec(&fabric, &ctx).unwrap();
+        assert_eq!(spec.path.as_deref(), Some(expected));
+        assert_eq!(spec.url, format!("https://maven.fabricmc.net/{expected}"));
+        let direct = LibrarySpec {
+            url: Some("https://maven.fabricmc.net/releases".into()),
+            ..fabric.clone()
+        };
+        let direct_spec = library_artifact_spec(&direct, &ctx).unwrap();
+        assert_eq!(direct_spec.path.as_deref(), Some(expected));
+        assert_eq!(direct_spec.url, "https://maven.fabricmc.net/releases");
+
+        // 旧版 native classifier 的 Maven 回退同样使用 '/' 相对路径
+        let native = LibrarySpec {
+            name: "org.lwjgl:lwjgl:2.9.3".into(),
+            natives: Some(BTreeMap::from([("windows".into(), "natives-windows-${arch}".into())])),
+            ..Default::default()
+        };
+        let native_spec = library_native_spec(&native, &ctx, true).unwrap();
+        let expected_native = "org/lwjgl/lwjgl/2.9.3/lwjgl-2.9.3-natives-windows-64.jar";
+        assert_eq!(native_spec.path.as_deref(), Some(expected_native));
+        assert_eq!(native_spec.url, format!("https://libraries.minecraft.net/{expected_native}"));
+    }
+
+    #[test]
+    fn library_destinations_use_native_components_and_validate_paths() {
+        let (root, paths) = temp_paths("native-dest");
+        let ctx = VersionContext::default();
+        let rel = Path::new("net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar");
+        let expected_dest = contained_join(&paths.libraries_dir(), rel).unwrap();
+        let expected_display = [
+            "net", "fabricmc", "fabric-loader", "0.16.10", "fabric-loader-0.16.10.jar",
+        ].join(&std::path::MAIN_SEPARATOR.to_string());
+
+        let fallback = LibrarySpec {
+            name: "net.fabricmc:fabric-loader:0.16.10".into(),
+            url: Some("https://maven.fabricmc.net/".into()),
+            ..Default::default()
+        };
+        let spec = library_artifact_spec(&fallback, &ctx).unwrap();
+        assert_eq!(library_dest_path(&spec).unwrap(), rel);
+        assert_eq!(library_dest_path(&spec).unwrap().to_string_lossy(), expected_display);
+
+        // 显式元数据 path 经 safe_relative_path 转成原生组件，与 Maven 回退路径严格分离
+        let explicit_native_path = "org/lwjgl/lwjgl/2.9.3/lwjgl-2.9.3-natives-windows-x64.jar";
+        let json = VersionJson {
+            id: "1.20.1".into(),
+            main_class: Some("net.minecraft.client.main.Main".into()),
+            assets: Some("1.20".into()),
+            asset_index: Some(AssetIndexSpec { id: "1.20".into(), ..Default::default() }),
+            libraries: vec![
+                fallback,
+                LibrarySpec {
+                    name: "org.lwjgl:lwjgl:2.9.3".into(),
+                    natives: Some(BTreeMap::from([("windows".into(), "natives-windows-${arch}".into())])),
+                    downloads: Some(LibraryDownloads {
+                        classifiers: BTreeMap::from([(
+                            "natives-windows-x64".into(),
+                            DownloadDescriptor {
+                                url: format!("https://libraries.minecraft.net/{explicit_native_path}"),
+                                path: Some(explicit_native_path.into()),
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let resolved = merge_version_chain(&[json], "1.20.1", &ctx).unwrap();
+        let regular = collect_regular_library_work(&paths, &resolved, &ctx).unwrap();
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].2, expected_dest);
+        let cp = classpath_files(&paths, &resolved, &ctx).unwrap();
+        assert_eq!(cp.len(), 2);
+        assert_eq!(cp[1], expected_dest);
+        let natives = collect_native_library_work(&paths, &resolved, &ctx).unwrap();
+        assert_eq!(natives.len(), 1);
+        assert_eq!(
+            natives[0].2,
+            contained_join(
+                &native_jars_cache_dir(&paths).unwrap(),
+                Path::new("lwjgl-2.9.3-natives-windows-x64.jar"),
+            ).unwrap()
+        );
+
+        for bad in [
+            "../escape.jar",
+            "com/example/../../evil.jar",
+            "/abs/evil.jar",
+            "C:/evil.jar",
+            "net/fabricmc/CON.jar",
+            "net/fabricmc/not-a-jar.txt",
+        ] {
+            assert!(
+                library_dest_path(&DownloadDescriptor { path: Some(bad.into()), ..Default::default() }).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

@@ -4,7 +4,7 @@
 use crate::config::{write_json_atomic, InstanceCreate, Store};
 use crate::error::{CoreError, Result};
 use crate::model::{LoaderType, ModpackMeta, MrpackMeta};
-use crate::mods::{download_policy_for, verify_mrpack_file};
+use crate::mods::{download_policy_for, safe_slash_key, verify_mrpack_file};
 use crate::paths::{contained_join, safe_relative_path};
 use crate::tasks::TaskContext;
 use crate::ziputil::read_manifest_from_zip;
@@ -330,10 +330,8 @@ fn classify_files(index: &MrpackIndexRaw, warnings: &mut Vec<String>) -> Result<
     let mut seen = HashSet::new();
     let mut files = Vec::with_capacity(index.files.len());
     for raw in &index.files {
-        let posix = safe_relative_path(&raw.path)
-            .map_err(|_| CoreError::Zip(format!("files[].path 不安全: {}", raw.path)))?
-            .to_string_lossy()
-            .into_owned();
+        let posix = safe_slash_key(&raw.path)
+            .map_err(|_| CoreError::Zip(format!("files[].path 不安全: {}", raw.path)))?;
         let key = posix.to_ascii_lowercase();
         if !seen.insert(key) {
             return Err(CoreError::Zip(format!("modrinth.index.json 包含重复路径: {posix}")));

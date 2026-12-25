@@ -54,8 +54,12 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut w = ZipWriter::new(&mut buf);
         for (name, data) in entries {
             let opt = FileOptions::<()>::default().compression_method(CompressionMethod::Deflated);
-            w.start_file(*name, opt).unwrap();
-            w.write_all(data).unwrap();
+            if name.ends_with('/') {
+                w.add_directory(*name, opt).unwrap();
+            } else {
+                w.start_file(*name, opt).unwrap();
+                w.write_all(data).unwrap();
+            }
         }
         w.finish().unwrap();
     }
@@ -1217,5 +1221,178 @@ fn mrpack_rejects_exact_raw_duplicate_in_inspect_and_pick() {
     assert!(err.contains("完全相同 raw 文件名"), "{err}");
     let (_, _, _, provider) = make_provider(&root);
     assert!(provider.pick_mrpack(path).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---- 跨平台路径键规范化语义回归（Windows CI 反斜杠 PathBuf 与 ZIP/manifest `/` 键一致） ----
+
+#[test]
+fn slash_key_is_host_independent_and_preserves_safety() {
+    for key in [
+        "overrides/config/pack.cfg",
+        "overrides/mods/a.jar",
+        "nested/overrides/config/deep/x.cfg",
+    ] {
+        // safe_relative_path 产出宿主原生分隔符的 PathBuf（Windows 上为 `\`），
+        // slash_key 必须在任何平台都还原为同一 `/` 分隔规范键。
+        let native = safe_relative_path(key).unwrap();
+        assert_eq!(slash_key(&native).unwrap(), key);
+        assert_eq!(safe_slash_key(key).unwrap(), key);
+    }
+    assert_eq!(
+        safe_slash_key("nested\\overrides\\config/pack.cfg").unwrap(),
+        "nested/overrides/config/pack.cfg"
+    );
+    assert_eq!(
+        safe_slash_key("./overrides//config/a.cfg").unwrap(),
+        "overrides/config/a.cfg"
+    );
+    assert!(slash_key(Path::new("")).is_err());
+    assert!(slash_key(Path::new("..")).is_err());
+    assert!(slash_key(Path::new("/abs")).is_err());
+    assert!(safe_slash_key("overrides/../evil.jar").is_err());
+    assert!(safe_slash_key("a\\..\\evil.jar").is_err());
+    assert!(safe_slash_key("C:/evil.jar").is_err());
+}
+
+#[test]
+fn cf_zip_nested_overrides_manifest_slash_keys_and_safety() {
+    let root = temp_root("cfnested");
+    std::fs::create_dir_all(&root).unwrap();
+    let zip_path = root.join("nested.zip");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&cf_zip_manifest(&[])).unwrap();
+    // manifest 中的嵌套 overrides 目录带反斜杠，必须规范化为 `/` 键而非按宿主分隔符输出。
+    json["overrides"] = serde_json::json!("pack\\overrides");
+    let manifest = serde_json::to_vec(&json).unwrap();
+
+    let bytes = zip_bytes(&[
+        ("manifest.json", &manifest),
+        ("pack/overrides/", b""),
+        ("pack/overrides/config/", b""),
+        ("pack/overrides/config/pack.cfg", b"CFG"),
+        ("pack/overrides/mods/nested.jar", b"JAR"),
+        ("server-overrides/server.properties", b"S"),
+    ]);
+    std::fs::write(&zip_path, &bytes).unwrap();
+    let inspection = cf_zip::inspect_cf_zip(&zip_path).unwrap();
+    assert_eq!(inspection.overrides_prefix, "pack/overrides");
+    assert_eq!(inspection.override_files, ["config/pack.cfg", "mods/nested.jar"]);
+    assert_eq!(inspection.ignored_server_overrides, ["server.properties"]);
+    assert!(!inspection.overrides_prefix.contains('\\'));
+    assert!(inspection.override_files.iter().all(|p| !p.contains('\\')));
+
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    assert_eq!(cf_zip::import_overrides(&zip_path, &game, &inspection, None).unwrap(), 2);
+    assert_eq!(std::fs::read(game.join("config/pack.cfg")).unwrap(), b"CFG");
+    assert_eq!(std::fs::read(game.join("mods/nested.jar")).unwrap(), b"JAR");
+    assert!(!game.join("server.properties").exists());
+    assert!(cf_zip::import_overrides(&zip_path, &game, &inspection, None).is_err());
+
+    // raw traversal / 绝对路径 / 大小写别名 / 文件目录冲突一律严格拒绝。
+    std::fs::write(&zip_path, zip_bytes(&[
+        ("manifest.json", &manifest),
+        ("pack/overrides/../evil.jar", b"E"),
+    ])).unwrap();
+    assert!(cf_zip::inspect_cf_zip(&zip_path).is_err());
+    std::fs::write(&zip_path, zip_bytes(&[
+        ("manifest.json", &manifest),
+        ("/abs/evil.jar", b"E"),
+    ])).unwrap();
+    assert!(cf_zip::inspect_cf_zip(&zip_path).is_err());
+    std::fs::write(&zip_path, zip_bytes(&[
+        ("manifest.json", &manifest),
+        ("pack/overrides/config/a.cfg", b"1"),
+        ("pack/overrides/config/A.CFG", b"2"),
+    ])).unwrap();
+    assert!(cf_zip::inspect_cf_zip(&zip_path).is_err());
+    std::fs::write(&zip_path, zip_bytes(&[
+        ("manifest.json", &manifest),
+        ("pack/overrides/config", b"F"),
+        ("pack/overrides/config/pack.cfg", b"C"),
+    ])).unwrap();
+    assert!(cf_zip::inspect_cf_zip(&zip_path).is_err());
+    let mut bad_manifest: serde_json::Value = serde_json::from_slice(&cf_zip_manifest(&[])).unwrap();
+    bad_manifest["overrides"] = serde_json::json!("pack/../overrides");
+    std::fs::write(&zip_path, zip_bytes(&[
+        ("manifest.json", &serde_json::to_vec(&bad_manifest).unwrap()),
+    ])).unwrap();
+    assert!(cf_zip::inspect_cf_zip(&zip_path).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn mrpack_canonical_slash_layers_optional_and_conflicts() {
+    let root = temp_root("mrkeys");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("keys.mrpack");
+    let official = vec!["https://cdn.modrinth.com/data/x/versions/1/f.jar".into()];
+    let index = mrpack_index("fabric-loader", &[], &[
+        mrpack_file("mods\\required.jar", "required", false, 3, &official),
+        mrpack_file("mods/optional.jar", "optional", false, 4, &official),
+        mrpack_file("mods/server.jar", "unsupported", false, 5, &official),
+    ]);
+    std::fs::write(&path, zip_bytes(&[
+        ("modrinth.index.json", &index),
+        ("overrides/", b""),
+        ("overrides/config/", b""),
+        ("overrides/config/common.cfg", b"C"),
+        ("overrides/config/shared.cfg", b"1"),
+        ("client-overrides/config/shared.cfg", b"2"),
+        ("server-overrides/server.properties", b"S"),
+    ])).unwrap();
+    let info = mrpack::inspect_mrpack(&path).unwrap();
+    assert_eq!(info.required_files[0].path, "mods/required.jar");
+    assert_eq!(info.optional_files[0].path, "mods/optional.jar");
+    assert_eq!(info.skipped_files.len(), 1);
+    assert_eq!(info.skipped_files[0].path, "mods/server.jar");
+    assert!(info.metadata.files.iter().all(|f| !f.path.contains('\\')));
+
+    // common/client 合法覆盖：client-overrides 胜出，server-overrides 被忽略。
+    assert_eq!(info.overrides.entries.len(), 2);
+    assert!(info.overrides.common && info.overrides.client && info.overrides.server);
+    assert_eq!(info.overrides.ignored_server_entries, ["server.properties"]);
+    assert!(info.overrides.entries.iter().all(|e| !e.path.contains('\\')));
+    let shared = info.overrides.entries.iter().find(|e| e.path == "config/shared.cfg").unwrap();
+    assert_eq!(shared.layer, "client-overrides");
+
+    let chosen = mrpack::select_optional_files(&info, &["mods/optional.jar".into()]).unwrap();
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].path, "mods/optional.jar");
+    // optional 选择参数与检查产物必须使用同一种 canonical slash 格式。
+    assert!(mrpack::select_optional_files(&info, &["mods\\optional.jar".into()]).is_err());
+
+    // 大小写重复（manifest 与 overrides）、raw traversal、下载与覆盖大小写冲突均拒绝。
+    let case_index = mrpack_index("fabric-loader", &[], &[
+        mrpack_file("mods/A.jar", "required", false, 3, &official),
+        mrpack_file("mods/a.jar", "required", false, 3, &official),
+    ]);
+    std::fs::write(&path, zip_bytes(&[("modrinth.index.json", &case_index)])).unwrap();
+    assert!(mrpack::inspect_mrpack(&path).is_err());
+    let traversal_index = mrpack_index("fabric-loader", &[], &[
+        mrpack_file("mods/../evil.jar", "required", false, 3, &official),
+    ]);
+    std::fs::write(&path, zip_bytes(&[("modrinth.index.json", &traversal_index)])).unwrap();
+    assert!(mrpack::inspect_mrpack(&path).is_err());
+    std::fs::write(&path, zip_bytes(&[
+        ("modrinth.index.json", &index),
+        ("overrides/../evil.jar", b"E"),
+    ])).unwrap();
+    assert!(mrpack::inspect_mrpack(&path).is_err());
+    std::fs::write(&path, zip_bytes(&[
+        ("modrinth.index.json", &index),
+        ("overrides/config/A.cfg", b"1"),
+        ("overrides/config/a.cfg", b"2"),
+    ])).unwrap();
+    assert!(mrpack::inspect_mrpack(&path).is_err());
+    let conflict_index = mrpack_index("fabric-loader", &[], &[
+        mrpack_file("config/Shared.cfg", "required", false, 3, &official),
+    ]);
+    std::fs::write(&path, zip_bytes(&[
+        ("modrinth.index.json", &conflict_index),
+        ("client-overrides/config/shared.cfg", b"2"),
+    ])).unwrap();
+    assert!(mrpack::inspect_mrpack(&path).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }

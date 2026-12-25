@@ -410,6 +410,47 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// 按完整 canonical 路径组件比较实际启动参数中的路径与期望路径：
+/// 两侧都必须真实存在且类型一致，Windows 下仅忽略路径组件大小写差异，
+/// 不允许只检查文件名/后缀，也不掩盖真实路径错误。
+fn assert_exact_existing_path(actual: &str, expected: &Path, expect_dir: bool) {
+    let actual_path = Path::new(actual);
+    assert!(actual_path.is_absolute(), "路径必须是绝对路径: {actual}");
+    let actual_real = actual_path.canonicalize().unwrap_or_else(|e| {
+        panic!("实际路径不存在或无法 canonicalize: {actual}: {e}")
+    });
+    let expected_real = expected.canonicalize().unwrap_or_else(|e| {
+        panic!("期望路径不存在或无法 canonicalize: {}: {e}", expected.display())
+    });
+    if cfg!(windows) {
+        let a: Vec<String> = actual_real
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let e: Vec<String> = expected_real
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(a, e, "实际路径未指向期望文件: actual={actual}, expected={}", expected.display());
+    } else {
+        assert_eq!(
+            actual_real, expected_real,
+            "实际路径未指向期望文件: actual={actual}, expected={}",
+            expected.display()
+        );
+    }
+    assert_eq!(
+        actual_real.is_dir(),
+        expect_dir,
+        "路径类型不符: {actual}"
+    );
+    assert_eq!(
+        actual_real.is_file(),
+        !expect_dir,
+        "路径类型不符: {actual}"
+    );
+}
+
 #[test]
 fn legacy_placeholders_and_single_cp() {
     let fx = Fixture::new("legacy", "1.7.10", true);
@@ -430,7 +471,13 @@ fn legacy_placeholders_and_single_cp() {
     assert_eq!(arg_value(&args, "--uuid"), Some(expected_uuid.as_str()));
     assert_eq!(arg_value(&args, "--accessToken"), Some(FAKE_TOKEN));
     assert_eq!(arg_value(&args, "--userProperties"), Some("{}"));
-    assert!(arg_value(&args, "--gameAssets").unwrap().ends_with("assets/virtual/legacy"));
+    assert_eq!(args.iter().filter(|a| a.as_str() == "--gameAssets").count(), 1);
+    let paths = fx.store.paths();
+    let expected_assets = paths.assets_dir();
+    let expected_legacy = expected_assets.join("virtual").join("legacy");
+    assert_eq!(expected_legacy, crate::version::legacy_virtual_dir(&paths).unwrap());
+    assert_exact_existing_path(arg_value(&args, "--assetsDir").unwrap(), &expected_assets, true);
+    assert_exact_existing_path(arg_value(&args, "--gameAssets").unwrap(), &expected_legacy, true);
     assert!(args.iter().any(|a| a == &format!("-Dlog4j.configurationFile={}", fx.logging_file.display())));
     assert!(args.contains(&"-Xmx2048M".to_string()));
     assert!(args.contains(&"-Xms512M".to_string()));
@@ -1202,7 +1249,20 @@ fn with_resolver_fn_uses_real_adapter_end_to_end() {
     assert_eq!(args.get(opens_pos + 1).map(String::as_str), Some("java.base/java.lang=ALL-UNNAMED"));
     assert_eq!(args.iter().filter(|a| a.as_str() == "-cp").count(), 1);
     assert_eq!(arg_value(&args, "--forge"), Some("1"));
-    assert!(args.iter().any(|a| a == &format!("-Dlog4j.configurationFile={}", paths.assets_dir().join("log_configs/client-1.20.1.xml").display())));
+    let log4j_args: Vec<&str> = args
+        .iter()
+        .filter(|a| a.starts_with("-Dlog4j.configurationFile="))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(log4j_args.len(), 1, "应只有唯一 -Dlog4j.configurationFile 参数: {args:?}");
+    assert_eq!(
+        args.iter().filter(|a| a.as_str() == "-Dlog4j.configurationFile").count(),
+        0,
+        "不应存在无值 log4j 参数: {args:?}"
+    );
+    let actual_log = log4j_args[0].strip_prefix("-Dlog4j.configurationFile=").unwrap();
+    let expected_log = paths.assets_dir().join("log_configs").join("client-1.20.1.xml");
+    assert_exact_existing_path(actual_log, &expected_log, false);
     let preview = res.command_preview.unwrap();
     assert!(!preview.contains(FAKE_TOKEN));
     assert!(!preview.contains(FAKE_XUID));

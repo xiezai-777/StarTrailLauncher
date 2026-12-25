@@ -21,7 +21,7 @@ jobs:
           rustc --version
           cargo --version
       - name: Test all Rust code
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Build native EXE (release)
         run: cargo build --release --locked -p startrail-app --target x86_64-pc-windows-msvc
       - name: Package and enforce size budget

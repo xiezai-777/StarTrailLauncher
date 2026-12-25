@@ -47,7 +47,7 @@ Windows x64 真机 CI 与体积门限见 `.github/workflows/rust-windows.yml`（
 
 ## 当前验证状态与未验证边界
 
-- **已验证**：Linux 下 `cargo test --workspace --offline --locked` 全部通过（含 188 项单测/集成测试，覆盖认证安全、Java provider、原版安装、启动命令与模组/ZIP 安全）；`cargo check --workspace --offline --locked` 与 `cargo build --release --workspace --offline --locked` 通过；`x86_64-pc-windows-gnu` 交叉 `cargo check` 通过。
+- **已验证**：Linux 下 `cargo test --workspace --offline --locked` 全部通过（含 195 项单测/集成测试，覆盖认证安全、Java provider、原版安装、启动命令与模组/ZIP 安全）；`cargo check --workspace --offline --locked` 与 `cargo build --release --workspace --offline --locked` 通过；`x86_64-pc-windows-gnu` 交叉 `cargo check` 通过。
 - **Linux 尺寸参考**：Release `startrail-app` 约 6.5 MiB，`zip -9` 约 5.2 MiB。仅为本地参考，Windows MSVC 静态 CRT 结果以 GitHub Actions 实测为准。
 - **尚未验证**：真实 Windows GUI 启动、真实进入游戏、真实 Microsoft 账号登录、真实官方游戏/模组下载与安装。测试全部使用 fake transport / 本地 fixture，不连接真实账号或第三方服务；不宣称 Windows 图形界面或游戏运行已成功。
 - **待合并**：UI worker 的模组新增界面仍在独立工作区收尾；本次主干交付保持既有 UI 业务流程不变，仅完成真实 `AppService` composition、四个 `ModProvider` trait wrapper 真实接线与 `cancel_device` 接线，等待最终 UI 文件合并后再做整体回归。

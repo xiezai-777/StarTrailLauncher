@@ -7,6 +7,7 @@ use crate::constants::{
 };
 use crate::error::{CoreError, Result};
 use crate::model::{LoaderType, RequiredFile};
+use crate::mods::{safe_slash_key, slash_key};
 use crate::paths::{contained_join, safe_relative_path};
 use crate::ziputil::{
     has_dos_reparse_points, read_manifest_from_zip, validate_entry_name, validate_zip_reader,
@@ -142,7 +143,7 @@ pub(crate) fn validate_all_entries<R: Read + Seek>(
         if !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
             return Err(CoreError::Zip("ZIP 压缩算法不受支持".into()));
         }
-        let posix = rel.to_string_lossy().into_owned();
+        let posix = slash_key(&rel)?;
         let key = posix.to_ascii_lowercase();
         if !seen.insert(key.clone()) {
             return Err(CoreError::Zip(format!("ZIP 存在重复或大小写冲突条目: {posix}")));
@@ -174,17 +175,22 @@ pub(crate) fn validate_all_entries<R: Read + Seek>(
         }
         out.push((i, posix, size, is_dir));
     }
-    for file in &files {
-        for (sep, _) in file.match_indices('/') {
-            if dirs.contains(&file[..sep]) {
-                return Err(CoreError::Zip("ZIP 文件与目录路径冲突".into()));
-            }
+    // 与 ziputil::extract_zip_safe 一致：允许合法的显式/隐式目录祖先；
+    // 拒绝同路径 file/dir（由 seen 覆盖大小写别名）以及任何路径的父级是文件。
+    for key in &files {
+        if dirs.contains(key) {
+            return Err(CoreError::Zip("ZIP 文件与目录路径冲突".into()));
         }
     }
-    for dir in &dirs {
-        for (sep, _) in dir.match_indices('/') {
-            if files.contains(&dir[..sep]) {
-                return Err(CoreError::Zip("ZIP 文件与目录路径冲突".into()));
+    for (set, label) in [
+        (&files, "ZIP 文件互为路径前缀冲突"),
+        (&dirs, "ZIP 文件与目录路径冲突"),
+    ] {
+        for key in set {
+            for (sep, _) in key.match_indices('/') {
+                if files.contains(&key[..sep]) {
+                    return Err(CoreError::Zip(label.into()));
+                }
             }
         }
     }
@@ -228,9 +234,8 @@ fn validate_manifest(raw: &[u8]) -> Result<(CfZipManifest, CfLoader, String)> {
         .find(|m| m.primary)
         .unwrap_or(&manifest.minecraft.mod_loaders[0]);
     let loader = parse_loader_id(&primary.id)?;
-    let overrides = safe_relative_path(&manifest.overrides)
+    let overrides_prefix = safe_slash_key(&manifest.overrides)
         .map_err(|_| CoreError::Zip("manifest.json overrides 目录不安全".into()))?;
-    let overrides_prefix = overrides.to_string_lossy().into_owned();
     Ok((manifest, loader, overrides_prefix))
 }
 

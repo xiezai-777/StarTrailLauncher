@@ -30,7 +30,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -852,6 +852,33 @@ impl ModProvider for NativeModProvider {
 
 // ---- 辅助数据结构与映射 ----
 
+/// 将已通过 `safe_relative_path` / `validate_entry_name` 校验的相对路径规范化为
+/// host-independent 的 `/` 分隔键（逐 `Normal(path component)` UTF-8 join `/`）。
+/// 不能依赖 `PathBuf::to_string_lossy()`：Windows 上产物使用 `\`，与 ZIP 条目名、
+/// manifest 路径及所有 `/` 前缀/冲突比较不一致，会造成 overrides 丢失与覆盖检查失效。
+/// 写入磁盘时仍须经 `safe_relative_path` + `contained_join` 构造 `PathBuf`。
+pub(crate) fn slash_key(rel: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| CoreError::Path("路径不是合法 UTF-8".into()))?;
+                parts.push(s.to_owned());
+            }
+            _ => return Err(CoreError::Path("路径包含不允许的组件".into())),
+        }
+    }
+    if parts.is_empty() {
+        return Err(CoreError::Path("相对路径为空".into()));
+    }
+    Ok(parts.join("/"))
+}
+
+/// 校验外部相对路径字符串并直接产出 canonical slash key；不绕过 `safe_relative_path`。
+pub(crate) fn safe_slash_key(raw: &str) -> Result<String> {
+    slash_key(&safe_relative_path(raw)?)
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct CFData<T> {
     data: T,
@@ -1291,7 +1318,7 @@ fn validate_mod_file_name(file_name: &str) -> Result<String> {
     if !(lower.ends_with(".jar") || lower.ends_with(".jar.disabled")) {
         return Err(CoreError::Path("仅支持 .jar 或 .jar.disabled 模组文件".into()));
     }
-    Ok(rel.to_string_lossy().into_owned())
+    slash_key(&rel)
 }
 
 fn sanitize_download_name(file_name: &str) -> Result<String> {
@@ -1569,7 +1596,7 @@ fn cf_safe_file_name(raw: &str) -> Result<String> {
     if rel.components().count() != 1 {
         return Err(CoreError::Path(format!("invalid CF API fileName (must be single layer): {raw}")));
     }
-    Ok(rel.to_string_lossy().into_owned())
+    slash_key(&rel)
 }
 
 /// 按 CF 官方项目 classId 与真实文件名扩展名判定内容目录；未知/不匹配一律明确拒绝。
