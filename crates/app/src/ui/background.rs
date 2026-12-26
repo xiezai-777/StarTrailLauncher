@@ -382,6 +382,27 @@ pub fn load_stored_image(root: &std::path::Path, rel: &str) -> Result<ImageData,
     )))
 }
 
+/// Bundled original art. The bytes are local, bounded and decoded only when the Home
+/// scene first needs a texture; no external asset or network is required.
+pub const BUILTIN_WALLPAPER_JPEG: &[u8] = include_bytes!("../../assets/startrail-valley.jpg");
+
+pub fn load_builtin_wallpaper() -> Result<ImageData, String> {
+    if BUILTIN_WALLPAPER_JPEG.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("内置壁纸超过大小限制".into());
+    }
+    let format = image::ImageFormat::Jpeg;
+    header_dimensions(BUILTIN_WALLPAPER_JPEG, format)?;
+    let img = decode_checked(BUILTIN_WALLPAPER_JPEG, format)?;
+    check_texture_size(img.width(), img.height())?;
+    let rgba = img.to_rgba8();
+    Ok(ImageData::Color(std::sync::Arc::new(
+        egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        ),
+    )))
+}
+
 fn premul_alpha(c: Color32, factor: f32) -> Color32 {
     let [r, g, b, a] = c.to_array();
     let k = factor.clamp(0.0, 1.0);
@@ -451,6 +472,13 @@ pub fn paint_user_background(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundled_original_wallpaper_decodes_within_texture_budget() {
+        let decoded = super::load_builtin_wallpaper().expect("bundled JPEG must decode");
+        assert_eq!(decoded.size(), [1672, 941]);
+        assert!(super::BUILTIN_WALLPAPER_JPEG.len() < 1024 * 1024);
+    }
+
     use super::*;
     use crate::ui::theme;
     use startrail_core::model::ThemeMode;
