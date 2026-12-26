@@ -47,6 +47,9 @@ use versions::VersionsUi;
 use widgets::BannerLevel;
 use worker::{AccountOutcome, Payload, RequestKind, UiEvent, Worker};
 
+const SIDEBAR_WIDTH: f32 = 176.0;
+const COMPACT_BREAKPOINT: f32 = 820.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -899,7 +902,8 @@ impl StarTrailApp {
             self.page = pg;
         }
 
-        let compact = ui.available_width() < 860.0;
+        let window_w = ui.available_width();
+        let compact = window_w < COMPACT_BREAKPOINT;
         if compact {
             self.draw_compact_top_nav(&ctx, ui, &p);
         } else {
@@ -912,14 +916,13 @@ impl StarTrailApp {
             .frame(egui::Frame::default().fill(p.bg))
             .show(ui, |ui| {
                 // 背景最先绘制，始终位于所有文字与控件之下；不使用透明窗口或系统玻璃合成。
-                // 首页默认程序化背景只保留 hero 右侧景观，画布保持中性；用户显式调过的背景与自选图片照常生效。
+                // 默认程序化背景在全站保持克制中性画布（首页视觉仅留给 Hero 舞台，下载/版本/日志/设置等功能页保持纯净中性背景）；
+                // 当用户显式调整程序化背景亮度/透明度或自选背景图片时照常生效。
                 let default_procedural = (appearance.background_brightness - 1.0).abs() < 0.01
                     && (appearance.background_opacity - 0.85).abs() < 0.01;
                 match appearance.background {
                     startrail_core::model::BackgroundKind::Procedural => {
-                        if appearance.background_opacity > 0.01
-                            && (self.page != Page::Home || !default_procedural)
-                        {
+                        if appearance.background_opacity > 0.01 && !default_procedural {
                             art::draw_background(ui, &p, &appearance, time);
                         }
                     }
@@ -931,14 +934,14 @@ impl StarTrailApp {
                                 Some((&tex, appearance.background_brightness, appearance.background_opacity)),
                                 &p,
                             );
-                        } else if appearance.background_image.is_some() {
+                        } else if appearance.background_image.is_some() && self.page == Page::Home {
                             art::draw_background(ui, &p, &appearance, time);
                         }
                     }
                     startrail_core::model::BackgroundKind::None => {}
                 }
 
-                let pad = if compact { 14.0 } else { 24.0 };
+                let pad = if window_w < 960.0 { 16.0 } else { 24.0 };
                 let content_rect = ui.available_rect_before_wrap().shrink(pad);
                 ui.allocate_rect(content_rect, egui::Sense::hover());
                 let mut content = ui.new_child(
@@ -997,7 +1000,10 @@ impl StarTrailApp {
     }
 
     fn draw_compact_top_nav(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
-        let reduced_motion = self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
+        let reduced_motion =
+            self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
+        let active_tasks = self.active_task_count();
+        let active_procs = self.active_running_count();
         let resp = egui::Panel::top("top_nav")
             .frame(
                 egui::Frame::default()
@@ -1008,33 +1014,69 @@ impl StarTrailApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    let (badge, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    ui.painter().rect_filled(badge, egui::CornerRadius::same(7), p.brand_bg);
-                    icons::paint(ui.painter(), badge.shrink(4.0), icons::Icon::Brand, p.brand_fg);
-                    ui.add_space(3.0);
-                    ui.label(TextToken::Button.rich_text(ui.ctx(), "星轨 StarTrail").color(p.text));
-                    ui.add_space(6.0);
+                    let (badge, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge, egui::CornerRadius::same(6), p.brand_bg);
+                    icons::paint(
+                        ui.painter(),
+                        badge.shrink(4.0),
+                        icons::Icon::Brand,
+                        p.brand_fg,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        TextToken::BodyStrong
+                            .rich_text(ui.ctx(), "星轨 StarTrail")
+                            .color(p.text),
+                    );
+                    ui.add_space(8.0);
 
                     let nav_font = TextToken::Button.font_id(ui.ctx());
-                    let pill_r = egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
+                    let pill_r =
+                        egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 8.0) as u8);
                     for page in Page::ALL {
                         let active = self.page == page;
                         let font = nav_font.clone();
                         let label = page.label();
                         let tw = ui.fonts_mut(|f| {
-                            f.layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE).size().x
+                            f.layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE)
+                                .size()
+                                .x
                         });
                         let (rect, item_resp) = ui.allocate_exact_size(
                             egui::vec2((tw + 16.0).ceil(), 28.0),
                             egui::Sense::click(),
                         );
-                        let hover = if reduced_motion { if item_resp.hovered() { 1.0 } else { 0.0 } }
-                            else { ctx.animate_bool_with_time(item_resp.id.with("hover-tone"), item_resp.hovered(), 0.14) };
-                        let fill = if active { p.accent_soft }
-                            else { theme::blend(p.sidebar_bg, p.surface_elevated, hover) };
+                        let hovered = item_resp.hovered();
+                        let pressed = item_resp.is_pointer_button_down_on();
+                        let hover = if reduced_motion {
+                            if hovered { 1.0 } else { 0.0 }
+                        } else {
+                            ctx.animate_bool_with_time(
+                                item_resp.id.with("hover-tone"),
+                                hovered,
+                                0.14,
+                            )
+                        };
+                        let fill = if active {
+                            if pressed {
+                                theme::blend(p.accent_soft, p.accent, 0.14)
+                            } else if hovered {
+                                theme::blend(p.accent_soft, p.accent, 0.06)
+                            } else {
+                                p.accent_soft
+                            }
+                        } else if pressed {
+                            theme::blend(p.surface_elevated, p.border_subtle, 0.35)
+                        } else if hover > 0.001 {
+                            theme::blend(p.sidebar_bg, p.surface_elevated, hover)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
                         let fg = if active {
                             p.accent_soft_text
-                        } else if item_resp.hovered() {
+                        } else if hovered || pressed {
                             p.text
                         } else {
                             p.muted
@@ -1048,67 +1090,134 @@ impl StarTrailApp {
                             widgets::focus_stroke(p, &item_resp),
                             egui::StrokeKind::Outside,
                         );
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            font,
+                            fg,
+                        );
+                        if page == Page::Download && active_tasks > 0 {
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
+                                2.5,
+                                p.accent,
+                            );
+                        } else if page == Page::Logs && active_procs > 0 {
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
+                                2.5,
+                                p.ok,
+                            );
+                        }
                         item_resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, label.to_owned())
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                label.to_owned(),
+                            )
                         });
-                        if item_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if item_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.page = page;
                         }
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (t_icon, t_lbl) = if self.settings.theme == ThemeMode::Dark {
+                    let draw_right = |app: &mut Self, ui: &mut egui::Ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (t_icon, t_lbl) = if app.settings.theme == ThemeMode::Dark {
                             (icons::Icon::Sun, "浅色")
                         } else {
                             (icons::Icon::Moon, "深色")
                         };
                         if icons::quiet_button(ui, t_icon, t_lbl, p, true) {
-                            self.toggle_theme(ctx);
+                            app.toggle_theme(ctx);
                         }
-                        if account_center::draw_compact_account_pill(ui, p, &self.account).clicked() {
-                            self.dialogs.account_center = true;
+                        if account_center::draw_compact_account_pill(ui, p, &app.account)
+                            .clicked()
+                        {
+                            app.dialogs.account_center = true;
                         }
-                    });
+                    };
+                    if ui.available_width() >= 180.0 {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| draw_right(self, ui),
+                        );
+                    } else {
+                        draw_right(self, ui);
+                    }
                 });
             });
         // 仅在顶栏底边保留一条极弱的 1px 界线
         let r = resp.response.rect;
         ui.painter().line_segment(
-            [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+            [
+                egui::pos2(r.left(), r.bottom()),
+                egui::pos2(r.right(), r.bottom()),
+            ],
             egui::Stroke::new(1.0, p.border_subtle),
         );
     }
 
     fn draw_desktop_sidebar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: &Palette) {
-        let reduced_motion = self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
+        let reduced_motion =
+            self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
         let resp = egui::Panel::left("left_nav")
             .resizable(false)
-            .exact_size(224.0)
+            .exact_size(SIDEBAR_WIDTH)
             .frame(
                 egui::Frame::default()
                     .fill(p.sidebar_bg)
                     .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin { left: 14, right: 14, top: 20, bottom: 16 }),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 16,
+                        bottom: 12,
+                    }),
             )
             .show(ui, |ui| {
-                // 品牌印记：深海军蓝仅用于星轨徽章 + 克制精致的中文/英文字标
-                ui.horizontal(|ui| {
-                    let (badge, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                    ui.painter().rect_filled(badge, egui::CornerRadius::same(9), p.brand_bg);
-                    icons::paint(ui.painter(), badge.shrink(5.5), icons::Icon::Brand, p.brand_fg);
-                    ui.add_space(9.0);
-                    ui.label(TextToken::CardTitle.rich_text(ui.ctx(), "星轨 StarTrail").color(p.text));
-                });
+                // 品牌印记：克制星轨徽章 + 单行字标（与导航文案共享左对齐轴线）
+                let brand_w = ui.available_width();
+                let (brand_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(brand_w, 28.0), egui::Sense::hover());
+                let badge =
+                    egui::Rect::from_min_size(brand_rect.min, egui::vec2(28.0, 28.0));
+                let brand_font = TextToken::BodyStrong.font_id(ctx);
+                let brand_text_w = (brand_rect.width() - 36.0).max(40.0);
+                let brand_label =
+                    widgets::elide_string(ui, "星轨 StarTrail", brand_font.clone(), brand_text_w);
+                ui.painter()
+                    .rect_filled(badge, egui::CornerRadius::same(8), p.brand_bg);
+                icons::paint(
+                    ui.painter(),
+                    badge.shrink(5.0),
+                    icons::Icon::Brand,
+                    p.brand_fg,
+                );
+                ui.painter().text(
+                    egui::pos2(badge.right() + 8.0, brand_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    brand_label,
+                    brand_font,
+                    p.text,
+                );
 
-                ui.add_space(22.0);
+                ui.add_space(16.0);
 
                 let active_tasks = self.active_task_count();
                 let active_procs = self.active_running_count();
-                let nav_font = TextToken::Button.font_id(ui.ctx());
+                let nav_font = TextToken::Button.font_id(ctx);
+                let nav_radius =
+                    egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 8.0) as u8);
+                // 为底部账号卡、主题切换与版本印记预留空间，避免窄高窗口下导航滚动区遮挡页脚
+                let nav_max_h = (ui.available_height() - 140.0).max(72.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
+                    .max_height(nav_max_h)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         for page in Page::ALL {
@@ -1118,43 +1227,63 @@ impl StarTrailApp {
                                 egui::Sense::click(),
                             );
                             let hovered = item_resp.hovered();
-                            let radius = egui::CornerRadius::same((p.radius - 1.0).clamp(6.0, 10.0) as u8);
+                            let pressed = item_resp.is_pointer_button_down_on();
+                            let hover = if reduced_motion {
+                                if hovered { 1.0 } else { 0.0 }
+                            } else {
+                                ctx.animate_bool_with_time(
+                                    item_resp.id.with("hover-tone"),
+                                    hovered,
+                                    0.14,
+                                )
+                            };
+                            let fill = if active {
+                                if pressed {
+                                    theme::blend(p.accent_soft, p.accent, 0.14)
+                                } else if hovered {
+                                    theme::blend(p.accent_soft, p.accent, 0.06)
+                                } else {
+                                    p.accent_soft
+                                }
+                            } else if pressed {
+                                theme::blend(p.surface_elevated, p.border_subtle, 0.35)
+                            } else if hover > 0.001 {
+                                theme::blend(p.sidebar_bg, p.surface_elevated, hover)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
                             let painter = ui.painter();
-                            let hover = if reduced_motion { if hovered { 1.0 } else { 0.0 } }
-                                else { ctx.animate_bool_with_time(item_resp.id.with("hover-tone"), hovered, 0.14) };
-                            let fill = if active { p.accent_soft }
-                                else { theme::blend(p.sidebar_bg, p.surface_elevated, hover) };
                             if fill != egui::Color32::TRANSPARENT {
-                                painter.rect_filled(rect, radius, fill);
+                                painter.rect_filled(rect, nav_radius, fill);
                             }
                             if active {
                                 let bar = egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 3.0, rect.center().y - 7.5),
-                                    egui::vec2(2.5, 15.0),
+                                    egui::pos2(rect.left() + 2.0, rect.center().y - 8.0),
+                                    egui::vec2(2.5, 16.0),
                                 );
                                 painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent);
                             }
                             painter.rect_stroke(
                                 rect.expand(1.0),
-                                radius,
+                                nav_radius,
                                 widgets::focus_stroke(p, &item_resp),
                                 egui::StrokeKind::Outside,
                             );
                             let fg = if active {
                                 p.accent_soft_text
-                            } else if hovered {
+                            } else if hovered || pressed {
                                 p.text
                             } else {
                                 p.muted
                             };
                             let icon_col = if active { p.accent } else { fg };
                             let ir = egui::Rect::from_min_size(
-                                egui::pos2(rect.left() + 13.0, rect.center().y - 8.5),
-                                egui::vec2(17.0, 17.0),
+                                egui::pos2(rect.left() + 12.0, rect.center().y - 8.0),
+                                egui::vec2(16.0, 16.0),
                             );
                             icons::paint(painter, ir, page.icon(), icon_col);
                             painter.text(
-                                egui::pos2(ir.right() + 10.0, rect.center().y),
+                                egui::pos2(ir.right() + 8.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 page.label(),
                                 nav_font.clone(),
@@ -1163,12 +1292,19 @@ impl StarTrailApp {
 
                             if page == Page::Download && active_tasks > 0 {
                                 let count = active_tasks.to_string();
-                                let badge_width = (count.len() as f32 * 7.0 + 12.0).max(22.0);
+                                let badge_width = (count.len() as f32 * 7.0 + 10.0).max(20.0);
                                 let pill_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.right() - 8.0 - badge_width, rect.center().y - 9.0),
-                                    egui::vec2(badge_width, 18.0),
+                                    egui::pos2(
+                                        rect.right() - 8.0 - badge_width,
+                                        rect.center().y - 8.0,
+                                    ),
+                                    egui::vec2(badge_width, 16.0),
                                 );
-                                painter.rect_filled(pill_r, egui::CornerRadius::same(8), p.accent);
+                                painter.rect_filled(
+                                    pill_r,
+                                    egui::CornerRadius::same(8),
+                                    p.accent,
+                                );
                                 painter.text(
                                     pill_r.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -1178,10 +1314,13 @@ impl StarTrailApp {
                                 );
                             } else if page == Page::Logs && active_procs > 0 {
                                 let count = active_procs.to_string();
-                                let badge_width = (count.len() as f32 * 7.0 + 12.0).max(22.0);
+                                let badge_width = (count.len() as f32 * 7.0 + 10.0).max(20.0);
                                 let pill_r = egui::Rect::from_min_size(
-                                    egui::pos2(rect.right() - 8.0 - badge_width, rect.center().y - 9.0),
-                                    egui::vec2(badge_width, 18.0),
+                                    egui::pos2(
+                                        rect.right() - 8.0 - badge_width,
+                                        rect.center().y - 8.0,
+                                    ),
+                                    egui::vec2(badge_width, 16.0),
                                 );
                                 painter.rect_filled(pill_r, egui::CornerRadius::same(8), p.ok);
                                 painter.text(
@@ -1194,9 +1333,16 @@ impl StarTrailApp {
                             }
 
                             item_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::Role::Button, true, page.label().to_owned())
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    page.label().to_owned(),
+                                )
                             });
-                            if item_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            if item_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 self.page = page;
                             }
                         }
@@ -1204,17 +1350,27 @@ impl StarTrailApp {
 
                 // 底部静谧工具区：无框深浅主题切换 + 账号入口 + 极简版本印记
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.add_space(4.0);
+                        ui.add_space(12.0);
                         ui.label(
-                            TextToken::Caption.rich_text(ui.ctx(), format!("v{}", startrail_core::constants::LAUNCHER_VERSION))
+                            TextToken::Caption
+                                .rich_text(
+                                    ui.ctx(),
+                                    format!("v{}", startrail_core::constants::LAUNCHER_VERSION),
+                                )
                                 .color(p.faint),
                         );
                     });
                     ui.add_space(8.0);
 
-                    if account_center::draw_account_badge_card(ui, p, &self.account, self.account_busy()).clicked() {
+                    if account_center::draw_account_badge_card(
+                        ui,
+                        p,
+                        &self.account,
+                        self.account_busy(),
+                    )
+                    .clicked()
+                    {
                         self.dialogs.account_center = true;
                     }
                     ui.add_space(8.0);
@@ -1228,11 +1384,27 @@ impl StarTrailApp {
                         egui::vec2(ui.available_width(), 32.0),
                         egui::Sense::click(),
                     );
-                    let t_r = egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
-                    let hover = if reduced_motion { if t_resp.hovered() { 1.0 } else { 0.0 } }
-                        else { ctx.animate_bool_with_time(t_resp.id.with("hover-tone"), t_resp.hovered(), 0.14) };
-                    if hover > 0.001 {
-                        ui.painter().rect_filled(t_rect, t_r, theme::blend(p.sidebar_bg, p.surface_elevated, hover));
+                    let t_r = nav_radius;
+                    let t_hovered = t_resp.hovered();
+                    let t_pressed = t_resp.is_pointer_button_down_on();
+                    let hover = if reduced_motion {
+                        if t_hovered { 1.0 } else { 0.0 }
+                    } else {
+                        ctx.animate_bool_with_time(
+                            t_resp.id.with("hover-tone"),
+                            t_hovered,
+                            0.14,
+                        )
+                    };
+                    let t_fill = if t_pressed {
+                        theme::blend(p.surface_elevated, p.border_subtle, 0.35)
+                    } else if hover > 0.001 {
+                        theme::blend(p.sidebar_bg, p.surface_elevated, hover)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    if t_fill != egui::Color32::TRANSPARENT {
+                        ui.painter().rect_filled(t_rect, t_r, t_fill);
                     }
                     ui.painter().rect_stroke(
                         t_rect.expand(1.0),
@@ -1240,23 +1412,34 @@ impl StarTrailApp {
                         widgets::focus_stroke(p, &t_resp),
                         egui::StrokeKind::Outside,
                     );
-                    let t_fg = if t_resp.hovered() { p.text } else { p.muted };
+                    let t_fg = if t_hovered || t_pressed {
+                        p.text
+                    } else {
+                        p.muted
+                    };
                     let t_ir = egui::Rect::from_min_size(
-                        egui::pos2(t_rect.left() + 13.0, t_rect.center().y - 8.0),
+                        egui::pos2(t_rect.left() + 12.0, t_rect.center().y - 8.0),
                         egui::vec2(16.0, 16.0),
                     );
                     icons::paint(ui.painter(), t_ir, theme_icon, t_fg);
                     ui.painter().text(
-                        egui::pos2(t_ir.right() + 9.0, t_rect.center().y),
+                        egui::pos2(t_ir.right() + 8.0, t_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         theme_label,
                         TextToken::Aux.font_id(ctx),
                         t_fg,
                     );
                     t_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, theme_label.to_owned())
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            theme_label.to_owned(),
+                        )
                     });
-                    if t_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if t_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.toggle_theme(ctx);
                     }
                 });
@@ -1264,7 +1447,10 @@ impl StarTrailApp {
         // 仅在侧栏右侧边缘绘制一条极淡的 1px 界线
         let r = resp.response.rect;
         ui.painter().line_segment(
-            [egui::pos2(r.right(), r.top()), egui::pos2(r.right(), r.bottom())],
+            [
+                egui::pos2(r.right(), r.top()),
+                egui::pos2(r.right(), r.bottom()),
+            ],
             egui::Stroke::new(1.0, p.border_subtle),
         );
     }

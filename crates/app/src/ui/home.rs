@@ -20,7 +20,7 @@ use startrail_core::model::{
 use startrail_core::tasks::now_millis;
 
 /// 网格常量：由净宽推导等宽列，最后一行不放宽补齐（800 宽 2 列、1160 宽 3 列、1600 宽 4 列）。
-pub const GRID_GAP: f32 = 14.0;
+pub const GRID_GAP: f32 = 12.0;
 pub const GRID_MIN_CARD: f32 = 256.0;
 pub const GRID_MAX_COLS: usize = 4;
 
@@ -38,13 +38,31 @@ pub fn grid_layout(net_width: f32, gap: f32, min_card: f32, max_cols: usize) -> 
     (cols, width.max(0.0))
 }
 
-/// 实例陈列卡片高度：顶部微景观封面 + 简洁标题、规格与状态，去除冗余底部按钮行。
+/// 精简桌面实例磁贴高度：去除重复封面条，聚焦加载器图标、实例名称、版本规格与状态行。
 pub fn card_min_height(density: LayoutDensity) -> f32 {
     match density {
-        LayoutDensity::Compact => 126.0,
-        LayoutDensity::Comfortable => 136.0,
-        LayoutDensity::Spacious => 148.0,
+        LayoutDensity::Compact => 88.0,
+        LayoutDensity::Comfortable => 96.0,
+        LayoutDensity::Spacious => 108.0,
     }
+}
+
+fn card_vertical_padding(density: LayoutDensity) -> f32 {
+    match density {
+        LayoutDensity::Compact => 12.0,
+        LayoutDensity::Comfortable | LayoutDensity::Spacious => 16.0,
+    }
+}
+
+fn instance_card_menu_rect(tile_rect: Rect, pad_y: f32) -> Rect {
+    let size = 28.0_f32;
+    Rect::from_min_size(
+        pos2(
+            tile_rect.right() - 8.0 - size,
+            tile_rect.top() + (pad_y - 4.0).max(8.0),
+        ),
+        vec2(size, size),
+    )
 }
 
 fn format_memory_short(memory_mb: u32) -> String {
@@ -311,9 +329,9 @@ impl StarTrailApp {
                 let width = hero_content_width(ui.available_width());
                 ui.set_width(width);
                 ui.label(widgets::hero_title_text("还没有游戏实例").color(p.text));
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(widgets::aux_text("创建实例并选择 Minecraft 版本与加载器，安装后即可启动。").color(p.muted));
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 if widgets::launch_cta(
                     ui,
                     &p,
@@ -322,13 +340,13 @@ impl StarTrailApp {
                     "",
                     false,
                     true,
-                    width.min(228.0),
+                    width.min(224.0),
                 ) {
                     self.dialogs.open_instance_editor(None);
                 }
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if icons::quiet_button(ui, Icon::Versions, "浏览官方版本", &p, true) {
                         self.page = super::Page::Versions;
                     }
@@ -337,7 +355,7 @@ impl StarTrailApp {
                     }
                 });
                 if self.account.mode == AccountMode::Offline && self.account.active_offline.is_some() {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     widgets::faint(
                         ui,
                         &p,
@@ -361,7 +379,7 @@ impl StarTrailApp {
             }
         });
 
-        ui.add_space(22.0);
+        ui.add_space(if ui.available_width() < 780.0 { 16.0 } else { 24.0 });
 
         let total_count = self.instances.len();
         widgets::section_plain(
@@ -371,8 +389,8 @@ impl StarTrailApp {
             &format!("我的实例 ({total_count})"),
             self,
             |app, ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if icons::compact_button(ui, Icon::Plus, "新建实例", &p, false, true) {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if icons::quiet_button(ui, Icon::Plus, "新建实例", &p, true) {
                     app.dialogs.open_instance_editor(None);
                 }
                 if icons::quiet_button(ui, Icon::Download, "下载中心", &p, true) {
@@ -383,11 +401,13 @@ impl StarTrailApp {
                 // 实例较多时提供轻量内联筛选，避免翻找困难
                 if total_count > 6 {
                     ui.horizontal(|ui| {
-                        icons::icon(ui, Icon::Search, 14.0, p.faint);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        icons::icon(ui, Icon::Search, 16.0, p.faint);
+                        let input_w = (ui.available_width() - 64.0).clamp(120.0, 224.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut app.home.instance_filter)
                                 .hint_text("按名称或版本筛选实例…")
-                                .desired_width(220.0),
+                                .desired_width(input_w),
                         );
                         if !app.home.instance_filter.is_empty()
                             && widgets::ghost_btn(ui, &p, "清空", true)
@@ -395,7 +415,7 @@ impl StarTrailApp {
                             app.home.instance_filter.clear();
                         }
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                 }
 
                 let q = app.home.instance_filter.trim().to_ascii_lowercase();
@@ -433,13 +453,13 @@ impl StarTrailApp {
                             }
                         }
                     });
-                    ui.add_space(GRID_GAP * 0.72);
+                    ui.add_space(GRID_GAP);
                 }
             },
         );
 
         if !self.tasks.is_empty() {
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             self.draw_task_panel(ctx, ui, true);
         }
     }
@@ -461,15 +481,15 @@ impl StarTrailApp {
 
         // 克制规格眉标：直接矢量加载器图标 + 版本与内存，不额外套盒
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            icons::icon(ui, icons::loader_icon(inst.loader), 14.0, theme::readable_on(p.surface, loader_tint));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            icons::icon(ui, icons::loader_icon(inst.loader), 16.0, theme::readable_on(p.surface, loader_tint));
             let spec = format!(
                 "Minecraft {} · {} · {}",
                 inst.version_id,
                 loader_label(inst.loader),
                 format_memory_short(inst.memory_mb),
             );
-            let spec_budget = (width - if running { 76.0 } else { 22.0 }).max(60.0);
+            let spec_budget = (width - if running { 84.0 } else { 24.0 }).max(60.0);
             let spec_font = TextToken::Aux.font_id(ui.ctx());
             let shown_spec = widgets::elide_string(ui, &spec, spec_font, spec_budget);
             widgets::muted(ui, &p, shown_spec);
@@ -527,7 +547,7 @@ impl StarTrailApp {
             "",
             step == HeroAction::Stop,
             enabled,
-            width.min(236.0),
+            width.min(240.0),
         ) {
             match step {
                 HeroAction::Stop => self.stop_instance(ctx, &inst.id),
@@ -541,7 +561,7 @@ impl StarTrailApp {
                 HeroAction::Launch => self.launch_instance(ctx, inst),
             }
         }
-        ui.add_space(7.0);
+        ui.add_space(8.0);
         let hint = step.hint(
             self.account.mode,
             account_ready(
@@ -574,7 +594,7 @@ impl StarTrailApp {
 
         // 次要操作：直接无边框图标+文本动作与单一上下文溢出菜单，零嵌套边框按钮
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             if icons::quiet_button(ui, Icon::Edit, "编辑实例", &p, true) {
                 self.dialogs.open_instance_editor(Some(inst));
             }
@@ -613,11 +633,14 @@ impl StarTrailApp {
         });
     }
 
-    /// 设计感实例陈列卡片：整卡可点/键盘可选、右键与单一「⋯」触发同一上下文菜单、
-    /// 顶部原创微景观封面与加载器纹章、底部零重复按钮行。
+    /// 精简桌面实例磁贴：移除重复顶部封面条，突出加载器图标、实例名称、版本规格与运行状态；
+    /// 整卡可点/键盘可选、右键与右上角渐进「⋯」触发同一上下文菜单，底部零重复按钮行。
     #[allow(deprecated)]
     fn draw_instance_card(&mut self, ctx: &egui::Context, ui: &mut Ui, inst: &Instance, width: f32, card_h: f32) {
         let p = self.palette;
+        let density = self.active_appearance().density;
+        let reduced_motion =
+            self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
         let selected = self.selected_instance.as_deref() == Some(inst.id.as_str());
         let running = self.is_running(&inst.id);
         let installed = instance_installed(&self.installed_versions, inst);
@@ -628,13 +651,32 @@ impl StarTrailApp {
         let tile_rect = Rect::from_min_size(ui.cursor().min, vec2(width, card_h));
         let tile_id = Id::new("startrail-inst-tile").with(&inst.id);
         let tile_resp = ui.interact(tile_rect, tile_id, Sense::click());
-        let tile_hovered = tile_resp.hovered() || menu_open;
+        let tile_hovered = tile_resp.hovered() || ui.rect_contains_pointer(tile_rect) || menu_open;
+        let tile_pressed = tile_resp.is_pointer_button_down_on();
+        let tile_focused = tile_resp.has_focus();
+
+        // 4px 栅格布局：左侧 32px 纹章 + 中部名称/版本规格 + 右上角渐进菜单 + 底部状态行
+        let pad_x = 12.0_f32;
+        let pad_y = card_vertical_padding(density);
+        let icon_size = 32.0_f32;
+        let icon_gap = if width >= 240.0 { 12.0 } else { 8.0 };
+        let emblem_r = Rect::from_min_size(
+            pos2(tile_rect.left() + pad_x, tile_rect.top() + pad_y),
+            vec2(icon_size, icon_size),
+        );
+        let menu_rect = instance_card_menu_rect(tile_rect, pad_y);
+        let text_x = emblem_r.right() + icon_gap;
+        let title_w = (menu_rect.left() - text_x).max(40.0);
+        let spec_right = if width >= 240.0 {
+            menu_rect.left() - 4.0
+        } else {
+            menu_rect.left()
+        };
+        let spec_w = (spec_right - text_x).max(40.0);
 
         // 预先测量并截断文本，避免与 painter 借用冲突
-        let pad_x = 14.0_f32;
-        let text_w = (tile_rect.width() - pad_x * 2.0).max(40.0);
         let title_font = TextToken::CardTitle.font_id(ctx);
-        let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_w);
+        let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), title_w);
         let name_elided = shown_name != inst.name;
         let spec = format!(
             "{} · {} · {}",
@@ -643,82 +685,91 @@ impl StarTrailApp {
             format_memory_short(inst.memory_mb),
         );
         let spec_font = TextToken::Aux.font_id(ctx);
-        let shown_spec = widgets::elide_string(ui, &spec, spec_font.clone(), text_w);
+        let shown_spec = widgets::elide_string(ui, &spec, spec_font.clone(), spec_w);
+        let spec_elided = shown_spec != spec;
 
-        // 1) 稳定交互区域：只过渡色调，不改变网格坐标或鼠标命中区域；减少动效立即响应。
-        let radius = CornerRadius::same(p.radius.clamp(6.0, 14.0) as u8);
-        let hover = if self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced {
+        // 1) 稳定交互区域（default / hover / pressed / selected / keyboard focus），不移动几何坐标
+        let radius = CornerRadius::same(p.radius.clamp(6.0, 12.0) as u8);
+        let hover = if reduced_motion {
             if tile_hovered { 1.0 } else { 0.0 }
         } else {
-            ctx.animate_bool_with_time(tile_id.with("hover-tone"), tile_hovered, 0.15)
+            ctx.animate_bool_with_time(tile_id.with("hover-tone"), tile_hovered, 0.14)
         };
         let resting_fill = if selected {
-            theme::blend(p.surface, p.accent, if p.is_dark { 0.075 } else { 0.040 })
-        } else { p.surface };
-        let base_fill = theme::blend(resting_fill, p.surface_elevated, hover * 0.68);
-        let border_stroke = if selected {
-            Stroke::new(0.8, theme::blend(p.border_subtle, p.accent, 0.28))
-        } else if p.is_dark {
-            Stroke::NONE
+            theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.045 })
         } else {
-            Stroke::new(0.7, theme::blend(p.border_subtle, p.surface, 0.29))
+            p.surface
         };
+        let hover_fill = theme::blend(resting_fill, p.surface_elevated, hover * 0.72);
+        let base_fill = if tile_pressed {
+            theme::blend(hover_fill, p.bg, if p.is_dark { 0.18 } else { 0.08 })
+        } else {
+            hover_fill
+        };
+        let border_col = if selected {
+            theme::blend(
+                p.border_subtle,
+                p.accent,
+                if tile_pressed {
+                    0.62
+                } else if tile_hovered {
+                    0.52
+                } else {
+                    0.42
+                },
+            )
+        } else if tile_pressed {
+            theme::blend(p.border_subtle, p.accent, 0.24)
+        } else {
+            let rest_alpha = if p.is_dark { 0.55 } else { 0.78 };
+            theme::blend(p.surface, p.border_subtle, rest_alpha + hover * (1.0 - rest_alpha))
+        };
+        let border_stroke = Stroke::new(1.0, border_col);
+
         let painter = ui.painter();
         painter.rect_filled(tile_rect, radius, base_fill);
-
-        // 2) 顶部微景观封面带（含原创星轨与等轴测体素剪影 + 左侧加载器纹章，不遮挡封面画幅）
-        let cover_h = (card_h * 0.36).clamp(44.0, 54.0);
-        let cover_rect = Rect::from_min_size(tile_rect.min, vec2(tile_rect.width(), cover_h));
-        art::draw_instance_motif(painter, cover_rect, &inst.id, inst.loader, custom_accent, selected, &p);
-
-        let emblem_r = Rect::from_min_size(
-            pos2(cover_rect.left() + 12.0, cover_rect.center().y - 16.0),
-            vec2(32.0, 32.0),
-        );
-        icons::loader_emblem(painter, emblem_r, inst.loader, custom_accent, &p);
-
-        let menu_w = 28.0_f32;
-        if border_stroke != Stroke::NONE {
-            painter.rect_stroke(tile_rect, radius, border_stroke, StrokeKind::Inside);
-        }
+        painter.rect_stroke(tile_rect, radius, border_stroke, StrokeKind::Inside);
         painter.rect_stroke(
-            tile_rect.expand(1.5),
+            tile_rect.expand(1.0),
             radius,
             widgets::focus_stroke(&p, &tile_resp),
             StrokeKind::Outside,
         );
 
-        // 3) 卡片正文区：克制标题 + 单行精炼规格 + 底行左右平衡的状态与选中微标
-        let title_y = cover_rect.bottom() + 19.0;
+        // 2) 加载器纹章 + 清晰名称与版本规格
+        icons::loader_emblem(painter, emblem_r, inst.loader, custom_accent, &p);
+
+        let title_y = emblem_r.top() + 8.0;
         painter.text(
-            pos2(tile_rect.left() + pad_x, title_y),
+            pos2(text_x, title_y),
             Align2::LEFT_CENTER,
             &shown_name,
             title_font,
             p.text,
         );
 
-        let spec_y = title_y + 21.0;
+        let spec_y = emblem_r.bottom() - 6.0;
         painter.text(
-            pos2(tile_rect.left() + pad_x, spec_y),
+            pos2(text_x, spec_y),
             Align2::LEFT_CENTER,
             &shown_spec,
             spec_font,
             p.muted,
         );
 
+        // 3) 底部状态行：左侧真实运行/安装状态，右侧克制当前标记
         let (status_label, status_dot, status_fg) = if running {
             ("运行中", p.ok, p.ok)
         } else if !installed {
             ("未安装", p.warn, p.muted)
         } else {
-            ("已就绪", p.faint, p.faint)
+            ("已就绪", theme::blend(p.faint, p.ok, 0.35), p.faint)
         };
-        let status_y = (tile_rect.bottom() - 15.0).max(spec_y + 18.0);
+        let status_y = (tile_rect.bottom() - pad_y - 6.0).max(emblem_r.bottom() + 18.0);
         let dot_c = pos2(tile_rect.left() + pad_x + 3.0, status_y);
-        painter.circle_filled(dot_c, 2.6, status_dot);
+        painter.circle_filled(dot_c, 2.8, status_dot);
         painter.text(
-            pos2(dot_c.x + 7.5, status_y),
+            pos2(dot_c.x + 8.0, status_y),
             Align2::LEFT_CENTER,
             status_label,
             TextToken::Caption.font_id(ctx),
@@ -753,15 +804,18 @@ impl StarTrailApp {
             self.select_instance(ctx, &inst.id);
             widgets::open_overflow_menu(ctx, &menu_salt);
         }
-        if name_elided {
-            let _ = tile_resp.on_hover_text(inst.name.clone());
+        if name_elided || spec_elided {
+            let tip = if name_elided && spec_elided {
+                format!("{}\n{}", inst.name, spec)
+            } else if name_elided {
+                inst.name.clone()
+            } else {
+                spec
+            };
+            let _ = tile_resp.on_hover_text(tip);
         }
 
-        // 5) 唯一溢出菜单触发器（位于卡片右上角，始终支持键盘 Tab / 点击，无冗余操作按钮）
-        let menu_rect = Rect::from_min_size(
-            pos2(cover_rect.right() - 8.0 - menu_w, cover_rect.center().y - 14.0),
-            vec2(menu_w, 28.0),
-        );
+        // 5) 渐进显露且始终键盘可达的溢出菜单触发器（静息态低噪声，悬停/选中/焦点/展开时清晰呈现）
         let mut items = vec![
             MenuAction { id: "edit", icon: Icon::Edit, label: "编辑实例", danger: false, enabled: true },
             MenuAction { id: "dir", icon: Icon::Folder, label: "打开游戏目录", danger: false, enabled: !self.busy(RequestKind::OpenLocal) },
@@ -778,6 +832,19 @@ impl StarTrailApp {
         }
         items.push(MenuAction { id: "delete", icon: Icon::Trash, label: "删除实例", danger: true, enabled: true });
 
+        let menu_reveal = if selected || menu_open || tile_focused {
+            1.0
+        } else {
+            hover
+        };
+        let mut menu_p = p;
+        if menu_reveal < 0.99 {
+            let quiet = theme::blend(base_fill, p.faint, 0.42 + menu_reveal * 0.58);
+            menu_p.muted = theme::blend(quiet, p.muted, menu_reveal);
+            menu_p.faint = theme::blend(quiet, p.faint, menu_reveal);
+            menu_p.text = theme::blend(quiet, p.text, menu_reveal);
+        }
+
         let mut menu_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(menu_rect)
@@ -785,7 +852,7 @@ impl StarTrailApp {
         );
         if let Some(action) = widgets::overflow_menu_accessible(
             &mut menu_ui,
-            &p,
+            &menu_p,
             &menu_salt,
             "",
             &format!("{} 更多操作", inst.name),
@@ -891,7 +958,7 @@ impl StarTrailApp {
             &format!("任务列表 ({})", self.tasks.len()),
             self,
             |app, ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if widgets::ghost_btn(ui, &p, "全部取消", app.active_task_count() > 0) {
                     app.service.tasks.cancel_all();
                     app.notify(BannerLevel::Warn, "已向所有可取消任务发送取消请求");
@@ -955,7 +1022,7 @@ impl StarTrailApp {
                                     widgets::faint(ui, &p, detail);
                                 }
                                 if let Some(err) = &task.error {
-                                    ui.add_space(3.0);
+                                    ui.add_space(4.0);
                                     widgets::banner(ui, &p, BannerLevel::Error, err);
                                 }
                                 ui.horizontal(|ui| {
@@ -973,7 +1040,7 @@ impl StarTrailApp {
                                     }
                                 });
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                         }
                     });
             },
@@ -1264,8 +1331,7 @@ mod tests {
         let card_h = card_min_height(LayoutDensity::Comfortable);
         let card_rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(col_w, card_h));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(col_w + 180.0, card_h + 220.0));
-        let cover_h = (card_h * 0.36).clamp(44.0, 54.0);
-        let center = pos2(20.0 + col_w - 8.0 - 14.0, 20.0 + cover_h * 0.5);
+        let center = instance_card_menu_rect(card_rect, card_vertical_padding(LayoutDensity::Comfortable)).center();
 
         for inst in [&alpha, &beta] {
             let mut draw = |ui: &mut Ui| {
@@ -1490,6 +1556,55 @@ mod tests {
                                 assert!(v.uv.x.is_finite() && v.uv.y.is_finite());
                             }
                         }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn compact_800x520_and_narrow_sidebar_have_no_horizontal_overflow() {
+        assert!((168.0..=180.0).contains(&crate::ui::SIDEBAR_WIDTH));
+        assert!(card_min_height(LayoutDensity::Comfortable) < 112.0);
+        let root = std::env::temp_dir().join(format!("startrail-responsive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        let mut instances = Vec::new();
+        for i in 0..4 {
+            instances.push(
+                store.create_instance(InstanceCreate {
+                    name: format!("模组测试实例 {i:02} 1.21.4"),
+                    version_id: "1.21.4".into(),
+                    ..Default::default()
+                }).unwrap(),
+            );
+        }
+        let ctx = egui::Context::default();
+        theme::install_system_font(&ctx);
+        theme::apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
+        app.selected_instance = instances.first().map(|i| i.id.clone());
+        app.instances = instances;
+        app.settings.appearance.motion = startrail_core::model::MotionPreference::Reduced;
+        for size in [[800.0_f32, 520.0], [820.0, 520.0], [1160.0, 760.0]] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]));
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                app.settings.theme = mode;
+                app.sync_visuals(&ctx);
+                app.page = crate::ui::Page::Home;
+                let mut out = ctx.run_ui(
+                    RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                    |ui| app.draw(ui),
+                );
+                out.textures_delta.clear();
+                for cs in &out.shapes {
+                    let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+                    if r.width() > 0.0 && r.height() > 0.0 && r.min.x.is_finite() && r.max.x.is_finite() {
+                        assert!(
+                            r.min.x >= screen.left() - 3.0 && r.max.x <= screen.right() + 3.0,
+                            "horizontal overflow at {size:?} {mode:?}: {r:?} vs {screen:?}"
+                        );
                     }
                 }
             }

@@ -810,8 +810,10 @@ fn account_worker_queue_preserves_ms_secrets_and_never_marks_offline_official() 
         assert!(!text.contains("尚未登录微软正版账号"), "离线模式主页绝不得误报尚未登录");
 
         app.dialogs.account_center = true;
+        // egui Modal 的首帧可能用于尺寸测量；如视觉矩阵测试一样验证稳定的第二帧。
+        let _ = render_collect_text(&ctx, &mut app, size);
         let modal_text = render_collect_text(&ctx, &mut app, size);
-        assert!(modal_text.contains("本地离线档案"));
+        assert!(modal_text.contains("本地离线档案"), "账号中心应显示离线档案: {size:?}");
         assert!(!modal_text.contains("微软正版 · 已登录"));
         app.dialogs.account_center = false;
     }

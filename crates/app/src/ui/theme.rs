@@ -4,7 +4,7 @@
 
 use egui::{
     Color32, CornerRadius, FontData, FontFamily, FontInsert, FontPriority, InsertFontFamily,
-    Spacing, Stroke, Style, Theme, ThemePreference, Visuals,
+    Margin, Shadow, Spacing, Stroke, Style, Theme, ThemePreference, Visuals,
 };
 use startrail_core::model::{AppearancePreset, AppearanceSettings, LayoutDensity, ThemeMode};
 
@@ -13,6 +13,50 @@ pub mod fonts;
 
 #[path = "typography.rs"]
 pub mod typography;
+
+/// 统一 4px 基础间距梯度（4 / 8 / 12 / 16 / 24 / 32）。
+#[allow(dead_code)]
+pub const SPACE_XS: f32 = 4.0;
+#[allow(dead_code)]
+pub const SPACE_SM: f32 = 8.0;
+#[allow(dead_code)]
+pub const SPACE_MD: f32 = 12.0;
+#[allow(dead_code)]
+pub const SPACE_LG: f32 = 16.0;
+#[allow(dead_code)]
+pub const SPACE_XL: f32 = 24.0;
+#[allow(dead_code)]
+pub const SPACE_2XL: f32 = 32.0;
+
+/// 统一桌面控件高度尺度（严格对齐 4px 栅格，兼顾信息密度与舒适命中率）。
+#[allow(dead_code)]
+pub const CONTROL_HEIGHT_SM: f32 = 28.0;
+#[allow(dead_code)]
+pub const CONTROL_HEIGHT_MD: f32 = 32.0;
+#[allow(dead_code)]
+pub const CONTROL_HEIGHT_LG: f32 = 36.0;
+#[allow(dead_code)]
+pub const CONTROL_HEIGHT_CTA: f32 = 44.0;
+#[allow(dead_code)]
+pub const CONTROL_HEIGHT_CTA_SUBTITLE: f32 = 52.0;
+
+/// 将逻辑像素值对齐到当前 DPI 的物理像素边界，避免 1.25x / 1.5x / 1.75x 缩放下边缘发虚。
+#[inline]
+pub fn snap_to_pixel(value: f32, pixels_per_point: f32) -> f32 {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return value.round();
+    }
+    (value * pixels_per_point).round() / pixels_per_point
+}
+
+/// 将 1px 细线/分割线中心对齐到物理像素中心，保证任意缩放下锐利不模糊。
+#[inline]
+pub fn snap_stroke_center(value: f32, pixels_per_point: f32) -> f32 {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return value.floor() + 0.5;
+    }
+    ((value * pixels_per_point).floor() + 0.5) / pixels_per_point
+}
 
 /// 略带冷色调的深灰主墨色（避免浅色界面大面积使用纯黑 `#000000`）。
 const COOL_INK_DARK: Color32 = Color32::from_rgb(0x18, 0x1e, 0x29);
@@ -124,37 +168,37 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
     match preset {
         AppearancePreset::Starport => PresetColors {
             dark: PresetSide {
-                bg: rgb(0x10, 0x14, 0x1b),
-                sidebar_bg: rgb(0x14, 0x17, 0x1d),
-                surface: rgb(0x19, 0x1e, 0x27),
-                surface_elevated: rgb(0x21, 0x28, 0x34),
-                surface_alt: rgb(0x21, 0x25, 0x2e),
-                border: rgb(0x37, 0x3e, 0x4c),
-                border_subtle: rgb(0x24, 0x29, 0x33),
+                bg: rgb(0x11, 0x14, 0x19),
+                sidebar_bg: rgb(0x15, 0x18, 0x1e),
+                surface: rgb(0x19, 0x1d, 0x24),
+                surface_elevated: rgb(0x27, 0x2d, 0x38),
+                surface_alt: rgb(0x20, 0x25, 0x2e),
+                border: rgb(0x3a, 0x42, 0x50),
+                border_subtle: rgb(0x26, 0x2c, 0x36),
                 text: rgb(0xee, 0xf1, 0xf6),
-                muted: rgb(0xa4, 0xad, 0xb9),
-                faint: rgb(0x85, 0x8f, 0x9f),
+                muted: rgb(0xa6, 0xaf, 0xbc),
+                faint: rgb(0x87, 0x91, 0xa1),
                 ok: common_ok_dark,
                 warn: common_warn_dark,
                 danger: common_danger_dark,
             },
             light: PresetSide {
-                bg: rgb(0xf7, 0xf8, 0xfb),
-                sidebar_bg: rgb(0xf2, 0xf4, 0xf8),
+                bg: rgb(0xf6, 0xf7, 0xfa),
+                sidebar_bg: rgb(0xf0, 0xf2, 0xf6),
                 surface: rgb(0xff, 0xff, 0xff),
-                surface_elevated: rgb(0xf0, 0xf3, 0xf8),
-                surface_alt: rgb(0xec, 0xef, 0xf4),
-                border: rgb(0xc4, 0xcb, 0xd6),
-                border_subtle: rgb(0xe4, 0xe8, 0xef),
-                text: rgb(0x1e, 0x24, 0x30),
-                muted: rgb(0x4d, 0x59, 0x69),
-                faint: rgb(0x60, 0x6d, 0x7f),
+                surface_elevated: rgb(0xf2, 0xf4, 0xf8),
+                surface_alt: rgb(0xeb, 0xee, 0xf3),
+                border: rgb(0xc2, 0xc9, 0xd4),
+                border_subtle: rgb(0xe2, 0xe6, 0xee),
+                text: rgb(0x1d, 0x23, 0x2e),
+                muted: rgb(0x4c, 0x57, 0x67),
+                faint: rgb(0x5f, 0x6b, 0x7d),
                 ok: common_ok_light,
                 warn: common_warn_light,
                 danger: common_danger_light,
             },
-            accent_dark: rgb(0x68, 0x9f, 0xf8),
-            accent_light: rgb(0x24, 0x5b, 0xc5),
+            accent_dark: rgb(0x61, 0x94, 0xe8),
+            accent_light: rgb(0x25, 0x58, 0xb8),
             brand_bg: rgb(0x0f, 0x1c, 0x36),
             brand_fg: rgb(0xe8, 0xf1, 0xff),
             art_dark: ArtPalette {
@@ -191,8 +235,8 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
                 bg: rgb(0x0f, 0x14, 0x15),
                 sidebar_bg: rgb(0x12, 0x18, 0x19),
                 surface: rgb(0x15, 0x1c, 0x1d),
-                surface_elevated: rgb(0x1c, 0x25, 0x27),
-                surface_alt: rgb(0x1f, 0x29, 0x2b),
+                surface_elevated: rgb(0x24, 0x2f, 0x32),
+                surface_alt: rgb(0x1c, 0x25, 0x27),
                 border: rgb(0x34, 0x46, 0x49),
                 border_subtle: rgb(0x22, 0x2f, 0x31),
                 text: rgb(0xec, 0xf4, 0xf2),
@@ -255,8 +299,8 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
                 bg: rgb(0x15, 0x12, 0x10),
                 sidebar_bg: rgb(0x19, 0x15, 0x12),
                 surface: rgb(0x1c, 0x18, 0x15),
-                surface_elevated: rgb(0x25, 0x20, 0x1c),
-                surface_alt: rgb(0x28, 0x22, 0x1e),
+                surface_elevated: rgb(0x2f, 0x28, 0x23),
+                surface_alt: rgb(0x25, 0x20, 0x1c),
                 border: rgb(0x48, 0x3e, 0x34),
                 border_subtle: rgb(0x2f, 0x28, 0x22),
                 text: rgb(0xf6, 0xf1, 0xea),
@@ -319,8 +363,8 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
                 bg: rgb(0x12, 0x11, 0x18),
                 sidebar_bg: rgb(0x15, 0x14, 0x1d),
                 surface: rgb(0x18, 0x17, 0x21),
-                surface_elevated: rgb(0x20, 0x1e, 0x2b),
-                surface_alt: rgb(0x23, 0x21, 0x2f),
+                surface_elevated: rgb(0x2a, 0x27, 0x38),
+                surface_alt: rgb(0x20, 0x1e, 0x2b),
                 border: rgb(0x3d, 0x39, 0x52),
                 border_subtle: rgb(0x29, 0x26, 0x38),
                 text: rgb(0xf1, 0xef, 0xf8),
@@ -530,16 +574,131 @@ pub fn palette_for(mode: ThemeMode, appearance: &AppearanceSettings) -> Palette 
     }
 }
 
+impl Palette {
+    /// 模态弹窗外层圆角（保持与卡片/控件连贯递增，锐角模式尊重 0px）。
+    pub fn modal_radius(&self) -> CornerRadius {
+        if self.radius <= 0.5 {
+            CornerRadius::same(0)
+        } else {
+            CornerRadius::same((self.radius + 2.0).clamp(4.0, 20.0).round() as u8)
+        }
+    }
+
+    /// 卡片与面板容器圆角。
+    pub fn card_radius(&self) -> CornerRadius {
+        CornerRadius::same(self.radius.clamp(0.0, 18.0).round() as u8)
+    }
+
+    /// 标准交互控件圆角（按钮、下拉框、输入框、分段轨道）。
+    pub fn control_radius(&self) -> CornerRadius {
+        if self.radius <= 0.5 {
+            CornerRadius::same(0)
+        } else {
+            CornerRadius::same((self.radius - 2.0).clamp(4.0, 12.0).round() as u8)
+        }
+    }
+
+    /// 紧凑内嵌元素圆角（分段内层胶囊、菜单项、微徽章）。
+    pub fn compact_radius(&self) -> CornerRadius {
+        if self.radius <= 0.5 {
+            CornerRadius::same(0)
+        } else {
+            CornerRadius::same((self.radius - 4.0).clamp(4.0, 10.0).round() as u8)
+        }
+    }
+
+    /// 完整胶囊圆角（如开关轨道）。
+    #[allow(dead_code)]
+    pub fn pill_radius(&self, height: f32) -> CornerRadius {
+        CornerRadius::same((height * 0.5).ceil().clamp(0.0, 255.0) as u8)
+    }
+
+    /// 主操作按钮按下态底色（略深于默认态，提供明确按压触感）。
+    pub fn accent_pressed(&self) -> Color32 {
+        blend(self.accent, Color32::BLACK, if self.is_dark { 0.14 } else { 0.22 })
+    }
+
+    /// 主色柔和底板悬停态。
+    pub fn accent_soft_hover(&self) -> Color32 {
+        blend(self.accent_soft, self.accent, if self.is_dark { 0.12 } else { 0.08 })
+    }
+
+    /// 主色柔和底板按下态。
+    pub fn accent_soft_pressed(&self) -> Color32 {
+        blend(self.accent_soft, self.accent, if self.is_dark { 0.20 } else { 0.15 })
+    }
+
+    /// 危险操作悬停态底色。
+    pub fn danger_hover(&self) -> Color32 {
+        blend(self.danger, if self.is_dark { Color32::WHITE } else { Color32::BLACK }, 0.12)
+    }
+
+    /// 危险操作按下态底色。
+    pub fn danger_pressed(&self) -> Color32 {
+        blend(self.danger, Color32::BLACK, if self.is_dark { 0.14 } else { 0.22 })
+    }
+
+    /// 中性控件默认底色。
+    pub fn control_bg(&self) -> Color32 {
+        self.surface_alt
+    }
+
+    /// 中性控件悬停底色（深色微抬升，浅色微沉降，确保清晰可辨）。
+    pub fn control_hover(&self) -> Color32 {
+        if self.is_dark {
+            self.surface_elevated
+        } else {
+            blend(self.surface_alt, self.border, 0.30)
+        }
+    }
+
+    /// 中性控件按下底色。
+    pub fn control_pressed(&self) -> Color32 {
+        if self.is_dark {
+            blend(self.surface_alt, self.bg, 0.36)
+        } else {
+            blend(self.surface_alt, self.border, 0.50)
+        }
+    }
+
+    /// 禁用态控件底色。
+    pub fn control_disabled_bg(&self) -> Color32 {
+        blend(self.surface, self.surface_alt, 0.52)
+    }
+
+    /// 禁用态控件边框色。
+    pub fn control_disabled_border(&self) -> Color32 {
+        blend(self.surface, self.border_subtle, 0.72)
+    }
+
+    /// 选中态控件克制主色边框。
+    pub fn control_border_selected(&self) -> Color32 {
+        blend(self.border_subtle, self.accent, if self.is_dark { 0.60 } else { 0.50 })
+    }
+}
+
 #[allow(dead_code)]
 pub fn for_mode(mode: ThemeMode) -> Palette {
     palette_for(mode, &AppearanceSettings::default())
 }
 
+/// 按布局密度返回 `(item_spacing_y, button_padding_y)`：严格落在 4px 栅格，
+/// 并使按钮高度分别自然收敛为 28px / 32px / 36px。
 pub fn density_spacing(density: LayoutDensity) -> (f32, f32) {
     match density {
-        LayoutDensity::Compact => (5.0, 5.0),
-        LayoutDensity::Comfortable => (7.0, 6.0),
-        LayoutDensity::Spacious => (10.0, 8.0),
+        LayoutDensity::Compact => (SPACE_XS, SPACE_XS),
+        LayoutDensity::Comfortable => (SPACE_SM, 6.0),
+        LayoutDensity::Spacious => (SPACE_MD, SPACE_SM),
+    }
+}
+
+/// 按布局密度返回标准交互控件高度（28 / 32 / 36px）。
+#[allow(dead_code)]
+pub fn density_control_height(density: LayoutDensity) -> f32 {
+    match density {
+        LayoutDensity::Compact => CONTROL_HEIGHT_SM,
+        LayoutDensity::Comfortable => CONTROL_HEIGHT_MD,
+        LayoutDensity::Spacious => CONTROL_HEIGHT_LG,
     }
 }
 
@@ -549,18 +708,34 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
         ThemeMode::Dark => Visuals::dark(),
         ThemeMode::Light => Visuals::light(),
     };
-    let r_win = CornerRadius::same(p.radius.clamp(0.0, 18.0) as u8);
-    let r_ctl = CornerRadius::same((p.radius - 2.0).clamp(2.0, 14.0) as u8);
+    let r_win = p.card_radius();
+    let r_ctl = p.control_radius();
 
     visuals.window_fill = p.surface;
     visuals.window_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.window_shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.is_dark { 96 } else { 32 }),
+    };
+    visuals.popup_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.is_dark { 92 } else { 28 }),
+    };
     visuals.panel_fill = p.bg;
-    visuals.extreme_bg_color = if p.is_dark { blend(p.bg, p.surface, 0.45) } else { p.surface_alt };
+    visuals.extreme_bg_color = if p.is_dark {
+        blend(p.bg, p.surface, 0.35)
+    } else {
+        blend(p.surface, p.surface_alt, 0.55)
+    };
     visuals.faint_bg_color = p.surface_alt;
     visuals.override_text_color = Some(p.text);
     visuals.hyperlink_color = p.accent;
     visuals.selection.bg_fill = p.accent_soft;
-    visuals.selection.stroke = Stroke::new(1.1, p.accent);
+    visuals.selection.stroke = Stroke::new(1.5, p.accent);
     visuals.window_corner_radius = r_win;
     visuals.menu_corner_radius = r_ctl;
 
@@ -569,30 +744,35 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.muted);
     visuals.widgets.noninteractive.corner_radius = r_ctl;
+    visuals.widgets.noninteractive.expansion = 0.0;
 
-    visuals.widgets.inactive.bg_fill = p.surface_alt;
-    visuals.widgets.inactive.weak_bg_fill = p.surface_alt;
+    visuals.widgets.inactive.bg_fill = p.control_bg();
+    visuals.widgets.inactive.weak_bg_fill = p.control_bg();
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border_subtle);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.inactive.corner_radius = r_ctl;
+    visuals.widgets.inactive.expansion = 0.0;
 
-    visuals.widgets.hovered.bg_fill = p.surface_elevated;
-    visuals.widgets.hovered.weak_bg_fill = p.surface_elevated;
+    visuals.widgets.hovered.bg_fill = p.control_hover();
+    visuals.widgets.hovered.weak_bg_fill = p.control_hover();
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.hovered.corner_radius = r_ctl;
+    visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = p.accent_soft;
     visuals.widgets.active.weak_bg_fill = p.accent_soft;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent_soft_text);
     visuals.widgets.active.corner_radius = r_ctl;
+    visuals.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.bg_fill = p.surface_elevated;
-    visuals.widgets.open.weak_bg_fill = p.surface_elevated;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.open.bg_fill = p.control_hover();
+    visuals.widgets.open.weak_bg_fill = p.control_hover();
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.open.corner_radius = r_ctl;
+    visuals.widgets.open.expansion = 0.0;
 
     visuals.error_fg_color = p.danger;
     visuals.warn_fg_color = p.warn;
@@ -606,14 +786,26 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
         ThemeMode::Light => ThemePreference::Light,
     });
     let (item_spacing, button_padding) = density_spacing(appearance.density);
+    let item_spacing_x = match appearance.density {
+        LayoutDensity::Compact => SPACE_SM,
+        LayoutDensity::Comfortable => SPACE_SM,
+        LayoutDensity::Spacious => SPACE_MD,
+    };
     // 必须在进入 style_mut_of 写锁前读取已注册字体族，避免 egui Context RwLock 重入死锁。
     let resolved_families = fonts::ResolvedFontFamilies::for_ctx(ctx);
     for theme in [Theme::Dark, Theme::Light] {
         ctx.style_mut_of(theme, |style: &mut Style| {
             style.spacing = Spacing {
-                item_spacing: egui::vec2(8.0, item_spacing),
-                button_padding: egui::vec2(10.0, button_padding),
-                slider_width: 148.0,
+                item_spacing: egui::vec2(item_spacing_x, item_spacing),
+                button_padding: egui::vec2(SPACE_MD, button_padding),
+                menu_margin: Margin::same(SPACE_XS as i8),
+                indent: SPACE_LG,
+                interact_size: egui::vec2(40.0, 20.0),
+                slider_width: 160.0,
+                slider_rail_height: 6.0,
+                icon_width: 16.0,
+                icon_width_inner: 8.0,
+                icon_spacing: SPACE_SM,
                 ..Spacing::default()
             };
             typography::apply_text_styles_with_families(&resolved_families, style);
@@ -1401,5 +1593,59 @@ mod tests {
         assert!(matches!(already, std::borrow::Cow::Borrowed(_)));
         let spaced = typography::autospace_cjk_latin("已安装12个Fabric模组");
         assert_eq!(spaced, "已安装\u{2009}12\u{2009}个\u{2009}Fabric\u{2009}模组");
+    }
+
+    #[test]
+    fn four_px_grid_spacing_radii_and_control_states_stay_coherent() {
+        for v in [SPACE_XS, SPACE_SM, SPACE_MD, SPACE_LG, SPACE_XL, SPACE_2XL] {
+            assert_eq!(v % 4.0, 0.0, "spacing token {v} must sit on 4px grid");
+        }
+        for h in [
+            CONTROL_HEIGHT_SM,
+            CONTROL_HEIGHT_MD,
+            CONTROL_HEIGHT_LG,
+            CONTROL_HEIGHT_CTA,
+            CONTROL_HEIGHT_CTA_SUBTITLE,
+        ] {
+            assert_eq!(h % 4.0, 0.0, "control height {h} must sit on 4px grid");
+        }
+        assert_eq!(density_spacing(LayoutDensity::Compact), (4.0, 4.0));
+        assert_eq!(density_spacing(LayoutDensity::Comfortable), (8.0, 6.0));
+        assert_eq!(density_spacing(LayoutDensity::Spacious), (12.0, 8.0));
+        assert_eq!(density_control_height(LayoutDensity::Compact), 28.0);
+        assert_eq!(density_control_height(LayoutDensity::Comfortable), 32.0);
+        assert_eq!(density_control_height(LayoutDensity::Spacious), 36.0);
+
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let snapped = snap_to_pixel(10.3, ppp);
+            assert!(((snapped * ppp) - (snapped * ppp).round()).abs() < 1e-4);
+            let centered = snap_stroke_center(10.3, ppp);
+            assert!((((centered * ppp) - 0.5) - ((centered * ppp) - 0.5).round()).abs() < 1e-4);
+        }
+
+        let mut sharp = AppearanceSettings::default();
+        sharp.corner_radius = 0.0;
+        let p_sharp = palette_for(ThemeMode::Dark, &sharp);
+        assert_eq!(p_sharp.modal_radius(), CornerRadius::same(0));
+        assert_eq!(p_sharp.card_radius(), CornerRadius::same(0));
+        assert_eq!(p_sharp.control_radius(), CornerRadius::same(0));
+        assert_eq!(p_sharp.compact_radius(), CornerRadius::same(0));
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in AppearancePreset::ALL {
+                let p = palette_for(mode, &AppearanceSettings::with_preset(preset));
+                assert!(p.modal_radius().nw >= p.card_radius().nw);
+                assert!(p.card_radius().nw >= p.control_radius().nw);
+                assert!(p.control_radius().nw >= p.compact_radius().nw);
+                assert_ne!(p.control_bg(), p.control_hover(), "hover must differ from default");
+                assert_ne!(p.control_hover(), p.control_pressed(), "pressed must differ from hover");
+                assert_ne!(p.accent, p.accent_hover);
+                assert_ne!(p.accent, p.accent_pressed());
+                assert!(contrast_ratio(readable_text_on(p.accent_hover), p.accent_hover) >= 4.5);
+                assert!(contrast_ratio(readable_text_on(p.accent_pressed()), p.accent_pressed()) >= 4.5);
+                assert!(contrast_ratio(readable_text_on(p.danger_hover()), p.danger_hover()) >= 4.5);
+                assert!(contrast_ratio(readable_text_on(p.danger_pressed()), p.danger_pressed()) >= 4.5);
+            }
+        }
     }
 }

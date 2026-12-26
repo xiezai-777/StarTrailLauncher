@@ -1,5 +1,6 @@
 //! 星轨原生统一设计系统基础控件：
-//! 高层次卡片、主启动 CTA、胶囊徽章、状态芯片、分段切换、表单行、溢出菜单与模态弹窗。
+//! 4px 栅格容器、主启动 CTA、统一按钮族、分段切换、开关、滑块、下拉选择器、
+//! 胶囊徽章、状态芯片、表单行、溢出菜单与模态弹窗。
 //! 全部图标与装饰均由原生 egui Painter 绘制，无外部资源或重型依赖。
 
 use super::icons::{self, Icon};
@@ -7,7 +8,7 @@ use super::theme::{self, Palette};
 use super::theme::typography::TextToken;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Rect, RichText, Role, Sense,
-    Shadow, Stroke, StrokeKind, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
+    Shadow, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
 pub fn font_id(size: f32, bold: bool) -> egui::FontId {
@@ -30,42 +31,135 @@ pub fn focus_stroke(p: &Palette, resp: &egui::Response) -> Stroke {
     }
 }
 
+/// 在控件外缘按 DPI 对齐绘制无障碍键盘焦点环。
+#[allow(dead_code)]
+pub fn paint_focus_ring(
+    ui: &Ui,
+    rect: Rect,
+    radius: CornerRadius,
+    p: &Palette,
+    resp: &egui::Response,
+) {
+    paint_focus_ring_with_offset(ui, rect, radius, 2.0, p, resp);
+}
+
+fn paint_focus_ring_with_offset(
+    ui: &Ui,
+    rect: Rect,
+    radius: CornerRadius,
+    offset: f32,
+    p: &Palette,
+    resp: &egui::Response,
+) {
+    if !resp.has_focus() {
+        return;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let pad = theme::snap_to_pixel(offset, ppp);
+    ui.painter().rect_stroke(
+        rect.expand(pad),
+        radius,
+        focus_stroke(p, resp),
+        StrokeKind::Outside,
+    );
+}
+
+/// 统一交互控件视觉语义变体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Subtle,
+    Danger,
+    Choice,
+}
+
+/// 统一交互控件高度尺度（严格对齐 4px 栅格：28 / 32 / 36px）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSize {
+    Sm,
+    Md,
+    Lg,
+}
+
+#[allow(dead_code)]
+impl ControlSize {
+    pub fn height(self) -> f32 {
+        match self {
+            Self::Sm => theme::CONTROL_HEIGHT_SM,
+            Self::Md => theme::CONTROL_HEIGHT_MD,
+            Self::Lg => theme::CONTROL_HEIGHT_LG,
+        }
+    }
+
+    pub fn pad_x(self) -> f32 {
+        match self {
+            Self::Sm => theme::SPACE_MD,
+            Self::Md => theme::SPACE_MD,
+            Self::Lg => theme::SPACE_LG,
+        }
+    }
+
+    pub fn icon_size(self) -> f32 {
+        match self {
+            Self::Sm => 14.0,
+            Self::Md => 14.0,
+            Self::Lg => 16.0,
+        }
+    }
+
+    pub fn icon_gap(self) -> f32 {
+        match self {
+            Self::Sm => theme::SPACE_XS,
+            Self::Md => theme::SPACE_SM,
+            Self::Lg => theme::SPACE_SM,
+        }
+    }
+}
+
+/// 根据当前布局密度解析默认控件尺寸，使全部共享控件与密度设置同步缩放。
+pub fn control_size_for_ui(ui: &Ui) -> ControlSize {
+    let py = ui.spacing().button_padding.y;
+    if py <= 4.5 {
+        ControlSize::Sm
+    } else if py >= 7.5 {
+        ControlSize::Lg
+    } else {
+        ControlSize::Md
+    }
+}
+
 pub fn card_frame(p: &Palette, selected: bool) -> Frame {
     let fill = if selected {
         theme::blend(
             if p.is_dark { p.surface_elevated } else { p.surface },
             p.accent,
-            if p.is_dark { 0.08 } else { 0.05 },
+            if p.is_dark { 0.10 } else { 0.06 },
         )
     } else {
         p.surface
     };
     let stroke = if selected {
-        Stroke::new(1.0, theme::blend(p.border_subtle, p.accent, 0.55))
-    } else if p.is_dark {
-        Stroke::NONE
+        Stroke::new(1.0, p.control_border_selected())
     } else {
-        Stroke::new(0.8, p.border_subtle)
+        Stroke::new(1.0, p.border_subtle)
     };
-    let frame = Frame::default()
+    Frame::default()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(p.radius as u8))
-        .inner_margin(Margin::symmetric(14, 12));
-    frame
+        .corner_radius(p.card_radius())
+        .inner_margin(Margin::symmetric(theme::SPACE_LG as i8, theme::SPACE_MD as i8))
 }
 
 pub fn panel_frame(p: &Palette) -> Frame {
-    let shadow_alpha = if p.is_dark { 18 } else { 9 };
+    let shadow_alpha = if p.is_dark { 20 } else { 8 };
     Frame::default()
         .fill(p.surface)
-        .stroke(if p.is_dark {
-            Stroke::NONE
-        } else {
-            Stroke::new(0.8, p.border_subtle)
-        })
-        .corner_radius(CornerRadius::same(p.radius as u8))
-        .inner_margin(Margin::symmetric(16, 14))
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(p.card_radius())
+        .inner_margin(Margin::same(theme::SPACE_LG as i8))
         .shadow(Shadow {
             offset: [0, 2],
             blur: 8,
@@ -77,14 +171,14 @@ pub fn panel_frame(p: &Palette) -> Frame {
 pub fn modal_frame(p: &Palette) -> Frame {
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same((p.radius + 2.0).min(20.0) as u8))
-        .inner_margin(Margin::symmetric(20, 18))
+        .stroke(Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle }))
+        .corner_radius(p.modal_radius())
+        .inner_margin(Margin::symmetric(theme::SPACE_XL as i8, 20))
         .shadow(Shadow {
             offset: [0, 12],
             blur: 28,
             spread: 0,
-            color: Color32::from_black_alpha(if p.is_dark { 110 } else { 42 }),
+            color: Color32::from_black_alpha(if p.is_dark { 110 } else { 40 }),
         })
 }
 
@@ -104,39 +198,46 @@ pub fn faint(ui: &mut Ui, p: &Palette, text: impl Into<String>) {
     ui.label(TextToken::Aux.rich_text_static(text).color(p.faint));
 }
 
-/// 轻量化无边框色调胶囊徽章：柔和色调底板 + 极小状态点 + 清晰文本；
+/// 轻量化色调胶囊徽章：柔和色调底板 + 克制细边框 + 极小状态点 + 清晰文本；
 /// 一次性按真实字宽分配矩形，确保在 horizontal_wrapped 中自然换行且永不撑破窄列。
 pub fn badge(ui: &mut Ui, p: &Palette, text: impl Into<String>, color: Option<Color32>) {
     let tone = color.unwrap_or(p.muted);
     let text = text.into();
-    let font_id = TextToken::Caption.font_id_static();
+    let font_id = TextToken::Caption.font_id(ui.ctx());
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font_id.clone(), tone));
-    let dot_r = 2.3_f32;
-    let pad_x = 7.0_f32;
-    let pad_y = 2.5_f32;
-    let dot_gap = 4.5_f32;
+    let dot_r = 2.5_f32;
+    let pad_x = theme::SPACE_SM;
+    let dot_gap = theme::SPACE_XS;
     let size = Vec2::new(
         (pad_x * 2.0 + dot_r * 2.0 + dot_gap + galley.size().x).ceil(),
-        (galley.size().y + pad_y * 2.0).max(20.0).ceil(),
+        (galley.size().y + theme::SPACE_XS).max(20.0).ceil(),
     );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let fill = if color.is_some() {
-        theme::blend(p.surface_alt, tone, if p.is_dark { 0.16 } else { 0.11 })
+        theme::blend(p.surface_alt, tone, if p.is_dark { 0.16 } else { 0.10 })
     } else {
         p.surface_alt
+    };
+    let border = if color.is_some() {
+        theme::blend(fill, tone, if p.is_dark { 0.24 } else { 0.18 })
+    } else {
+        p.border_subtle
     };
     let fg = if color.is_some() {
         theme::readable_on(fill, tone)
     } else {
         p.muted
     };
-    let radius = CornerRadius::same((p.radius * 0.65).clamp(4.0, 10.0) as u8);
+    let radius = p.compact_radius();
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
-    let dot_center = pos2(rect.left() + pad_x + dot_r, rect.center().y);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    let dot_center = pos2(theme::snap_to_pixel(rect.left() + pad_x + dot_r, ppp), cy);
     painter.circle_filled(dot_center, dot_r, if color.is_some() { fg } else { p.faint });
     painter.text(
-        pos2(dot_center.x + dot_r + dot_gap, rect.center().y),
+        pos2(dot_center.x + dot_r + dot_gap, cy),
         Align2::LEFT_CENTER,
         text,
         font_id,
@@ -144,7 +245,7 @@ pub fn badge(ui: &mut Ui, p: &Palette, text: impl Into<String>, color: Option<Co
     );
 }
 
-/// 现代哑光主启动 CTA 按钮（纯色实体 + 清晰图标与中文粗体标签，无廉价光泽渐变或嵌套方块），
+/// 现代哑光主启动 CTA 按钮（纯色实体 + 清晰图标与标签，覆盖默认/悬停/按下/禁用/焦点态），
 /// 作为首页舞台的唯一视觉锚点。
 pub fn launch_cta(
     ui: &mut Ui,
@@ -156,48 +257,51 @@ pub fn launch_cta(
     enabled: bool,
     width: f32,
 ) -> bool {
+    let effective_enabled = enabled && ui.is_enabled();
     let w = width.clamp(160.0, 296.0);
-    let h = if subtitle.is_empty() { 44.0 } else { 52.0 };
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let h = if subtitle.is_empty() {
+        theme::CONTROL_HEIGHT_CTA
+    } else {
+        theme::CONTROL_HEIGHT_CTA_SUBTITLE
+    };
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
 
-    let base = if !enabled {
-        p.surface_alt
+    let fill = if !effective_enabled {
+        p.control_disabled_bg()
+    } else if pressed {
+        if danger_mode { p.danger_pressed() } else { p.accent_pressed() }
+    } else if resp.hovered() {
+        if danger_mode { p.danger_hover() } else { p.accent_hover }
     } else if danger_mode {
         p.danger
     } else {
         p.accent
     };
-    let fill = if !enabled {
-        p.surface_alt
-    } else if resp.hovered() {
-        if danger_mode {
-            theme::blend(p.danger, Color32::WHITE, 0.12)
-        } else {
-            p.accent_hover
-        }
-    } else {
-        base
-    };
-    let fg = if !enabled {
+    let fg = if !effective_enabled {
         p.faint
-    } else if danger_mode {
+    } else if danger_mode || pressed || resp.hovered() {
         theme::readable_text_on(fill)
     } else {
         p.accent_text
     };
-    let sub_fg = if !enabled {
+    let sub_fg = if !effective_enabled {
         p.faint
     } else {
-        theme::blend(fg, fill, 0.24)
+        theme::blend(fg, fill, 0.22)
     };
-    let radius = CornerRadius::same(p.radius.clamp(6.0, 12.0) as u8);
+    let radius = if p.radius <= 0.5 {
+        CornerRadius::same(0)
+    } else {
+        CornerRadius::same(p.radius.clamp(6.0, 12.0).round() as u8)
+    };
     let icon_s = 16.0_f32;
-    let gap = 9.0_f32;
-    let pad_x = 18.0_f32;
+    let gap = theme::SPACE_SM;
+    let pad_x = theme::SPACE_LG;
     let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(20.0);
     let head_font = TextToken::CardTitle.font_id(ui.ctx());
-    let sub_font = TextToken::Caption.font_id_static();
+    let sub_font = TextToken::Caption.font_id(ui.ctx());
     let head_shown = elide_string(ui, heading, head_font.clone(), text_budget);
     let head_w = ui.fonts_mut(|f| f.layout_no_wrap(head_shown.clone(), head_font.clone(), fg).size().x);
     let sub_shown = if subtitle.is_empty() {
@@ -211,133 +315,1094 @@ pub fn launch_cta(
         ui.fonts_mut(|f| f.layout_no_wrap(sub_shown.clone(), sub_font.clone(), sub_fg).size().x)
     };
     let content_w = icon_s + gap + head_w.max(sub_w);
-    let start_x = (rect.center().x - content_w * 0.5).max(rect.left() + pad_x);
+    let ppp = ui.ctx().pixels_per_point();
+    let start_x = theme::snap_to_pixel((rect.center().x - content_w * 0.5).max(rect.left() + pad_x), ppp);
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
     let icon_r = Rect::from_min_size(
-        pos2(start_x, rect.center().y - icon_s * 0.5),
+        pos2(start_x, theme::snap_to_pixel(cy - icon_s * 0.5, ppp)),
         vec2(icon_s, icon_s),
     );
     let text_x = icon_r.right() + gap;
 
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
-    if !enabled && !p.is_dark {
-        painter.rect_stroke(rect, radius, Stroke::new(0.8, p.border_subtle), StrokeKind::Inside);
+    if !effective_enabled {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.control_disabled_border()),
+            StrokeKind::Inside,
+        );
     }
 
     icons::paint(painter, icon_r, kind, fg);
 
     if sub_shown.is_empty() {
-        painter.text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, head_shown, head_font, fg);
+        painter.text(pos2(text_x, cy), Align2::LEFT_CENTER, head_shown, head_font, fg);
     } else {
-        painter.text(pos2(text_x, rect.center().y - 7.5), Align2::LEFT_CENTER, head_shown, head_font, fg);
-        painter.text(pos2(text_x, rect.center().y + 9.5), Align2::LEFT_CENTER, sub_shown, sub_font, sub_fg);
+        painter.text(
+            pos2(text_x, theme::snap_to_pixel(cy - theme::SPACE_SM, ppp)),
+            Align2::LEFT_CENTER,
+            head_shown,
+            head_font,
+            fg,
+        );
+        painter.text(
+            pos2(text_x, theme::snap_to_pixel(cy + theme::SPACE_SM, ppp)),
+            Align2::LEFT_CENTER,
+            sub_shown,
+            sub_font,
+            sub_fg,
+        );
     }
 
-    let resp = if enabled {
+    let resp = if effective_enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         resp
     };
-    painter.rect_stroke(rect.expand(2.0), radius, focus_stroke(p, &resp), StrokeKind::Outside);
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, heading.to_owned()));
-    enabled && resp.clicked()
+    paint_focus_ring(ui, rect, radius, p, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, heading.to_owned()));
+    effective_enabled && resp.clicked()
+}
+
+fn button_visuals(
+    p: &Palette,
+    variant: ButtonVariant,
+    selected: bool,
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+) -> (Color32, Stroke, Color32) {
+    if !enabled {
+        let fill = match variant {
+            ButtonVariant::Subtle => Color32::TRANSPARENT,
+            ButtonVariant::Choice if selected => theme::blend(p.control_disabled_bg(), p.accent_soft, 0.45),
+            _ => p.control_disabled_bg(),
+        };
+        let stroke = match variant {
+            ButtonVariant::Subtle => Stroke::NONE,
+            _ => Stroke::new(1.0, p.control_disabled_border()),
+        };
+        return (fill, stroke, p.faint);
+    }
+
+    match variant {
+        ButtonVariant::Primary => {
+            let fill = if pressed {
+                p.accent_pressed()
+            } else if hovered || selected {
+                p.accent_hover
+            } else {
+                p.accent
+            };
+            let fg = if pressed || hovered || selected {
+                theme::readable_text_on(fill)
+            } else {
+                p.accent_text
+            };
+            (fill, Stroke::NONE, fg)
+        }
+        ButtonVariant::Danger => {
+            let fill = if pressed {
+                p.danger_pressed()
+            } else if hovered || selected {
+                p.danger_hover()
+            } else {
+                p.danger
+            };
+            (fill, Stroke::NONE, theme::readable_text_on(fill))
+        }
+        ButtonVariant::Secondary => {
+            if selected {
+                let fill = if pressed {
+                    p.accent_soft_pressed()
+                } else if hovered {
+                    p.accent_soft_hover()
+                } else {
+                    p.accent_soft
+                };
+                let stroke = Stroke::new(1.0, if hovered || pressed { p.accent } else { p.control_border_selected() });
+                (fill, stroke, theme::readable_text_on(fill))
+            } else {
+                let fill = if pressed {
+                    p.control_pressed()
+                } else if hovered {
+                    p.control_hover()
+                } else {
+                    p.control_bg()
+                };
+                let stroke = Stroke::new(1.0, if hovered || pressed { p.border } else { p.border_subtle });
+                (fill, stroke, p.text)
+            }
+        }
+        ButtonVariant::Subtle => {
+            if selected {
+                let fill = if pressed {
+                    p.accent_soft_pressed()
+                } else if hovered {
+                    p.accent_soft_hover()
+                } else {
+                    p.accent_soft
+                };
+                let stroke = Stroke::new(1.0, if hovered || pressed { p.accent } else { p.control_border_selected() });
+                (fill, stroke, theme::readable_text_on(fill))
+            } else if pressed {
+                (p.control_pressed(), Stroke::new(1.0, p.border_subtle), p.text)
+            } else if hovered {
+                (p.control_hover(), Stroke::NONE, p.text)
+            } else {
+                (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+            }
+        }
+        ButtonVariant::Choice => {
+            if selected {
+                let fill = if pressed {
+                    p.accent_soft_pressed()
+                } else if hovered {
+                    p.accent_soft_hover()
+                } else {
+                    p.accent_soft
+                };
+                let stroke = Stroke::new(1.0, if hovered || pressed { p.accent } else { p.control_border_selected() });
+                let fg = if hovered || pressed {
+                    theme::readable_text_on(fill)
+                } else {
+                    p.accent_soft_text
+                };
+                (fill, stroke, fg)
+            } else {
+                let fill = if pressed {
+                    p.control_pressed()
+                } else if hovered {
+                    p.control_hover()
+                } else {
+                    p.control_bg()
+                };
+                let stroke = Stroke::new(1.0, if hovered || pressed { p.border } else { p.border_subtle });
+                let fg = if hovered || pressed { p.text } else { p.muted };
+                (fill, stroke, fg)
+            }
+        }
+    }
+}
+
+/// 统一共享按钮原语：提供一致的 4px 尺寸体系、圆角与六态视觉（默认/悬停/按下/选中/禁用/键盘焦点）。
+#[allow(dead_code)]
+pub fn action_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    variant: ButtonVariant,
+    size: ControlSize,
+    icon: Option<Icon>,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    let effective_enabled = enabled && ui.is_enabled();
+    let font_id = TextToken::Button.font_id(ui.ctx());
+    let has_text = !label.is_empty();
+    let text_w = if has_text {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x)
+    } else {
+        0.0
+    };
+    let h = size.height();
+    let icon_s = size.icon_size();
+    let gap = if icon.is_some() && has_text { size.icon_gap() } else { 0.0 };
+    let content_w = if icon.is_some() { icon_s } else { 0.0 } + gap + text_w;
+    let w = if !has_text {
+        h
+    } else {
+        (content_w + size.pad_x() * 2.0).max(h).ceil()
+    };
+
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+    let (fill, stroke, fg) = button_visuals(p, variant, selected, effective_enabled, hovered, pressed);
+    let radius = p.control_radius();
+    let ppp = ui.ctx().pixels_per_point();
+
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
+
+    let start_x = theme::snap_to_pixel(rect.center().x - content_w * 0.5, ppp);
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let mut cursor_x = start_x;
+    if let Some(kind) = icon {
+        let ir = Rect::from_min_size(
+            pos2(cursor_x, theme::snap_to_pixel(cy - icon_s * 0.5, ppp)),
+            vec2(icon_s, icon_s),
+        );
+        icons::paint(painter, ir, kind, fg);
+        cursor_x = ir.right() + gap;
+    }
+    if has_text {
+        painter.text(pos2(cursor_x, cy), Align2::LEFT_CENTER, label, font_id, fg);
+    }
+
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    paint_focus_ring(ui, rect, radius, p, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, label.to_owned()));
+    effective_enabled && resp.clicked()
 }
 
 pub fn primary_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { p.accent_text } else { p.faint }))
-        .fill(if enabled { p.accent } else { p.surface_alt })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
-    ui.add_enabled(enabled, btn).clicked()
+    action_btn(ui, p, ButtonVariant::Primary, control_size_for_ui(ui), None, label, false, enabled)
 }
 
 pub fn danger_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { theme::readable_text_on(p.danger) } else { p.faint }))
-        .fill(if enabled { p.danger } else { p.surface_alt })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
-    ui.add_enabled(enabled, btn).clicked()
+    action_btn(ui, p, ButtonVariant::Danger, control_size_for_ui(ui), None, label, false, enabled)
 }
 
 pub fn ghost_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
-    let btn = egui::Button::new(TextToken::Button.rich_text_static(label).color(if enabled { p.text } else { p.faint }))
-        .fill(p.surface_alt)
-        .stroke(if p.is_dark { Stroke::NONE } else { Stroke::new(0.8, p.border_subtle) })
-        .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
-    ui.add_enabled(enabled, btn).clicked()
+    action_btn(ui, p, ButtonVariant::Secondary, control_size_for_ui(ui), None, label, false, enabled)
 }
 
-/// 单选胶囊按钮：选中时使用克制色调底板，避免重边框堆叠。
+/// 次级实心边框按钮（与 `ghost_btn` 同视觉规范，语义命名更直观）。
+#[allow(dead_code)]
+pub fn secondary_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
+    action_btn(ui, p, ButtonVariant::Secondary, control_size_for_ui(ui), None, label, false, enabled)
+}
+
+/// 低存在感透明按钮：常用于工具栏次级操作，静息无边框，悬停/按下呈现克制中性底色。
+#[allow(dead_code)]
+pub fn subtle_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> bool {
+    action_btn(ui, p, ButtonVariant::Subtle, control_size_for_ui(ui), None, label, false, enabled)
+}
+
+/// 统一图标按钮（28/32/36px 正方形，带悬停提示与无障碍名称）。
+#[allow(dead_code)]
+pub fn icon_btn(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: Icon,
+    accessible_label: &str,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    let effective_enabled = enabled && ui.is_enabled();
+    let size = control_size_for_ui(ui);
+    let h = size.height();
+    let icon_s = size.icon_size();
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(h, h), sense);
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+    let (fill, stroke, fg) = button_visuals(
+        p,
+        ButtonVariant::Subtle,
+        selected,
+        effective_enabled,
+        hovered,
+        pressed,
+    );
+    let radius = p.control_radius();
+    let ppp = ui.ctx().pixels_per_point();
+
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
+    let ir = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(rect.center().x - icon_s * 0.5, ppp),
+            theme::snap_to_pixel(rect.center().y - icon_s * 0.5, ppp),
+        ),
+        vec2(icon_s, icon_s),
+    );
+    icons::paint(painter, ir, icon, fg);
+
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    paint_focus_ring(ui, rect, radius, p, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, accessible_label.to_owned()));
+    let clicked = effective_enabled && resp.clicked();
+    if !accessible_label.is_empty() {
+        let _ = resp.on_hover_text(accessible_label);
+    }
+    clicked
+}
+
+/// 单选胶囊按钮：选中时使用克制色调底板与细边框，完整支持悬停/按下/禁用/焦点态。
 pub fn choice_btn(ui: &mut Ui, p: &Palette, label: &str, active: bool, enabled: bool) -> bool {
-    let fg = if active {
-        p.accent_soft_text
-    } else if enabled {
-        p.muted
-    } else {
-        p.faint
-    };
-    let text = if active {
-        TextToken::Button.rich_text_static(label).color(fg)
-    } else {
-        TextToken::Button.rich_text_static(label).color(fg)
-    };
-    let btn = egui::Button::new(text)
-        .fill(if active { p.accent_soft } else { p.surface_alt })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8));
-    ui.add_enabled(enabled, btn).clicked()
+    action_btn(ui, p, ButtonVariant::Choice, control_size_for_ui(ui), None, label, active, enabled)
 }
 
-/// 分段式标签栏：无边框凹槽轨道 + 抬升选中胶囊，统一用于页面与筛选切换。
+fn draw_segmented<T: Copy>(
+    ui: &mut Ui,
+    p: &Palette,
+    items: &[(T, &str)],
+    is_active: impl Fn(&T) -> bool,
+    enabled: bool,
+) -> Option<T> {
+    let mut picked = None;
+    let effective_enabled = enabled && ui.is_enabled();
+    let size = control_size_for_ui(ui);
+    let pill_h = match size {
+        ControlSize::Sm => 24.0,
+        ControlSize::Md => 24.0,
+        ControlSize::Lg => 28.0,
+    };
+    let track_fill = if p.is_dark {
+        theme::blend(p.bg, p.surface_alt, 0.72)
+    } else {
+        p.surface_alt
+    };
+    let outer_r = p.control_radius();
+    let inner_r = p.compact_radius();
+    let active_font = TextToken::Button.font_id(ui.ctx());
+    let inactive_font = egui::FontId::new(active_font.size, egui::FontFamily::Proportional);
+
+    Frame::default()
+        .fill(if effective_enabled { track_fill } else { p.control_disabled_bg() })
+        .stroke(Stroke::new(
+            1.0,
+            if effective_enabled { p.border_subtle } else { p.control_disabled_border() },
+        ))
+        .corner_radius(outer_r)
+        .inner_margin(Margin::same(theme::SPACE_XS as i8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::SPACE_XS;
+                let ppp = ui.ctx().pixels_per_point();
+                for &(val, label) in items {
+                    let active = is_active(&val);
+                    let item_font = if active { active_font.clone() } else { inactive_font.clone() };
+                    let tw = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(label.to_owned(), active_font.clone(), Color32::WHITE).size().x
+                    });
+                    let item_size = vec2((tw + theme::SPACE_MD * 2.0).ceil(), pill_h);
+                    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+                    let (rect, resp) = ui.allocate_exact_size(item_size, sense);
+                    let hovered = effective_enabled && resp.hovered();
+                    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+
+                    let (fill, stroke, fg) = if !effective_enabled {
+                        if active {
+                            (
+                                if p.is_dark { p.surface_alt } else { p.surface },
+                                Stroke::new(1.0, p.control_disabled_border()),
+                                p.faint,
+                            )
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.faint)
+                        }
+                    } else if active {
+                        let base = if p.is_dark { p.surface_elevated } else { p.surface };
+                        let fill = if pressed {
+                            theme::blend(base, p.surface_alt, 0.25)
+                        } else {
+                            base
+                        };
+                        let border = if p.is_dark { p.border } else { p.border_subtle };
+                        (fill, Stroke::new(1.0, border), p.text)
+                    } else if pressed {
+                        (p.control_pressed(), Stroke::NONE, p.text)
+                    } else if hovered {
+                        (theme::blend(track_fill, p.surface_elevated, 0.65), Stroke::NONE, p.text)
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                    };
+
+                    let painter = ui.painter();
+                    if fill != Color32::TRANSPARENT {
+                        painter.rect_filled(rect, inner_r, fill);
+                    }
+                    if stroke != Stroke::NONE {
+                        painter.rect_stroke(rect, inner_r, stroke, StrokeKind::Inside);
+                    }
+                    painter.text(
+                        pos2(rect.center().x, theme::snap_to_pixel(rect.center().y, ppp)),
+                        Align2::CENTER_CENTER,
+                        label,
+                        item_font,
+                        fg,
+                    );
+                    let resp = if effective_enabled {
+                        resp.on_hover_cursor(CursorIcon::PointingHand)
+                    } else {
+                        resp
+                    };
+                    paint_focus_ring_with_offset(ui, rect, inner_r, 1.0, p, &resp);
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, label.to_owned()));
+                    if effective_enabled && resp.clicked() {
+                        picked = Some(val);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+/// 分段式标签栏：4px 凹槽轨道 + 抬升选中胶囊 + 400/500 字重层次与六态反馈。
 pub fn segmented_tabs<'a>(
     ui: &mut Ui,
     p: &Palette,
     items: &[(&'a str, &'a str)],
     current: &str,
 ) -> Option<&'a str> {
-    let mut picked = None;
-    let outer_r = CornerRadius::same((p.radius - 1.0).clamp(6.0, 12.0) as u8);
-    Frame::default()
-        .fill(p.surface_alt)
-        .stroke(Stroke::NONE)
-        .corner_radius(outer_r)
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let inner_r = CornerRadius::same((p.radius - 3.0).clamp(4.0, 10.0) as u8);
-                let font_id = TextStyle::Button.resolve(ui.style());
-                for &(key, label) in items {
-                    let active = current == key;
-                    let item_font = if active {
-                        TextToken::Button.font_id(ui.ctx())
-                    } else {
-                        font_id.clone()
-                    };
-                    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), item_font.clone(), Color32::WHITE).size().x);
-                    let size = vec2((tw + 20.0).ceil(), (font_id.size + 12.0).ceil());
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    let fill = if active {
-                        if p.is_dark { p.surface_elevated } else { p.surface }
-                    } else if resp.hovered() {
-                        theme::blend(p.surface_alt, p.surface, 0.5)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let fg = if active { p.text } else if resp.hovered() { p.text } else { p.muted };
-                    if fill != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(rect, inner_r, fill);
-                    }
-                    ui.painter().rect_stroke(rect.expand(1.0), inner_r, focus_stroke(p, &resp), StrokeKind::Outside);
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, item_font, fg);
-                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
-                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        picked = Some(key);
-                    }
-                }
-            });
+    draw_segmented(ui, p, items, |k| *k == current, true)
+}
+
+/// 泛型分段选择器（支持枚举值与显式禁用态），变更时返回 `true`。
+#[allow(dead_code)]
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    items: &[(T, &str)],
+    current: &mut T,
+    enabled: bool,
+) -> bool {
+    if let Some(next) = draw_segmented(ui, p, items, |v| *v == *current, enabled) {
+        if *current != next {
+            *current = next;
+            return true;
+        }
+    }
+    false
+}
+
+/// 现代桌面开关控件（40×24 轨道 + 16px 滑块，平滑过渡与六态无障碍反馈），状态变化时返回 `true`。
+#[allow(dead_code)]
+pub fn toggle_switch(
+    ui: &mut Ui,
+    p: &Palette,
+    on: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let effective_enabled = enabled && ui.is_enabled();
+    let track_w = 40.0_f32;
+    let track_h = 24.0_f32;
+    let h = control_size_for_ui(ui).height().max(track_h);
+    let font_id = TextToken::Body.font_id(ui.ctx());
+    let has_label = !label.is_empty();
+    let label_w = if has_label {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x)
+    } else {
+        0.0
+    };
+    let total_w = if has_label {
+        (track_w + theme::SPACE_SM + label_w).ceil()
+    } else {
+        track_w
+    };
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, h), sense);
+    let mut changed = false;
+    if effective_enabled && resp.clicked() {
+        *on = !*on;
+        changed = true;
+    }
+
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+    let anim = ui.ctx().animate_bool(resp.id, *on);
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let track_rect = Rect::from_min_size(
+        pos2(rect.left(), theme::snap_to_pixel(cy - track_h * 0.5, ppp)),
+        vec2(track_w, track_h),
+    );
+    let pill_r = p.pill_radius(track_h);
+
+    let (track_fill, track_stroke, thumb_fill, thumb_stroke) = if !effective_enabled {
+        let fill = if *on {
+            theme::blend(p.control_disabled_bg(), p.accent, 0.36)
+        } else {
+            p.control_disabled_bg()
+        };
+        let stroke = if *on {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, p.control_disabled_border())
+        };
+        (fill, stroke, p.faint, Stroke::NONE)
+    } else if *on {
+        let fill = if pressed {
+            p.accent_pressed()
+        } else if hovered {
+            p.accent_hover
+        } else {
+            p.accent
+        };
+        (fill, Stroke::NONE, theme::readable_text_on(fill), Stroke::NONE)
+    } else {
+        let fill = if pressed {
+            p.control_pressed()
+        } else if hovered {
+            p.control_hover()
+        } else {
+            p.control_bg()
+        };
+        let border = if hovered || pressed {
+            theme::blend(p.border, p.text, 0.16)
+        } else {
+            p.border
+        };
+        let thumb = if p.is_dark {
+            if hovered || pressed { p.text } else { p.muted }
+        } else {
+            p.surface
+        };
+        let t_stroke = if p.is_dark {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, p.border)
+        };
+        (fill, Stroke::new(1.0, border), thumb, t_stroke)
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, pill_r, track_fill);
+    if track_stroke != Stroke::NONE {
+        painter.rect_stroke(track_rect, pill_r, track_stroke, StrokeKind::Inside);
+    }
+
+    let thumb_r = 8.0_f32;
+    let off_x = track_rect.left() + theme::SPACE_XS + thumb_r;
+    let on_x = track_rect.right() - theme::SPACE_XS - thumb_r;
+    let thumb_x = theme::snap_to_pixel(off_x + (on_x - off_x) * anim, ppp);
+    let thumb_center = pos2(thumb_x, cy);
+    painter.circle_filled(thumb_center, thumb_r, thumb_fill);
+    if thumb_stroke != Stroke::NONE {
+        painter.circle_stroke(thumb_center, thumb_r - 0.5, thumb_stroke);
+    }
+
+    if has_label {
+        let fg = if effective_enabled { p.text } else { p.faint };
+        painter.text(
+            pos2(track_rect.right() + theme::SPACE_SM, cy),
+            Align2::LEFT_CENTER,
+            label,
+            font_id,
+            fg,
+        );
+    }
+
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    paint_focus_ring(ui, track_rect, pill_r, p, &resp);
+    let accessible = if has_label {
+        format!("{label}：{}", if *on { "已开启" } else { "已关闭" })
+    } else if *on {
+        "已开启".to_owned()
+    } else {
+        "已关闭".to_owned()
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, accessible.clone()));
+    changed
+}
+
+/// 表单对齐开关行：左侧标题与说明，右侧固定开关。
+#[allow(dead_code)]
+pub fn toggle_row(
+    ui: &mut Ui,
+    p: &Palette,
+    title_text: &str,
+    description: &str,
+    on: &mut bool,
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(TextToken::Body.rich_text_static(title_text).color(if enabled && ui.is_enabled() {
+                p.text
+            } else {
+                p.faint
+            }));
+            if !description.is_empty() {
+                ui.add_space(theme::SPACE_XS);
+                ui.label(aux_text(description).color(if enabled && ui.is_enabled() { p.muted } else { p.faint }));
+            }
         });
-    picked
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            changed = toggle_switch(ui, p, on, "", enabled);
+        });
+    });
+    changed
+}
+
+/// 现代桌面滑块控件：4px 轨道 + 主色进度条 + 16px 精致滑柄 + 等宽数值读数，
+/// 支持鼠标点击/拖拽与键盘方向键/Home/End 精细调节，完整覆盖六态与焦点环。
+#[allow(dead_code)]
+pub fn styled_slider(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: Option<f32>,
+    label: &str,
+    value_text: Option<&str>,
+    enabled: bool,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(0.0);
+    let effective_enabled = enabled && ui.is_enabled() && span > f32::EPSILON;
+
+    let h = control_size_for_ui(ui).height();
+    let num_font = TextToken::TabularNumeric.font_id(ui.ctx());
+    let readout_w = value_text.map_or(0.0, |txt| {
+        ui.fonts_mut(|f| f.layout_no_wrap(txt.to_owned(), num_font.clone(), Color32::WHITE).size().x).ceil()
+            + theme::SPACE_SM
+    });
+    let track_box_w = ui.spacing().slider_width.max(120.0);
+    let total_w = (track_box_w + readout_w).ceil();
+    let sense = if effective_enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, h), sense);
+
+    let thumb_r = 8.0_f32;
+    let rail_left = rect.left() + thumb_r;
+    let rail_right = (rect.left() + track_box_w - thumb_r).max(rail_left + 1.0);
+    let rail_w = (rail_right - rail_left).max(1.0);
+
+    let mut changed = false;
+    if effective_enabled && (resp.clicked() || resp.dragged()) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - rail_left) / rail_w).clamp(0.0, 1.0);
+            let mut next = min + frac * span;
+            if let Some(s) = step.filter(|s| *s > 0.0) {
+                next = (min + ((next - min) / s).round() * s).clamp(min, max);
+            }
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    if effective_enabled && resp.has_focus() {
+        ui.ctx().memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let delta_step = step.filter(|s| *s > 0.0).unwrap_or(span / 20.0);
+        let (dec, inc, to_min, to_max) = ui.ctx().input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::End),
+            )
+        });
+        let next = if to_min {
+            Some(min)
+        } else if to_max {
+            Some(max)
+        } else if dec {
+            Some((*value - delta_step).clamp(min, max))
+        } else if inc {
+            Some((*value + delta_step).clamp(min, max))
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    let frac = if span > f32::EPSILON {
+        ((*value - min) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && (resp.dragged() || resp.is_pointer_button_down_on());
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let rail_h = theme::SPACE_XS;
+    let rail_rect = Rect::from_min_max(
+        pos2(rail_left, theme::snap_to_pixel(cy - rail_h * 0.5, ppp)),
+        pos2(rail_right, theme::snap_to_pixel(cy + rail_h * 0.5, ppp)),
+    );
+    let thumb_x = theme::snap_to_pixel(rail_left + rail_w * frac, ppp);
+    let active_rect = Rect::from_min_max(rail_rect.min, pos2(thumb_x.max(rail_left), rail_rect.max.y));
+    let rail_r = CornerRadius::same(2);
+
+    let (rail_fill, rail_stroke, active_fill, thumb_fill, thumb_stroke) = if !effective_enabled {
+        (
+            p.control_disabled_bg(),
+            Stroke::new(1.0, p.control_disabled_border()),
+            theme::blend(p.control_disabled_bg(), p.faint, 0.35),
+            p.control_disabled_bg(),
+            Stroke::new(1.5, p.faint),
+        )
+    } else {
+        let r_fill = if hovered || pressed { p.control_hover() } else { p.control_bg() };
+        let r_stroke = Stroke::new(1.0, if hovered || pressed { p.border } else { p.border_subtle });
+        let a_fill = if pressed {
+            p.accent_pressed()
+        } else if hovered {
+            p.accent_hover
+        } else {
+            p.accent
+        };
+        let t_fill = if p.is_dark { p.text } else { p.surface };
+        let t_border = if pressed {
+            p.accent_pressed()
+        } else if hovered || resp.has_focus() {
+            p.accent
+        } else {
+            p.border
+        };
+        (r_fill, r_stroke, a_fill, t_fill, Stroke::new(1.5, t_border))
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rail_rect, rail_r, rail_fill);
+    painter.rect_stroke(rail_rect, rail_r, rail_stroke, StrokeKind::Inside);
+    if active_rect.width() > 0.5 {
+        painter.rect_filled(active_rect, rail_r, active_fill);
+    }
+
+    let thumb_center = pos2(thumb_x, cy);
+    painter.circle_filled(thumb_center, thumb_r, thumb_fill);
+    painter.circle_stroke(thumb_center, thumb_r - 0.75, thumb_stroke);
+    if effective_enabled && pressed {
+        painter.circle_filled(thumb_center, 3.0, active_fill);
+    }
+
+    if let Some(txt) = value_text {
+        let fg = if !effective_enabled {
+            p.faint
+        } else if hovered || pressed {
+            p.text
+        } else {
+            p.muted
+        };
+        painter.text(
+            pos2(rect.left() + track_box_w + theme::SPACE_SM, cy),
+            Align2::LEFT_CENTER,
+            txt,
+            num_font,
+            fg,
+        );
+    }
+
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let focus_rect = Rect::from_min_size(rect.min, vec2(track_box_w, h));
+    paint_focus_ring_with_offset(ui, focus_rect, p.control_radius(), 1.0, p, &resp);
+    let accessible = match (label.is_empty(), value_text) {
+        (false, Some(v)) => format!("{label}：{v}"),
+        (false, None) => format!("{label}：{:.2}", *value),
+        (true, Some(v)) => v.to_owned(),
+        (true, None) => format!("{:.2}", *value),
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, accessible.clone()));
+    changed
+}
+
+#[allow(dead_code)]
+const DROPDOWN_STATE_KEY: &str = "startrail-dropdown-open";
+
+#[allow(dead_code)]
+fn paint_chevron(painter: &egui::Painter, center: egui::Pos2, open: bool, color: Color32, ppp: f32) {
+    let half_w = 4.0_f32;
+    let half_h = 2.0_f32;
+    let cx = theme::snap_to_pixel(center.x, ppp);
+    let cy = theme::snap_to_pixel(center.y, ppp);
+    let (y_edge, y_tip) = if open {
+        (cy + half_h, cy - half_h)
+    } else {
+        (cy - half_h, cy + half_h)
+    };
+    let stroke = Stroke::new(1.4, color);
+    painter.line_segment([pos2(cx - half_w, y_edge), pos2(cx, y_tip)], stroke);
+    painter.line_segment([pos2(cx, y_tip), pos2(cx + half_w, y_edge)], stroke);
+}
+
+/// 现代桌面下拉选择器：统一控件高度、圆角、矢量尖角、溢出省略与弹出列表，
+/// 完整覆盖默认/悬停/按下/展开/禁用/键盘焦点六态；选中新项时返回 `Some(key)`。
+#[allow(dead_code)]
+pub fn dropdown<'a>(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    items: &[(&'a str, &'a str)],
+    current: &str,
+    width: f32,
+    enabled: bool,
+) -> Option<&'a str> {
+    let current_label = items
+        .iter()
+        .find(|(k, _)| *k == current)
+        .map(|(_, l)| *l)
+        .unwrap_or("请选择");
+    dropdown_accessible(ui, p, id_salt, items, current, current_label, width, enabled)
+}
+
+/// 同 [`dropdown`]，允许提供显式无障碍名称以区分多个下拉选择器。
+#[allow(dead_code, deprecated)]
+pub fn dropdown_accessible<'a>(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: &str,
+    items: &[(&'a str, &'a str)],
+    current: &str,
+    accessible_label: &str,
+    width: f32,
+    enabled: bool,
+) -> Option<&'a str> {
+    let effective_enabled = enabled && ui.is_enabled() && !items.is_empty();
+    let state_id = Id::new(DROPDOWN_STATE_KEY);
+    let this_id = Id::new(id_salt);
+    let ctx = ui.ctx().clone();
+    let is_open = effective_enabled
+        && ctx.memory(|m| m.data.get_temp::<Option<Id>>(state_id).flatten() == Some(this_id));
+
+    let h = control_size_for_ui(ui).height();
+    let w = width.max(96.0);
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+
+    let (fill, stroke, fg, chev_fg) = if !effective_enabled {
+        (
+            p.control_disabled_bg(),
+            Stroke::new(1.0, p.control_disabled_border()),
+            p.faint,
+            p.faint,
+        )
+    } else if is_open {
+        (
+            if p.is_dark { p.surface_elevated } else { p.surface },
+            Stroke::new(1.2, p.accent),
+            p.text,
+            p.accent,
+        )
+    } else if pressed {
+        (p.control_pressed(), Stroke::new(1.0, p.border), p.text, p.text)
+    } else if hovered {
+        (p.control_hover(), Stroke::new(1.0, p.border), p.text, p.text)
+    } else {
+        (p.control_bg(), Stroke::new(1.0, p.border_subtle), p.text, p.muted)
+    };
+
+    let selected_label = items
+        .iter()
+        .find(|(k, _)| *k == current)
+        .map(|(_, l)| *l)
+        .unwrap_or("请选择");
+    let font_id = TextToken::Button.font_id(ui.ctx());
+    let pad_x = theme::SPACE_MD;
+    let chev_reserve = 24.0_f32;
+    let text_budget = (rect.width() - pad_x - chev_reserve).max(20.0);
+    let shown = elide_string(ui, selected_label, font_id.clone(), text_budget);
+    let radius = p.control_radius();
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    painter.text(pos2(rect.left() + pad_x, cy), Align2::LEFT_CENTER, shown, font_id, fg);
+    paint_chevron(painter, pos2(rect.right() - theme::SPACE_MD - 2.0, cy), is_open, chev_fg, ppp);
+
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    paint_focus_ring(ui, rect, radius, p, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, accessible_label.to_owned()));
+
+    let key_open = effective_enabled
+        && resp.has_focus()
+        && !is_open
+        && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+    if (effective_enabled && resp.clicked()) || key_open {
+        ctx.memory_mut(|m| {
+            if is_open {
+                m.data.insert_temp::<Option<Id>>(state_id, None);
+            } else {
+                m.data.insert_temp::<Option<Id>>(state_id, Some(this_id));
+            }
+        });
+        return None;
+    }
+
+    if !is_open {
+        return None;
+    }
+
+    let screen = ctx.content_rect();
+    let menu_w = rect.width().max(120.0);
+    let row_h = theme::CONTROL_HEIGHT_MD;
+    let est_h = (items.len() as f32 * (row_h + theme::SPACE_XS) + theme::SPACE_SM)
+        .clamp(48.0, 296.0);
+    let x = rect.left().clamp(
+        screen.left() + theme::SPACE_SM,
+        (screen.right() - menu_w - theme::SPACE_SM).max(screen.left() + theme::SPACE_SM),
+    );
+    let y = if rect.bottom() + theme::SPACE_XS + est_h <= screen.bottom() - theme::SPACE_SM {
+        rect.bottom() + theme::SPACE_XS
+    } else {
+        (rect.top() - est_h - theme::SPACE_XS).max(screen.top() + theme::SPACE_SM)
+    };
+
+    let mut chosen: Option<&'a str> = None;
+    let mut target_focus: Option<Id> = None;
+    let mut any_item_focused = false;
+    let active_font = TextToken::Button.font_id(&ctx);
+    let normal_font = egui::FontId::new(active_font.size, egui::FontFamily::Proportional);
+    let inner_r = p.compact_radius();
+
+    let area_resp = egui::Area::new(this_id.with("dropdown-popup"))
+        .fixed_pos(pos2(x, y))
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            Frame::default()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle }))
+                .corner_radius(radius)
+                .inner_margin(Margin::same(theme::SPACE_XS as i8))
+                .shadow(Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if p.is_dark { 105 } else { 36 }),
+                })
+                .show(ui, |ui| {
+                    ui.set_width((menu_w - theme::SPACE_SM).max(96.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt(this_id.with("dropdown-scroll"))
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
+                            for &(key, label) in items {
+                                let is_selected = key == current;
+                                let (r, b) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), row_h),
+                                    Sense::click(),
+                                );
+                                if b.has_focus() {
+                                    any_item_focused = true;
+                                }
+                                if is_selected || target_focus.is_none() {
+                                    target_focus = Some(b.id);
+                                }
+                                let item_pressed = b.is_pointer_button_down_on();
+                                let row_fill = if is_selected {
+                                    if item_pressed {
+                                        p.accent_soft_pressed()
+                                    } else if b.hovered() {
+                                        p.accent_soft_hover()
+                                    } else {
+                                        p.accent_soft
+                                    }
+                                } else if item_pressed {
+                                    p.control_pressed()
+                                } else if b.hovered() {
+                                    p.control_hover()
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let row_fg = if is_selected {
+                                    if b.hovered() || item_pressed {
+                                        theme::readable_text_on(row_fill)
+                                    } else {
+                                        p.accent_soft_text
+                                    }
+                                } else {
+                                    p.text
+                                };
+                                let item_font = if is_selected {
+                                    active_font.clone()
+                                } else {
+                                    normal_font.clone()
+                                };
+                                let item_budget = (r.width() - theme::SPACE_SM * 2.0 - 18.0).max(20.0);
+                                let item_shown = elide_string(ui, label, item_font.clone(), item_budget);
+                                let row_cy = theme::snap_to_pixel(r.center().y, ppp);
+                                let pnt = ui.painter();
+                                if row_fill != Color32::TRANSPARENT {
+                                    pnt.rect_filled(r, inner_r, row_fill);
+                                }
+                                pnt.rect_stroke(r, inner_r, focus_stroke(p, &b), StrokeKind::Inside);
+                                pnt.text(
+                                    pos2(r.left() + theme::SPACE_SM, row_cy),
+                                    Align2::LEFT_CENTER,
+                                    item_shown,
+                                    item_font,
+                                    row_fg,
+                                );
+                                if is_selected {
+                                    let cr = Rect::from_min_size(
+                                        pos2(r.right() - theme::SPACE_SM - 12.0, row_cy - 6.0),
+                                        vec2(12.0, 12.0),
+                                    );
+                                    icons::paint(pnt, cr, Icon::Check, row_fg);
+                                }
+                                b.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
+                                if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    chosen = Some(key);
+                                }
+                            }
+                        });
+                });
+        });
+
+    if resp.has_focus() && !any_item_focused {
+        if let Some(id) = target_focus {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer.interact_pos().is_some_and(|pos| {
+                !area_resp.response.rect.contains(pos) && !rect.contains(pos)
+            })
+    });
+    if chosen.is_some() || esc || clicked_outside {
+        ctx.memory_mut(|m| m.data.insert_temp::<Option<Id>>(state_id, None));
+    }
+    if esc && chosen.is_none() {
+        resp.request_focus();
+    }
+    chosen
 }
 
 /// 纯函数文本按字宽截断并追加省略号（准确支持 CJK 全角字符）。
@@ -392,16 +1457,18 @@ pub fn elided_label(ui: &mut Ui, p: &Palette, text: &str, size: f32, available: 
     }
 }
 
-/// 对齐表单行：固定标签列宽，彻底杜绝标签与控件重叠。
+/// 对齐表单行：固定标签列宽并与当前密度控件高度居中对齐，彻底杜绝标签与控件错位或重叠。
 pub fn form_row(ui: &mut Ui, p: &Palette, label: &str, label_w: f32, content: impl FnOnce(&mut Ui)) {
+    let row_h = control_size_for_ui(ui).height();
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (lrect, _) = ui.allocate_exact_size(vec2(label_w, 24.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
+        let (lrect, _) = ui.allocate_exact_size(vec2(label_w, row_h), Sense::hover());
+        let ppp = ui.ctx().pixels_per_point();
         ui.painter().text(
-            pos2(lrect.left(), lrect.center().y),
+            pos2(lrect.left(), theme::snap_to_pixel(lrect.center().y, ppp)),
             Align2::LEFT_CENTER,
             label,
-            TextToken::Aux.font_id_static(),
+            TextToken::Aux.font_id(ui.ctx()),
             p.muted,
         );
         content(ui);
@@ -416,7 +1483,7 @@ pub enum BannerLevel {
     Error,
 }
 
-/// 统一提示横幅：无外框柔和底板 + 左侧纤细语义色条 + 图标与清晰正文。
+/// 统一提示横幅：柔和底板 + 细语义边框 + 左侧纤细色条 + 图标与清晰正文。
 pub fn banner(ui: &mut Ui, p: &Palette, level: BannerLevel, text: &str) {
     let (fill, preferred_fg, tag, icon) = match level {
         BannerLevel::Info => (p.accent_soft, p.accent, "提示", Icon::Info),
@@ -425,24 +1492,30 @@ pub fn banner(ui: &mut Ui, p: &Palette, level: BannerLevel, text: &str) {
         BannerLevel::Error => (p.danger_soft, p.danger, "错误", Icon::Error),
     };
     let fg = theme::readable_on(fill, preferred_fg);
-    let r = CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8);
+    let border = theme::blend(fill, fg, if p.is_dark { 0.22 } else { 0.16 });
+    let r = p.control_radius();
     let resp = Frame::default()
         .fill(fill)
-        .stroke(Stroke::NONE)
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(r)
-        .inner_margin(Margin { left: 14, right: 12, top: 8, bottom: 8 })
+        .inner_margin(Margin {
+            left: theme::SPACE_LG as i8,
+            right: theme::SPACE_MD as i8,
+            top: theme::SPACE_SM as i8,
+            bottom: theme::SPACE_SM as i8,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
                 icons::icon(ui, icon, 14.0, fg);
                 ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
                 ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
             });
         });
     let bar = Rect::from_min_max(
-        pos2(resp.response.rect.left() + 2.5, resp.response.rect.top() + 5.0),
-        pos2(resp.response.rect.left() + 5.5, resp.response.rect.bottom() - 5.0),
+        pos2(resp.response.rect.left() + theme::SPACE_XS, resp.response.rect.top() + 6.0),
+        pos2(resp.response.rect.left() + theme::SPACE_XS + 3.0, resp.response.rect.bottom() - 6.0),
     );
     ui.painter().rect_filled(bar, CornerRadius::same(2), fg);
 }
@@ -463,39 +1536,45 @@ pub fn action_banner(
         BannerLevel::Error => (p.danger_soft, p.danger, "错误", Icon::Error),
     };
     let fg = theme::readable_on(fill, preferred_fg);
-    let r = CornerRadius::same((p.radius - 2.0).clamp(4.0, 12.0) as u8);
+    let border = theme::blend(fill, fg, if p.is_dark { 0.22 } else { 0.16 });
+    let r = p.control_radius();
     let mut clicked = false;
     let resp = Frame::default()
         .fill(fill)
-        .stroke(Stroke::NONE)
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(r)
-        .inner_margin(Margin { left: 14, right: 12, top: 8, bottom: 8 })
+        .inner_margin(Margin {
+            left: theme::SPACE_LG as i8,
+            right: theme::SPACE_MD as i8,
+            top: theme::SPACE_SM as i8,
+            bottom: theme::SPACE_SM as i8,
+        })
         .show(ui, |ui| {
             let avail = ui.available_width();
             ui.set_width(avail);
             let stacked = avail < 520.0;
             if stacked {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
                     icons::icon(ui, icon, 14.0, fg);
                     ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
                     ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
                 });
-                ui.add_space(6.0);
+                ui.add_space(theme::SPACE_SM);
                 if ghost_btn(ui, p, action_label, true) {
                     clicked = true;
                 }
             } else {
                 ui.horizontal(|ui| {
                     let btn_reserve = 112.0_f32;
-                    let text_w = (avail - btn_reserve - 10.0).max(120.0);
+                    let text_w = (avail - btn_reserve - theme::SPACE_MD).max(120.0);
                     ui.allocate_ui_with_layout(
                         vec2(text_w, 0.0),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             ui.set_width(text_w);
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().item_spacing.x = theme::SPACE_SM;
                                 icons::icon(ui, icon, 14.0, fg);
                                 ui.label(TextToken::Badge.rich_text_static(tag).color(fg));
                                 ui.label(TextToken::Aux.rich_text_static(text).color(p.text));
@@ -511,8 +1590,8 @@ pub fn action_banner(
             }
         });
     let bar = Rect::from_min_max(
-        pos2(resp.response.rect.left() + 2.5, resp.response.rect.top() + 5.0),
-        pos2(resp.response.rect.left() + 5.5, resp.response.rect.bottom() - 5.0),
+        pos2(resp.response.rect.left() + theme::SPACE_XS, resp.response.rect.top() + 6.0),
+        pos2(resp.response.rect.left() + theme::SPACE_XS + 3.0, resp.response.rect.bottom() - 6.0),
     );
     ui.painter().rect_filled(bar, CornerRadius::same(2), fg);
     clicked
@@ -520,43 +1599,49 @@ pub fn action_banner(
 
 pub fn empty_state(ui: &mut Ui, p: &Palette, icon: Icon, head: &str, hint: &str) {
     ui.vertical_centered(|ui| {
-        ui.add_space(18.0);
-        let (badge, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-        let br = CornerRadius::same(12);
-        ui.painter().rect_filled(badge, br, p.surface_alt);
-        icons::paint(ui.painter(), badge.shrink(11.0), icon, p.muted);
-        ui.add_space(8.0);
+        ui.add_space(theme::SPACE_XL);
+        let (badge_rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+        let br = p.card_radius();
+        let painter = ui.painter();
+        painter.rect_filled(badge_rect, br, p.surface_alt);
+        painter.rect_stroke(badge_rect, br, Stroke::new(1.0, p.border_subtle), StrokeKind::Inside);
+        icons::paint(painter, badge_rect.shrink(theme::SPACE_MD), icon, p.muted);
+        ui.add_space(theme::SPACE_MD);
         ui.label(card_title_text(head).color(p.text));
-        ui.add_space(3.0);
+        ui.add_space(theme::SPACE_XS);
         if !hint.is_empty() {
             ui.label(aux_text(hint).color(p.muted));
         }
-        ui.add_space(16.0);
+        ui.add_space(theme::SPACE_XL);
     });
 }
 
-/// 状态芯片：无边框轻量化色调胶囊，单次分配并直接绘制「左图标 + 右文本」。
+/// 状态芯片：轻量化色调胶囊，单次分配并直接绘制「左图标 + 右文本」。
 pub fn chip(ui: &mut Ui, p: &Palette, ok: bool, label: &str) {
     let fill = if ok { p.ok_soft } else { p.warn_soft };
     let tone = if ok { p.ok } else { p.warn };
     let fg = theme::readable_on(fill, tone);
-    let font_id = TextToken::Caption.font_id_static();
+    let border = theme::blend(fill, tone, if p.is_dark { 0.24 } else { 0.18 });
+    let font_id = TextToken::Caption.font_id(ui.ctx());
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), fg).size().x);
-    let icon_s = 11.0_f32;
-    let pad_x = 9.0_f32;
-    let gap = 5.0_f32;
+    let icon_s = 12.0_f32;
+    let pad_x = theme::SPACE_SM;
+    let gap = theme::SPACE_XS;
     let size = vec2((pad_x * 2.0 + icon_s + gap + tw).ceil(), 24.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let radius = CornerRadius::same((p.radius * 0.7).clamp(4.0, 12.0) as u8);
+    let radius = p.compact_radius();
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
     let painter = ui.painter();
     painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
     let ir = Rect::from_min_size(
-        pos2(rect.left() + pad_x, rect.center().y - icon_s * 0.5),
+        pos2(theme::snap_to_pixel(rect.left() + pad_x, ppp), theme::snap_to_pixel(cy - icon_s * 0.5, ppp)),
         vec2(icon_s, icon_s),
     );
     icons::paint(painter, ir, if ok { Icon::Check } else { Icon::Warn }, fg);
     painter.text(
-        pos2(ir.right() + gap, rect.center().y),
+        pos2(ir.right() + gap, cy),
         Align2::LEFT_CENTER,
         label,
         font_id,
@@ -574,7 +1659,7 @@ pub fn section_panel(
     panel_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         title(ui, p, title_text);
-        ui.add_space(10.0);
+        ui.add_space(theme::SPACE_MD);
         body(ui);
     });
 }
@@ -592,12 +1677,12 @@ pub fn section_plain<T>(
     Frame::default().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            icons::icon(ui, icon, 15.0, p.muted);
-            ui.add_space(4.0);
+            icons::icon(ui, icon, 16.0, p.muted);
+            ui.add_space(theme::SPACE_XS);
             title(ui, p, title_text);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| right(state, ui));
         });
-        ui.add_space(12.0);
+        ui.add_space(theme::SPACE_MD);
         body(state, ui);
     });
 }
@@ -615,27 +1700,28 @@ pub fn section_card<T>(
     panel_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            icons::icon(ui, icon, 15.0, p.muted);
-            ui.add_space(4.0);
+            icons::icon(ui, icon, 16.0, p.muted);
+            ui.add_space(theme::SPACE_XS);
             title(ui, p, title_text);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| right(state, ui));
         });
-        ui.add_space(12.0);
+        ui.add_space(theme::SPACE_MD);
         body(state, ui);
     });
 }
 
-/// 极细水平分割线。
+/// 极细水平分割线（按 DPI 对齐物理像素中心，防止半像素虚化）。
 pub fn hairline(ui: &mut Ui, p: &Palette) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    let y = theme::snap_stroke_center(rect.center().y, ui.ctx().pixels_per_point());
     ui.painter().line_segment(
-        [pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)],
+        [pos2(rect.left(), y), pos2(rect.right(), y)],
         Stroke::new(1.0, p.border_subtle),
     );
 }
 
-/// 统一页面头部：克制标题与副标题，以留白代替横贯整屏的后台分割线。
+/// 统一页面头部：克制标题与副标题，以 4px 栅格留白建立清晰阅读节奏。
 pub fn page_header(
     ui: &mut Ui,
     p: &Palette,
@@ -647,13 +1733,13 @@ pub fn page_header(
         ui.vertical(|ui| {
             ui.label(section_title_text(title_text).color(p.text));
             if !subtitle.is_empty() {
-                ui.add_space(2.0);
+                ui.add_space(theme::SPACE_XS);
                 ui.label(aux_text(subtitle).color(p.muted));
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| right(ui));
     });
-    ui.add_space(12.0);
+    ui.add_space(theme::SPACE_LG);
 }
 
 /// 溢出菜单项定义。
@@ -707,56 +1793,72 @@ pub fn overflow_menu_accessible<'a>(
     accessible_label: &str,
     items: &[MenuAction<'a>],
 ) -> Option<&'a str> {
+    let effective_enabled = ui.is_enabled();
     let state_id = Id::new(OVERFLOW_STATE_KEY);
     let this_id = Id::new(menu_salt);
     let ctx = ui.ctx().clone();
-    let is_open = ctx.memory(|m| m.data.get_temp::<Option<Id>>(state_id).flatten() == Some(this_id));
+    let is_open = effective_enabled
+        && ctx.memory(|m| m.data.get_temp::<Option<Id>>(state_id).flatten() == Some(this_id));
 
     let label = button_label;
-    let icon_size = 14.5_f32;
-    let pad = vec2(if label.is_empty() { 6.5 } else { 8.0 }, 5.0);
+    let ctrl_size = control_size_for_ui(ui);
+    let h = ctrl_size.height();
+    let icon_size = ctrl_size.icon_size();
     let font_id = TextToken::Button.font_id(ui.ctx());
-    let text_w = if label.is_empty() {
+    let has_text = !label.is_empty();
+    let gap = if has_text { theme::SPACE_XS } else { 0.0 };
+    let text_w = if has_text {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x)
+    } else {
         0.0
-    } else {
-        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x) + 5.0
     };
-    let size = vec2(
-        (icon_size + text_w + pad.x * 2.0).ceil(),
-        (icon_size.max(font_id.size) + pad.y * 2.0).max(28.0).ceil(),
+    let w = if has_text {
+        (icon_size + gap + text_w + theme::SPACE_SM * 2.0).max(h).ceil()
+    } else {
+        h
+    };
+    let sense = if effective_enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    let hovered = effective_enabled && resp.hovered();
+    let pressed = effective_enabled && resp.is_pointer_button_down_on();
+    let (fill, stroke, fg) = button_visuals(
+        p,
+        ButtonVariant::Subtle,
+        is_open,
+        effective_enabled,
+        hovered,
+        pressed,
     );
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if is_open {
-        p.accent_soft
-    } else if resp.hovered() {
-        p.surface_alt
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if is_open {
-        p.accent_soft_text
-    } else if resp.hovered() {
-        p.text
-    } else {
-        p.muted
-    };
-    let radius = CornerRadius::same((p.radius - 2.0).clamp(4.0, 10.0) as u8);
+    let radius = p.control_radius();
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let content_w = icon_size + gap + text_w;
+    let start_x = theme::snap_to_pixel(rect.center().x - content_w * 0.5, ppp);
+
+    let painter = ui.painter();
     if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, radius, fill);
+        painter.rect_filled(rect, radius, fill);
     }
-    ui.painter().rect_stroke(rect.expand(1.0), radius, focus_stroke(p, &resp), StrokeKind::Outside);
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
+    }
     let ir = Rect::from_min_size(
-        pos2(rect.left() + pad.x, rect.center().y - icon_size * 0.5),
+        pos2(start_x, theme::snap_to_pixel(cy - icon_size * 0.5, ppp)),
         vec2(icon_size, icon_size),
     );
-    icons::paint(ui.painter(), ir, Icon::MoreDots, fg);
-    if !label.is_empty() {
-        ui.painter().text(pos2(ir.right() + 5.0, rect.center().y), Align2::LEFT_CENTER, label, font_id, fg);
+    icons::paint(painter, ir, Icon::MoreDots, fg);
+    if has_text {
+        painter.text(pos2(ir.right() + gap, cy), Align2::LEFT_CENTER, label, font_id, fg);
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible_label.to_owned()));
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if effective_enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    paint_focus_ring_with_offset(ui, rect, radius, 1.0, p, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective_enabled, accessible_label.to_owned()));
 
-    if resp.clicked() {
+    if effective_enabled && resp.clicked() {
         ctx.memory_mut(|m| {
             if is_open {
                 m.data.insert_temp::<Option<Id>>(state_id, None);
@@ -772,26 +1874,31 @@ pub fn overflow_menu_accessible<'a>(
     }
 
     let screen = ctx.content_rect();
-    let menu_w = 160.0_f32;
-    let est_h = (items.len() as f32 * 31.0 + 16.0).max(48.0);
-    let x = (rect.right() - menu_w).clamp(screen.left() + 8.0, (screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
-    let y = if rect.bottom() + 4.0 + est_h <= screen.bottom() - 8.0 {
-        rect.bottom() + 4.0
+    let menu_w = 168.0_f32;
+    let row_h = theme::CONTROL_HEIGHT_MD;
+    let est_h = (items.len() as f32 * (row_h + theme::SPACE_XS) + theme::SPACE_SM).max(48.0);
+    let x = (rect.right() - menu_w).clamp(
+        screen.left() + theme::SPACE_SM,
+        (screen.right() - menu_w - theme::SPACE_SM).max(screen.left() + theme::SPACE_SM),
+    );
+    let y = if rect.bottom() + theme::SPACE_XS + est_h <= screen.bottom() - theme::SPACE_SM {
+        rect.bottom() + theme::SPACE_XS
     } else {
-        (rect.top() - est_h - 4.0).max(screen.top() + 8.0)
+        (rect.top() - est_h - theme::SPACE_XS).max(screen.top() + theme::SPACE_SM)
     };
 
     let mut chosen: Option<&'a str> = None;
     let mut first_enabled: Option<Id> = None;
+    let inner_r = p.compact_radius();
     let area_resp = egui::Area::new(this_id.with("popup"))
         .fixed_pos(pos2(x, y))
         .order(egui::Order::Foreground)
         .show(&ctx, |ui| {
             Frame::default()
                 .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.border_subtle))
-                .corner_radius(CornerRadius::same(p.radius.clamp(6.0, 12.0) as u8))
-                .inner_margin(Margin::same(6))
+                .stroke(Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle }))
+                .corner_radius(radius)
+                .inner_margin(Margin::same(theme::SPACE_XS as i8))
                 .shadow(Shadow {
                     offset: [0, 8],
                     blur: 22,
@@ -799,41 +1906,53 @@ pub fn overflow_menu_accessible<'a>(
                     color: Color32::from_black_alpha(if p.is_dark { 105 } else { 36 }),
                 })
                 .show(ui, |ui| {
-                    ui.set_width(menu_w - 12.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.set_width(menu_w - theme::SPACE_SM);
+                    ui.spacing_mut().item_spacing.y = theme::SPACE_XS;
                     for item in items {
                         let (r, b) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 29.0),
+                            vec2(ui.available_width(), row_h),
                             if item.enabled { Sense::click() } else { Sense::hover() },
                         );
+                        let item_pressed = item.enabled && b.is_pointer_button_down_on();
                         let row_fill = if !item.enabled {
                             Color32::TRANSPARENT
+                        } else if item_pressed {
+                            if item.danger {
+                                theme::blend(p.danger_soft, p.danger, if p.is_dark { 0.16 } else { 0.12 })
+                            } else {
+                                p.control_pressed()
+                            }
                         } else if b.hovered() {
-                            if item.danger { p.danger_soft } else { p.accent_soft }
+                            if item.danger { p.danger_soft } else { p.control_hover() }
                         } else {
                             Color32::TRANSPARENT
                         };
                         let row_fg = if !item.enabled {
                             p.faint
                         } else if item.danger {
-                            theme::readable_on(if b.hovered() { p.danger_soft } else { p.surface }, p.danger)
-                        } else if b.hovered() {
-                            p.accent_soft_text
+                            let bg_ref = if row_fill == Color32::TRANSPARENT { p.surface } else { row_fill };
+                            theme::readable_on(bg_ref, p.danger)
                         } else {
                             p.text
                         };
-                        ui.painter().rect_filled(r, CornerRadius::same(5), row_fill);
-                        ui.painter().rect_stroke(r, CornerRadius::same(5), focus_stroke(p, &b), StrokeKind::Inside);
+                        let row_cy = theme::snap_to_pixel(r.center().y, ppp);
+                        if row_fill != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(r, inner_r, row_fill);
+                        }
+                        ui.painter().rect_stroke(r, inner_r, focus_stroke(p, &b), StrokeKind::Inside);
                         if item.enabled && first_enabled.is_none() {
                             first_enabled = Some(b.id);
                         }
-                        let ir = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 7.0), vec2(14.0, 14.0));
+                        let ir = Rect::from_min_size(
+                            pos2(r.left() + theme::SPACE_SM, theme::snap_to_pixel(row_cy - 7.0, ppp)),
+                            vec2(14.0, 14.0),
+                        );
                         icons::paint(ui.painter(), ir, item.icon, row_fg);
                         ui.painter().text(
-                            pos2(ir.right() + 8.0, r.center().y),
+                            pos2(ir.right() + theme::SPACE_SM, row_cy),
                             Align2::LEFT_CENTER,
                             item.label,
-                            TextToken::Aux.font_id_static(),
+                            TextToken::Aux.font_id(&ctx),
                             row_fg,
                         );
                         b.widget_info(|| WidgetInfo::labeled(Role::Button, item.enabled, item.label.to_owned()));
@@ -921,9 +2040,9 @@ fn modal_window_core(
                     }
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(theme::SPACE_SM);
             hairline(ui, p);
-            ui.add_space(8.0);
+            ui.add_space(theme::SPACE_MD);
             egui::ScrollArea::vertical()
                 .id_salt(format!("{id}-body-scroll"))
                 .max_height(max_body_h)
@@ -942,13 +2061,13 @@ pub fn toast_area(ctx: &egui::Context, p: &Palette, toasts: &[(BannerLevel, Stri
         return;
     }
     egui::Area::new(Id::new("startrail-toasts"))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-theme::SPACE_LG, -theme::SPACE_LG))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_max_width(380.0);
             for (level, text) in toasts.iter().rev().take(4).rev() {
                 banner(ui, p, *level, text);
-                ui.add_space(4.0);
+                ui.add_space(theme::SPACE_SM);
             }
         });
 }
@@ -1211,5 +2330,116 @@ mod tests {
         assert_eq!(found, 5);
         assert_eq!(font_id(theme::fonts::CARD_TITLE_SIZE, true), TextToken::CardTitle.font_id(&ctx));
         assert_eq!(font_id(theme::fonts::BODY_SIZE, false).family, egui::FontFamily::Proportional);
+    }
+
+    #[test]
+    fn shared_buttons_segments_toggle_slider_and_dropdown_states_work() {
+        let ctx = test_ctx();
+        theme::apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        let p = theme::for_mode(ThemeMode::Dark);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+
+        let mut on = false;
+        let mut slider_val = 50.0_f32;
+        let mut seg = 0_u8;
+        let mut current = "fabric";
+        let options = [("vanilla", "原版"), ("fabric", "Fabric"), ("neoforge", "NeoForge")];
+
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            assert!(!primary_btn(ui, &p, "启动", false));
+            assert!(!secondary_btn(ui, &p, "取消", true));
+            assert!(!subtle_btn(ui, &p, "重置", true));
+            assert!(!danger_btn(ui, &p, "删除", true));
+            assert!(!choice_btn(ui, &p, "选项 A", true, true));
+            assert!(!icon_btn(ui, &p, Icon::Edit, "编辑", false, true));
+            let _ = segmented_tabs(ui, &p, &options, current);
+            let _ = segmented_control(ui, &p, &[(0_u8, "标准"), (1_u8, "精简")], &mut seg, true);
+            let _ = toggle_switch(ui, &p, &mut on, "隔离版本目录", true);
+            let _ = styled_slider(ui, &p, &mut slider_val, 0.0..=100.0, Some(10.0), "内存", Some("50%"), true);
+            if let Some(next) = dropdown(ui, &p, "test-loader-dd", &options, current, 160.0, true) {
+                current = next;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(!on && seg == 0 && (slider_val - 50.0).abs() < 0.01 && current == "fabric");
+
+        // 键盘交互：Toggle 切换、Slider 方向键调节、Dropdown 展开并选中。
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut toggle_val = false;
+        let ctx_t = test_ctx();
+        let mut input = RawInput { screen_rect: Some(rect), focused: true, ..Default::default() };
+        input.events.push(key(egui::Key::Tab));
+        let mut out = ctx_t.run_ui(input.clone(), |ui| {
+            let _ = toggle_switch(ui, &p, &mut toggle_val, "自动检测 Java", true);
+        });
+        out.textures_delta.clear();
+        assert!(!toggle_val);
+        input.events.clear();
+        input.events.push(key(egui::Key::Enter));
+        let mut out = ctx_t.run_ui(input, |ui| {
+            let changed = toggle_switch(ui, &p, &mut toggle_val, "自动检测 Java", true);
+            assert!(changed);
+        });
+        out.textures_delta.clear();
+        assert!(toggle_val);
+
+        let mut sval = 40.0_f32;
+        let ctx_s = test_ctx();
+        let mut s_input = RawInput { screen_rect: Some(rect), focused: true, ..Default::default() };
+        s_input.events.push(key(egui::Key::Tab));
+        let mut out = ctx_s.run_ui(s_input.clone(), |ui| {
+            let _ = styled_slider(ui, &p, &mut sval, 0.0..=100.0, Some(10.0), "亮度", Some("40%"), true);
+        });
+        out.textures_delta.clear();
+        s_input.events.clear();
+        s_input.events.push(key(egui::Key::ArrowRight));
+        let mut out = ctx_s.run_ui(s_input.clone(), |ui| {
+            assert!(styled_slider(ui, &p, &mut sval, 0.0..=100.0, Some(10.0), "亮度", Some("40%"), true));
+        });
+        out.textures_delta.clear();
+        assert!((sval - 50.0).abs() < 0.01);
+        s_input.events.clear();
+        s_input.events.push(key(egui::Key::End));
+        let mut out = ctx_s.run_ui(s_input, |ui| {
+            assert!(styled_slider(ui, &p, &mut sval, 0.0..=100.0, Some(10.0), "亮度", Some("50%"), true));
+        });
+        out.textures_delta.clear();
+        assert!((sval - 100.0).abs() < 0.01);
+
+        let ctx_d = test_ctx();
+        let mut dd_input = RawInput { screen_rect: Some(rect), focused: true, ..Default::default() };
+        let mut picked = None;
+        dd_input.events.push(key(egui::Key::Tab));
+        let mut out = ctx_d.run_ui(dd_input.clone(), |ui| {
+            picked = dropdown_accessible(ui, &p, "dd-kbd", &options, "vanilla", "加载器选择", 160.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(picked, None);
+        dd_input.events.clear();
+        dd_input.events.push(key(egui::Key::Enter));
+        let mut out = ctx_d.run_ui(dd_input.clone(), |ui| {
+            picked = dropdown_accessible(ui, &p, "dd-kbd", &options, "vanilla", "加载器选择", 160.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(picked, None);
+        dd_input.events.clear();
+        let mut out = ctx_d.run_ui(dd_input.clone(), |ui| {
+            picked = dropdown_accessible(ui, &p, "dd-kbd", &options, "vanilla", "加载器选择", 160.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(picked, None);
+        assert!(ctx_d.memory(|m| m.focused()).is_some(), "打开下拉列表后应聚焦当前选项");
+        dd_input.events.push(key(egui::Key::Enter));
+        let mut out = ctx_d.run_ui(dd_input, |ui| {
+            picked = dropdown_accessible(ui, &p, "dd-kbd", &options, "vanilla", "加载器选择", 160.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(picked, Some("vanilla"));
     }
 }
