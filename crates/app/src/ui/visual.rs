@@ -118,7 +118,9 @@ pub fn capture_with_scale(
     label: &str,
     events: Vec<egui::Event>,
 ) -> FrameCapture {
-    capture_with_scale_at_time(ctx, size, pixels_per_point, app, label, events, 0.0)
+    // Keep deterministic static captures but never rewind an egui Context after wheel/animation input.
+    let now = ctx.input(|i| i.time).max(0.0);
+    capture_with_scale_at_time(ctx, size, pixels_per_point, app, label, events, now)
 }
 
 /// Input time is explicit for deterministic animated interactions (e.g. wheel

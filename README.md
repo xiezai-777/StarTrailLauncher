@@ -17,6 +17,8 @@
 
 
 ### 排版与字体
+R8 在原生 Rust/egui 架构下统一 4px 间距、语义颜色、控件尺寸与交互状态，精简首页与侧栏，重绘星轨体素台地插画，并将设置拆分为外观、游戏与 Java、下载与启动、账号与集成、存储与关于五类。分类导航保持可见，内容独立滚动；比例设置采用百分比，保留完整外观预设和所有功能。
+
 R7 统一语义 Typography 令牌、冷调墨色、DPI 对齐和真实中英文回退。可在 Windows 为当前用户安装官方 MiSans / HarmonyOS Sans SC 与 Inter 的 Regular、Medium、SemiBold 静态字体，重新启动即可使用，也可通过 `STARTRAIL_FONT_DIR` 指向自选本地字体目录。设置页「存储与关于」显示实际解析的字体与字重状态。没有安装时不会自动下载或伪造字重。
 
 官方字体来源：[Inter（SIL OFL 1.1）](https://rsms.me/inter/)、[MiSans（小米）](https://hyperos.mi.com/font/)、[HarmonyOS Sans（华为）](https://github.com/huawei-fonts/HarmonyOS-Sans)。字体权利归各自权利人；StarTrail 不分发这些字库。

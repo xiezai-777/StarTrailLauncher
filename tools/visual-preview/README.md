@@ -52,7 +52,7 @@ STARTRAIL_PREVIEW_STRICT=1 \
 | `STARTRAIL_PREVIEW_THEME` | `dark,light` | `dark` / `light` |
 | `STARTRAIL_PREVIEW_PRESETS` | `starport` | `starport,aomori,amber,twilight`（独立原生配色，预览测试固定减少动效） |
 | `STARTRAIL_PREVIEW_INSTANCES` | `0,1,3,5,5-long` | 实例数；`-long` 使用 63–64 字中文/ASCII 长名与长备注 |
-| `STARTRAIL_PREVIEW_PAGES` | `Home,Settings` | `Home,Download,Versions,Logs,Settings` 或 `all` |
+| `STARTRAIL_PREVIEW_PAGES` | `Home,Settings` | `Home,Download,Versions,Logs,Settings` 或 `all`；`SettingsAll` 展开五个设置分类（也可选 `SettingsJava,SettingsLaunch,SettingsAccounts,SettingsAbout`） |
 | `STARTRAIL_PREVIEW_MAX_FRAMES` / `SETTLE_FRAMES` / `FRAME_DELAY_MS` | `80` / `3` / `20` | 等待 worker 数据就绪与稳定帧 |
 | `STARTRAIL_PREVIEW_STRICT` | `1` | `1` 时 clip 越界或近空白帧判失败 |
 | `STARTRAIL_PREVIEW_OUT` / `WORK` / `SEED_TARGET` | 见上 | 产物 / 临时工作区 / 一次性 target 缓存种子 |

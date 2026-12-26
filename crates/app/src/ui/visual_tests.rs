@@ -3,7 +3,7 @@
 //! 真实 PNG 采集由独立 QA 工具 tools/visual-preview 完成，这里不重复实现光栅器。
 
 use super::home::{card_min_height, grid_layout, GRID_GAP, GRID_MAX_COLS, GRID_MIN_CARD};
-use super::settings::settings_columns;
+use super::settings::{settings_columns, set_settings_category, SettingsCategory};
 use super::theme;
 use super::visual::{capture, capture_with_events, capture_with_scale, capture_with_scale_at_time, FrameCapture};
 use super::widgets::BannerLevel;
@@ -19,14 +19,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const VIEWPORTS: [[f32; 2]; 3] = [[800.0, 520.0], [1160.0, 760.0], [1600.0, 900.0]];
-const SETTINGS_CONTROLS: [&str; 10] = [
+const SETTINGS_CONTROLS: [&str; 13] = [
     "星港", "青森", "琥珀", "暮紫", "圆角", "布局密度", "背景亮度",
-    "自定义主色", "应用并保存", "恢复默认",
+    "自定义主色", "应用并保存", "恢复默认", "100%", "85%", "标准",
 ];
 /// 所有视口下设置页顶部必然可见的外观控件（窄/矮窗口会裁掉更靠下的控件）。
-const SETTINGS_TOP_CONTROLS: [&str; 6] = [
-    "星港", "青森", "琥珀", "暮紫", "自定义主色", "布局密度",
-];
+const SETTINGS_TOP_CONTROLS: [&str; 4] = ["星港", "青森", "琥珀", "暮紫"];
 
 fn ctx() -> Context {
     let c = Context::default();
@@ -135,19 +133,6 @@ fn assert_page_labels(frame: &FrameCapture, page: Page) {
     }
 }
 
-/// 大视口下设置页全部分区与外观控件必须可见（不因滚动裁剪漏检）。
-fn assert_full_settings(text: &str, label: &str) {
-    for s in SETTINGS_CONTROLS {
-        assert!(text.contains(s), "{label}: 缺少设置控件 {s}");
-    }
-    assert!(
-        text.contains("Java 检测与显式安装") || text.contains("检测 Java"),
-        "{label}: 缺少 Java 分区"
-    );
-    for s in ["CurseForge API", "微软正版账号", "存储与关于"] {
-        assert!(text.contains(s), "{label}: 缺少设置分区 {s}");
-    }
-}
 
 fn assert_frame(frame: &FrameCapture, page: Page) -> usize {
     frame.assert_geometry();
@@ -225,20 +210,76 @@ fn viewport_matrix_real_meshes_are_finite_clipped_and_labeled() {
     assert!(scroll_shapes > 0, "矩阵中应存在被有效滚动裁剪的离屏形状");
 }
 
+/// 在真正的分类内容滚动区域取样，验证下方控件可达，而非要求所有设置首帧同时显示。
+fn collect_settings_text(c: &Context, app: &mut StarTrailApp, size: [f32; 2], label: &str, needles: &[&str]) -> String {
+    let frame = capture(c, size, app, label);
+    frame.assert_geometry();
+    frame.assert_layout();
+    let mut seen = frame.text.clone();
+    let start_time = c.input(|i| i.time).max(0.0);
+    for step in 0..32 {
+        if needles.iter().all(|s| seen.contains(s)) { break; }
+        let events = vec![
+            Event::PointerMoved(Pos2::new(size[0].min(1200.0) - 80.0, 360.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -180.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let f = capture_with_scale_at_time(c, size, 1.0, app, &format!("{label}-scroll-{step}"), events, start_time + f64::from(step + 1) / 30.0);
+        f.assert_geometry();
+        f.assert_layout();
+        seen.push_str(&f.text);
+    }
+    // Restore the real scroll position before subsequent top-of-page assertions.
+    let finish_time = c.input(|i| i.time).max(0.0);
+    for step in 0..8 {
+        let events = vec![
+            Event::PointerMoved(Pos2::new(size[0].min(1200.0) - 80.0, 360.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 720.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let f = capture_with_scale_at_time(c, size, 1.0, app, &format!("{label}-restore-{step}"), events,
+            finish_time + f64::from(step + 1) / 30.0);
+        f.assert_geometry();
+        f.assert_layout();
+    }
+    seen
+}
+
 #[test]
 fn settings_sections_and_appearance_controls_are_visible() {
-    let c = ctx();
-    let (root, _store, mut app) = fixture("settings-full", 1, false, ThemeMode::Dark, &c);
-    app.page = Page::Settings;
+    let expected: &[(SettingsCategory, &[&str])] = &[
+        (SettingsCategory::Appearance, &SETTINGS_CONTROLS),
+        (SettingsCategory::GameJava, &["游戏与 Java 运行时", "默认 Java 路径", "显式安装 Java 21"]),
+        (SettingsCategory::DownloadLaunch, &["下载与启动行为", "下载并发", "游戏启动后最小化启动器"]),
+        (SettingsCategory::IntegrationsAccounts, &["账号与平台集成", "Microsoft Client ID", "CurseForge API v1 密钥"]),
+        (SettingsCategory::StorageAbout, &["存储与关于", "打开数据目录", "StarTrail v"]),
+    ];
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
-        app.settings.theme = mode;
-        app.sync_visuals(&c);
-        let label = format!("settings-full-{mode:?}");
-        let frame = capture(&c, VIEWPORTS[2], &mut app, &label);
-        assert_frame(&frame, Page::Settings);
-        assert_full_settings(&frame.text, &label);
+        for size in [VIEWPORTS[0], VIEWPORTS[2]] {
+            let c = ctx();
+            let name = format!("settings-full-{mode:?}-{size:?}");
+            let (root, _store, mut app) = fixture(&name, 1, false, mode, &c);
+            app.page = Page::Settings;
+            for &(category, needles) in expected {
+                set_settings_category(&c, category);
+                let label = format!("{name}-{category:?}");
+                let seen = collect_settings_text(&c, &mut app, size, &label, needles);
+                for needle in needles { assert!(seen.contains(needle), "{label}: 缺少设置控件 {needle}"); }
+                assert!(!seen.contains("1.000") && !seen.contains("0.850"), "{label}: 不应显示裸比例");
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
     }
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -332,8 +373,11 @@ fn appearance_draft_persistence_and_custom_palette_in_real_meshes() {
     assert_eq!(store.settings().appearance, AppearanceSettings::default(), "草稿不得提前写盘");
     let draft_frame = capture(&c, VIEWPORTS[2], &mut app, "appearance-draft");
     assert_frame(&draft_frame, Page::Settings);
-    assert_full_settings(&draft_frame.text, "appearance-draft");
-    assert!(draft_frame.text.contains("取消草稿"), "草稿态应显示取消草稿");
+    let mut draft_needles: Vec<_> = SETTINGS_CONTROLS.iter().copied().filter(|s| *s != "标准").collect();
+    draft_needles.push("取消草稿");
+    let draft_text = collect_settings_text(&c, &mut app, VIEWPORTS[2], "appearance-draft-controls", &draft_needles);
+    for needle in &draft_needles { assert!(draft_text.contains(needle), "appearance-draft: 缺少 {needle}"); }
+    assert!(draft_text.contains("取消草稿"), "草稿态应显示取消草稿");
 
     // 取消草稿恢复旧外观。
     app.settings_ui.appearance_draft = None;

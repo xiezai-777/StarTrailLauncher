@@ -11,7 +11,7 @@ mod home;
 mod icons;
 mod logs;
 mod platform;
-mod settings;
+pub(crate) mod settings;
 mod theme;
 mod versions;
 mod widgets;
@@ -984,15 +984,21 @@ impl StarTrailApp {
                     content.add_space(8.0);
                 }
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(&mut content, |ui| match self.page {
-                        Page::Home => self.draw_home(&ctx, ui),
-                        Page::Download => self.draw_download(&ctx, ui),
-                        Page::Versions => self.draw_versions(&ctx, ui),
-                        Page::Logs => self.draw_logs(&ctx, ui),
-                        Page::Settings => self.draw_settings(&ctx, ui),
-                    });
+                if self.page == Page::Settings {
+                    // The category rail stays visible; settings owns its content's scroll area.
+                    self.draw_settings(&ctx, &mut content);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.page.label())
+                        .auto_shrink([false, false])
+                        .show(&mut content, |ui| match self.page {
+                            Page::Home => self.draw_home(&ctx, ui),
+                            Page::Download => self.draw_download(&ctx, ui),
+                            Page::Versions => self.draw_versions(&ctx, ui),
+                            Page::Logs => self.draw_logs(&ctx, ui),
+                            Page::Settings => unreachable!("settings has its own content pane"),
+                        });
+                }
             });
 
         self.draw_dialogs(&ctx);

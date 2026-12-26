@@ -84,6 +84,11 @@ fn parse_cases() -> Result<Vec<Case>, String> {
                         "Versions" | "versions" => &["Versions"],
                         "Logs" | "logs" => &["Logs"],
                         "Settings" | "settings" => &["Settings"],
+                        "SettingsJava" => &["SettingsJava"],
+                        "SettingsLaunch" => &["SettingsLaunch"],
+                        "SettingsAccounts" => &["SettingsAccounts"],
+                        "SettingsAbout" => &["SettingsAbout"],
+                        "SettingsAll" => &["Settings", "SettingsJava", "SettingsLaunch", "SettingsAccounts", "SettingsAbout"],
                         "all" => &["Home", "Download", "Versions", "Logs", "Settings"],
                         other => return Err(format!("非法页面: {other}")),
                     };
@@ -199,13 +204,22 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
         "Download" => ui::Page::Download,
         "Versions" => ui::Page::Versions,
         "Logs" => ui::Page::Logs,
-        "Settings" => ui::Page::Settings,
+        "Settings" | "SettingsJava" | "SettingsLaunch" | "SettingsAccounts" | "SettingsAbout" => ui::Page::Settings,
         other => return Err(format!("unknown page {other}")),
     };
 
     if case.page == "Account" { app.dialogs.account_center = true; }
     let mut textures: BTreeMap<String, ([usize; 2], Vec<u8>)> = BTreeMap::new();
     let delay = Duration::from_millis(env_usize("STARTRAIL_PREVIEW_FRAME_DELAY_MS", 20) as u64);
+    use ui::settings::{set_settings_category, SettingsCategory};
+    let category = match case.page {
+        "SettingsJava" => SettingsCategory::GameJava,
+        "SettingsLaunch" => SettingsCategory::DownloadLaunch,
+        "SettingsAccounts" => SettingsCategory::IntegrationsAccounts,
+        "SettingsAbout" => SettingsCategory::StorageAbout,
+        _ => SettingsCategory::Appearance,
+    };
+    set_settings_category(&ctx, category);
     let max_frames = env_usize("STARTRAIL_PREVIEW_MAX_FRAMES", 80);
     let settle_frames = env_usize("STARTRAIL_PREVIEW_SETTLE_FRAMES", 3).max(1);
     let mut ready_frames = 0usize;

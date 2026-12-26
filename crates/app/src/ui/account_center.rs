@@ -904,8 +904,8 @@ pub fn draw_account_badge_card(
     let radius = CornerRadius::same(p.radius.clamp(4.0, 12.0) as u8);
     let name_font = TextToken::BodyStrong.font_id(ui.ctx());
     let sub_font = TextToken::Caption.font_id(ui.ctx());
-    let av_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 17.0), vec2(34.0, 34.0));
-    let text_left = av_rect.right() + 9.0;
+    let av_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 16.0), vec2(32.0, 32.0));
+    let text_left = av_rect.right() + 8.0;
     let chevron_w = 14.0;
     let text_budget = (rect.right() - text_left - chevron_w - 8.0).max(40.0);
 
@@ -915,7 +915,7 @@ pub fn draw_account_badge_card(
         (AccountMode::Offline, Some(name)) => name.to_owned(),
         (AccountMode::Offline, None) => "未选择离线档案".into(),
         (AccountMode::Microsoft, Some(name)) if is_official => name.to_owned(),
-        _ => "未登录 · 管理账号".into(),
+        _ => "未登录".into(),
     };
     let subtitle = if busy {
         "正在同步账号…"
@@ -924,7 +924,7 @@ pub fn draw_account_badge_card(
     } else if is_offline {
         "本地离线档案"
     } else {
-        "点击登录或新建离线"
+        "管理账号"
     };
     let shown_name = elide_string(ui, &display, &name_font, text_budget);
     let shown_sub = elide_string(ui, subtitle, &sub_font, (text_budget - 11.0).max(24.0));
