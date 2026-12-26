@@ -303,6 +303,12 @@ pub struct Store {
     account_lock: Mutex<()>,
     /// 共享锁：序列化凭据读取、旧明文迁移、auth 与 CF 写入，防止并发覆盖丢失。
     secrets_lock: Mutex<()>,
+    /// 实例属性修改与最近游玩记录共享锁，防止并发写入覆盖。
+    instance_write_lock: Mutex<()>,
+}
+
+fn normalize_home_custom_text(text: &str) -> String {
+    text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).take(2000).collect()
 }
 
 impl Store {
@@ -320,6 +326,11 @@ impl Store {
         let sanitized = settings.appearance.sanitized();
         if sanitized != settings.appearance {
             settings.appearance = sanitized;
+            normalized = true;
+        }
+        let custom_text = normalize_home_custom_text(&settings.home_custom_text);
+        if custom_text != settings.home_custom_text {
+            settings.home_custom_text = custom_text;
             normalized = true;
         }
         if settings.data_dir.is_empty() {
@@ -350,6 +361,7 @@ impl Store {
             offline_profiles: Mutex::new(offline_profiles),
             account_lock: Mutex::new(()),
             secrets_lock: Mutex::new(()),
+            instance_write_lock: Mutex::new(()),
         })
     }
 
@@ -407,6 +419,9 @@ impl Store {
         }
         if let Some(v) = patch.home_sections {
             next.home_sections = v;
+        }
+        if let Some(v) = patch.home_custom_text {
+            next.home_custom_text = normalize_home_custom_text(&v);
         }
         next.appearance = next.appearance.sanitized();
         write_json_atomic(&self.paths.config_path(), &next)?;
@@ -805,6 +820,7 @@ impl Store {
     }
 
     pub fn update_instance(&self, patch: InstancePatch) -> Result<Instance> {
+        let _guard = self.instance_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut inst = self.instance(&patch.id)?;
         if let Some(v) = patch.name {
             inst.name = validate_name(&v)?;
@@ -851,6 +867,17 @@ impl Store {
         Ok(inst)
     }
 
+    /// 仅在真正获得游戏进程 PID 后调用；更新时间戳不得回退，不改变用户实例设置。
+    pub fn record_instance_launch(&self, id: &str, started_at: u64) -> Result<()> {
+        let _guard = self.instance_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inst = self.instance(id)?;
+        if started_at > inst.last_played.unwrap_or(0) {
+            inst.last_played = Some(started_at);
+            write_json_atomic(&self.paths.instance_config(&inst.id)?, &inst)?;
+        }
+        Ok(())
+    }
+
     pub fn clone_instance(&self, id: &str, name: &str, copy_game_files: bool) -> Result<Instance> {
         let src = self.instance(id)?;
         let new_name = validate_name(name)?;
@@ -884,6 +911,7 @@ impl Store {
         if !confirm {
             return Err(CoreError::Http("删除实例需要 confirm=true".into()));
         }
+        let _guard = self.instance_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let inst = self.instance(id)?;
         let dir = self.paths.instance_dir(&inst.id)?;
         let mut removed = false;
@@ -1428,13 +1456,54 @@ mod tests {
     }
 
     #[test]
+    fn recent_launch_history_is_monotonic_and_preserves_instance_settings() {
+        let root = temp_root("r11-recent-launch");
+        let store = Store::open(&root).unwrap();
+        let inst = store.create_instance(InstanceCreate { name: "星轨实例".into(), version_id: "1.21.4".into(), ..Default::default() }).unwrap();
+        assert!(inst.last_played.is_none());
+        store.record_instance_launch(&inst.id, 12345).unwrap();
+        store.update_instance(InstancePatch { id: inst.id.clone(), memory_mb: Some(4096), ..Default::default() }).unwrap();
+        store.record_instance_launch(&inst.id, 100).unwrap();
+        assert_eq!(store.instance(&inst.id).unwrap().last_played, Some(12345));
+        assert_eq!(store.instance(&inst.id).unwrap().memory_mb, 4096);
+        let clone = store.clone_instance(&inst.id, "克隆实例", false).unwrap();
+        assert_eq!(clone.last_played, None);
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.instance(&inst.id).unwrap().last_played, Some(12345));
+        store.delete_instance(&inst.id, true, false).unwrap();
+        assert!(store.record_instance_launch(&inst.id, 12346).is_err());
+        assert!(store.instance(&inst.id).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn r11_home_modules_migrate_and_custom_text_persists() {
+        let root = temp_root("r11-home-modules");
+        let store = Store::open(&root).unwrap();
+        let old: crate::model::HomeSections = serde_json::from_str(r#"{"shortcuts":true,"recentInstances":false,"tasks":true}"#).unwrap();
+        assert!(old.game_news && old.announcements && !old.custom_content);
+        assert!(!old.recent_instances);
+        let text = "星轨\n\u{0000}本地内容";
+        let sections = crate::model::HomeSections { custom_content: true, game_news: false, ..Default::default() };
+        store.update_settings(SettingsPatch { home_sections: Some(sections), home_custom_text: Some(text.into()), ..Default::default() }).unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.settings().home_sections, sections);
+        assert_eq!(store.settings().home_custom_text, "星轨\n本地内容");
+        store.update_settings(SettingsPatch { home_custom_text: Some("星".repeat(2100)), ..Default::default() }).unwrap();
+        assert_eq!(store.settings().home_custom_text.chars().count(), 2000);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn classic_home_defaults_and_sections_persist() {
         let root = temp_root("classic-home");
         let store = Store::open(&root).unwrap();
         assert_eq!(store.settings().theme, crate::model::ThemeMode::Light);
         assert_eq!(store.settings().appearance.background, crate::model::BackgroundKind::None);
         assert_eq!(store.settings().home_sections, crate::model::HomeSections::default());
-        let sections = crate::model::HomeSections { shortcuts: false, recent_instances: true, tasks: false };
+        let sections = crate::model::HomeSections { shortcuts: false, recent_instances: true, tasks: false, ..Default::default() };
         store.update_settings(SettingsPatch { home_sections: Some(sections), theme: Some(crate::model::ThemeMode::Dark), ..Default::default() }).unwrap();
         drop(store);
         let store = Store::open(&root).unwrap();

@@ -1,14 +1,15 @@
 //! 启动主页与独立实例库：
-//! - `draw_home`：R10 原生桌面双栏主页（左侧固定 256–292px 启动面板：账号入口、实例选择器、
-//!   核心版本/加载器规格、快捷操作与底部固定主启动 CTA；右侧独立滚动自定义主页：紧凑页眉、
-//!   本地模块自定义菜单、快捷入口、最近实例摘要、真实任务动态与可选局部背景）
+//! - `draw_home`：R11 精致游戏启动器双栏主页（左侧固定 256–292px 启动面板：顶部精简账号身份、
+//!   居中 Minecraft 3D 像素皮肤预览、底部集中实例选择器/实例设置/上下文操作与简洁主启动 CTA；
+//!   右侧独立滚动自定义主页：轻量问候页眉、本地模块自定义菜单、空闲自动隐藏的任务动态、
+//!   最近游玩、官方版本资讯、本地启动器公告与本地纯文本自定义内容）
 //! - `draw_instances`：独立 `Page::Instances` 实例管理页（完整磁贴网格、实时筛选、
 //!   新建/编辑/打开目录/克隆/删除/右键与溢出上下文菜单及完整任务面板）
 
-use super::account_center;
 use super::background;
 use super::helpers::{format_bytes, format_time_ms, loader_label, task_kind_label, task_status_label};
 use super::icons::{self, Icon};
+use super::skin_preview::SkinPreview;
 use super::theme::{self, Palette};
 use super::theme::typography::TextToken;
 use super::widgets::{self, BannerLevel, MenuAction};
@@ -19,10 +20,11 @@ use egui::{
     Pos2, Rect, Role, Sense, Shadow, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo,
     pos2, vec2,
 };
-use startrail_core::constants::PLACEHOLDER_MS_CLIENT_ID;
+use startrail_core::constants::{LAUNCHER_VERSION, PLACEHOLDER_MS_CLIENT_ID};
 use startrail_core::model::{
     AccountMode, BackgroundKind, HomeSections, InstalledVersion, Instance, InstanceDirSummary,
     LayoutDensity, LoaderType, MotionPreference, SettingsPatch, TaskInfo, TaskStatus,
+    VersionManifest,
 };
 use startrail_core::tasks::now_millis;
 
@@ -33,6 +35,8 @@ pub const GRID_MAX_COLS: usize = 4;
 
 const HOME_INSTANCE_POPUP_KEY: &str = "startrail-home-panel-instance-open";
 const MAX_HOME_RIGHT_CONTENT_W: f32 = 880.0;
+const HOME_CUSTOM_TEXT_MAX_CHARS: usize = 2000;
+const MINECRAFT_OFFICIAL_URL: &str = "https://www.minecraft.net/";
 const ANIM_HOVER_S: f32 = 0.18;
 const ANIM_PRESS_S: f32 = 0.15;
 const ANIM_CTA_S: f32 = 0.20;
@@ -113,7 +117,7 @@ pub fn hero_content_width(available: f32) -> f32 {
     }
 }
 
-/// R10 首页双栏布局求解：左侧固定 256–292px 启动面板 + 1px 细分割线 + 右侧自适应自定义主页。
+/// 首页双栏布局求解：左侧固定 256–292px 启动面板 + 1px 细分割线 + 右侧自适应自定义主页。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HomeSplitLayout {
     pub left_width: f32,
@@ -163,7 +167,8 @@ pub fn home_split_layout(avail_width: f32, avail_height: f32) -> HomeSplitLayout
     }
 }
 
-/// 选取右侧主页「最近实例」展示项：当前选中实例置顶，其余按最近游玩/更新时间降序，最多 `limit` 条。
+/// 选取右侧主页「最近游玩」展示项：仅包含真实有 `last_played` 的实例，按最近游玩时间降序，最多 `limit` 条。
+/// 未游玩过的实例绝不被伪造为已游玩。
 pub fn recent_home_instances(
     instances: &[Instance],
     selected_id: Option<&str>,
@@ -172,44 +177,40 @@ pub fn recent_home_instances(
     if instances.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(limit.min(instances.len()));
-    if let Some(sel) = selected_id {
-        if let Some(found) = instances.iter().find(|i| i.id == sel) {
-            out.push(found.clone());
-        }
-    }
-    let mut rest: Vec<&Instance> = instances
+    let mut played: Vec<&Instance> = instances
         .iter()
-        .filter(|i| out.first().map_or(true, |cur| cur.id != i.id))
+        .filter(|i| i.last_played.is_some_and(|t| t > 0))
         .collect();
-    rest.sort_by(|a, b| {
-        let ka = (a.last_played.unwrap_or(0), a.updated_at, a.created_at);
-        let kb = (b.last_played.unwrap_or(0), b.updated_at, b.created_at);
-        kb.cmp(&ka).then_with(|| a.name.cmp(&b.name))
+    played.sort_by(|a, b| {
+        let la = a.last_played.unwrap_or(0);
+        let lb = b.last_played.unwrap_or(0);
+        let sa = selected_id.is_some_and(|s| s == a.id);
+        let sb = selected_id.is_some_and(|s| s == b.id);
+        lb.cmp(&la)
+            .then_with(|| sb.cmp(&sa))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.name.cmp(&b.name))
     });
-    for item in rest {
-        if out.len() >= limit {
-            break;
-        }
-        out.push(item.clone());
-    }
-    out
+    played.into_iter().take(limit).cloned().collect()
 }
 
-/// 选取右侧主页「任务动态」展示项：运行中/排队中优先，其次最近失败或已完成任务，最多 `limit` 条。
-fn headline_tasks(tasks: &[TaskInfo], limit: usize) -> Vec<TaskInfo> {
+/// 选取右侧主页「任务动态」展示项：仅返回真实进行中、排队中或需处理的失败任务；空闲时返回空（自动隐藏模块）。
+fn visible_home_tasks(tasks: &[TaskInfo], limit: usize) -> Vec<TaskInfo> {
     if tasks.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let mut indexed: Vec<(usize, &TaskInfo)> = tasks.iter().enumerate().collect();
-    indexed.sort_by(|(ia, a), (ib, b)| {
+    let mut active: Vec<(usize, &TaskInfo)> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(t.status, TaskStatus::Running | TaskStatus::Queued | TaskStatus::Error))
+        .collect();
+    active.sort_by(|(ia, a), (ib, b)| {
         let rank = |s: TaskStatus| -> u8 {
             match s {
                 TaskStatus::Running => 0,
                 TaskStatus::Queued => 1,
                 TaskStatus::Error => 2,
-                TaskStatus::Done => 3,
-                TaskStatus::Cancelled => 4,
+                TaskStatus::Done | TaskStatus::Cancelled => 3,
             }
         };
         rank(a.status)
@@ -217,7 +218,114 @@ fn headline_tasks(tasks: &[TaskInfo], limit: usize) -> Vec<TaskInfo> {
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| ib.cmp(ia))
     });
-    indexed.into_iter().take(limit).map(|(_, t)| t.clone()).collect()
+    active.into_iter().take(limit).map(|(_, t)| t.clone()).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestHighlight {
+    id: String,
+    release_type: String,
+    release_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ManifestNewsSummary {
+    latest_release: Option<ManifestHighlight>,
+    latest_snapshot: Option<ManifestHighlight>,
+    recent: Vec<ManifestHighlight>,
+}
+
+impl ManifestNewsSummary {
+    fn is_empty(&self) -> bool {
+        self.latest_release.is_none() && self.latest_snapshot.is_none() && self.recent.is_empty()
+    }
+}
+
+fn short_iso_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 {
+        let prefix = &trimmed[..10];
+        if prefix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            return Some(prefix.to_owned());
+        }
+    }
+    None
+}
+
+fn manifest_news_highlights(manifest: &VersionManifest, max_recent: usize) -> ManifestNewsSummary {
+    let find_date = |id: &str| -> Option<String> {
+        manifest
+            .versions
+            .iter()
+            .find(|v| v.id == id)
+            .and_then(|v| short_iso_date(&v.release_time).or_else(|| short_iso_date(&v.time)))
+    };
+
+    let rel_id = manifest.latest.release.trim();
+    let latest_release = (!rel_id.is_empty()).then(|| ManifestHighlight {
+        id: rel_id.to_owned(),
+        release_type: "release".to_owned(),
+        release_date: find_date(rel_id),
+    });
+
+    let snap_id = manifest.latest.snapshot.trim();
+    let latest_snapshot = (!snap_id.is_empty()).then(|| ManifestHighlight {
+        id: snap_id.to_owned(),
+        release_type: "snapshot".to_owned(),
+        release_date: find_date(snap_id),
+    });
+
+    let mut recent = Vec::with_capacity(max_recent);
+    for v in &manifest.versions {
+        if recent.len() >= max_recent {
+            break;
+        }
+        let id = v.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if latest_release.as_ref().is_some_and(|r| r.id == id)
+            || latest_snapshot.as_ref().is_some_and(|s| s.id == id)
+        {
+            continue;
+        }
+        recent.push(ManifestHighlight {
+            id: id.to_owned(),
+            release_type: v.release_type.clone(),
+            release_date: short_iso_date(&v.release_time).or_else(|| short_iso_date(&v.time)),
+        });
+    }
+
+    ManifestNewsSummary {
+        latest_release,
+        latest_snapshot,
+        recent,
+    }
+}
+
+fn release_type_label(raw: &str) -> &'static str {
+    match raw {
+        "release" => "正式版",
+        "snapshot" => "快照",
+        "old_beta" => "旧 Beta",
+        "old_alpha" => "旧 Alpha",
+        _ => "版本",
+    }
+}
+
+fn sanitize_home_custom_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(HOME_CUSTOM_TEXT_MAX_CHARS)
+        .collect()
+}
+
+fn home_sections_visible_diff(a: HomeSections, b: HomeSections) -> bool {
+    a.game_news != b.game_news
+        || a.announcements != b.announcements
+        || a.recent_instances != b.recent_instances
+        || a.custom_content != b.custom_content
+        || a.tasks != b.tasks
 }
 
 fn short_date_ms(ms: u64) -> Option<String> {
@@ -391,35 +499,6 @@ impl HeroAction {
         }
     }
 
-    /// 左侧启动面板主按钮副标题（简洁克制，避免与账号卡、规格区重复）。
-    fn panel_subtitle(
-        self,
-        inst: &Instance,
-        mode: AccountMode,
-        account_ready: bool,
-        client_id_configured: bool,
-        offline_name: Option<&str>,
-    ) -> String {
-        match self {
-            Self::Stop => "运行中 · 点击停止进程".into(),
-            Self::Install if !account_ready && mode == AccountMode::Offline => {
-                "下载所需文件 · 随后选离线".into()
-            }
-            Self::Install if !account_ready && !client_id_configured => {
-                "下载所需文件 · 随后配置登录".into()
-            }
-            Self::Install if !account_ready => "下载所需文件 · 随后登录".into(),
-            Self::Install => format!("MC {} · {}", inst.version_id, loader_label(inst.loader)),
-            Self::ConfigClientId => "需先配置 Client ID".into(),
-            Self::SelectOffline => "前往账号中心选择档案".into(),
-            Self::Login => "微软正版登录后启动".into(),
-            Self::Launch if mode == AccountMode::Offline => {
-                format!("离线 · {}", offline_name.unwrap_or("未选择"))
-            }
-            Self::Launch => format!("MC {} · {}", inst.version_id, loader_label(inst.loader)),
-        }
-    }
-
     pub fn needs_attention(self) -> bool {
         matches!(self, Self::ConfigClientId | Self::SelectOffline | Self::Login)
     }
@@ -470,6 +549,12 @@ pub struct HomeUi {
     pub sections_draft: Option<HomeSections>,
     pub sections_pending: Option<HomeSections>,
     pub sections_pending_seq: Option<u64>,
+    pub custom_text_editing: bool,
+    pub custom_text_draft: Option<String>,
+    pub custom_text_pending: Option<String>,
+    pub custom_text_pending_seq: Option<u64>,
+    pub custom_text_feedback: Option<(BannerLevel, String)>,
+    pub skin_preview: SkinPreview,
     builtin_wallpaper: Option<TextureHandle>,
     builtin_wallpaper_failed: bool,
 }
@@ -524,41 +609,22 @@ fn home_anim(
     }
 }
 
-fn panel_inset_fill(p: &Palette) -> Color32 {
-    if p.is_dark {
-        theme::blend(p.surface, p.surface_alt, 0.88)
+fn light_home_card(p: &Palette) -> Frame {
+    let border = if p.is_dark {
+        theme::blend(p.surface, p.border_subtle, 0.85)
     } else {
-        theme::blend(p.surface, p.bg, 0.90)
-    }
-}
-
-fn panel_inset_hover(p: &Palette) -> Color32 {
-    if p.is_dark {
-        p.surface_elevated
-    } else {
-        p.surface_alt
-    }
-}
-
-fn panel_inset_pressed(p: &Palette) -> Color32 {
-    if p.is_dark {
-        theme::blend(p.surface_alt, p.bg, 0.35)
-    } else {
-        theme::blend(p.surface_alt, p.border, 0.30)
-    }
-}
-
-fn right_card_frame(p: &Palette) -> Frame {
+        theme::blend(p.bg, p.border_subtle, 0.72)
+    };
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border_subtle))
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(p.card_radius())
         .inner_margin(Margin::ZERO)
         .shadow(Shadow {
-            offset: [0, 1],
-            blur: 4,
+            offset: [0, 2],
+            blur: if p.is_dark { 8 } else { 10 },
             spread: 0,
-            color: Color32::from_black_alpha(if p.is_dark { 22 } else { 8 }),
+            color: Color32::from_black_alpha(if p.is_dark { 20 } else { 7 }),
         })
 }
 
@@ -587,6 +653,212 @@ fn paint_inset_hairline(ui: &mut Ui, p: &Palette, inset_x: f32) {
         .line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, p.border_subtle));
 }
 
+fn paint_section_accent_bar(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(3.5, 14.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(2), color);
+}
+
+/// 轻盈柔和的皮肤舞台光晕与地面微影：无边框、无灰底卡片，仅以极轻主题色烘托 3D 角色主体。
+fn paint_skin_stage_aura(painter: &Painter, stage_rect: Rect, p: &Palette) {
+    if !stage_rect.is_positive() || !stage_rect.width().is_finite() || !stage_rect.height().is_finite() {
+        return;
+    }
+    let min_side = stage_rect.width().min(stage_rect.height());
+    if min_side < 32.0 {
+        return;
+    }
+    let center = pos2(stage_rect.center().x, stage_rect.center().y - stage_rect.height() * 0.04);
+    let outer_r = (min_side * 0.43).clamp(24.0, 96.0);
+    let inner_r = outer_r * 0.62;
+    let [ar, ag, ab, _] = p.accent.to_array();
+    let outer_a = if p.is_dark { 18 } else { 11 };
+    let inner_a = if p.is_dark { 22 } else { 15 };
+    painter.circle_filled(
+        center,
+        outer_r,
+        Color32::from_rgba_unmultiplied(ar, ag, ab, outer_a),
+    );
+    painter.circle_filled(
+        center,
+        inner_r,
+        Color32::from_rgba_unmultiplied(ar, ag, ab, inner_a),
+    );
+    // 角色脚底极浅的椭圆投影
+    let shadow_w = (stage_rect.width() * 0.40).clamp(48.0, 88.0);
+    let shadow_h = 8.0_f32;
+    let shadow_rect = Rect::from_center_size(
+        pos2(stage_rect.center().x, stage_rect.bottom() - 7.0),
+        vec2(shadow_w, shadow_h),
+    );
+    let shadow_col = if p.is_dark {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 44)
+    } else {
+        Color32::from_rgba_unmultiplied(ar, ag, ab, 20)
+    };
+    painter.rect_filled(shadow_rect, CornerRadius::same(4), shadow_col);
+}
+
+/// 紧凑 8×8 像素风格游戏图标（无灰框底板、严格对齐物理像素栅格，呼应 Minecraft 游戏气质）。
+fn paint_pixel_game_icon(
+    painter: &Painter,
+    rect: Rect,
+    loader: LoaderType,
+    custom_accent: Option<Color32>,
+    p: &Palette,
+    ppp: f32,
+) {
+    if !rect.is_positive() || !rect.width().is_finite() || !rect.height().is_finite() {
+        return;
+    }
+    let side = rect.width().min(rect.height()).max(8.0);
+    let x0 = theme::snap_to_pixel(rect.center().x - side * 0.5, ppp);
+    let y0 = theme::snap_to_pixel(rect.center().y - side * 0.5, ppp);
+
+    let cell_rect = |col: usize, row: usize| -> Rect {
+        let px0 = theme::snap_to_pixel(x0 + col as f32 * side / 8.0, ppp);
+        let py0 = theme::snap_to_pixel(y0 + row as f32 * side / 8.0, ppp);
+        let px1 = theme::snap_to_pixel(x0 + (col + 1) as f32 * side / 8.0, ppp);
+        let py1 = theme::snap_to_pixel(y0 + (row + 1) as f32 * side / 8.0, ppp);
+        Rect::from_min_max(pos2(px0, py0), pos2(px1.max(px0 + 0.5), py1.max(py0 + 0.5)))
+    };
+
+    match loader {
+        LoaderType::Vanilla => {
+            // 经典像素草方块：翠绿草皮垂边 + 暖棕泥土与碎石高光
+            let grass_hi = theme::rgb(0x74, 0xd8, 0x67);
+            let grass = theme::rgb(0x4f, 0xb8, 0x4b);
+            let grass_lo = theme::rgb(0x36, 0x8f, 0x3b);
+            let dirt_hi = theme::rgb(0xa4, 0x73, 0x4c);
+            let dirt = theme::rgb(0x87, 0x59, 0x37);
+            let dirt_lo = theme::rgb(0x69, 0x42, 0x26);
+            let gem = custom_accent.unwrap_or(grass_hi);
+            const MAP: [[u8; 8]; 8] = [
+                [0, 1, 1, 2, 1, 1, 2, 0],
+                [1, 2, 1, 2, 2, 1, 2, 3],
+                [2, 3, 2, 3, 5, 2, 3, 2],
+                [5, 4, 3, 5, 6, 5, 3, 5],
+                [5, 6, 5, 4, 5, 5, 6, 5],
+                [6, 5, 5, 6, 5, 4, 5, 6],
+                [5, 5, 6, 5, 6, 5, 5, 5],
+                [0, 6, 5, 6, 5, 6, 5, 0],
+            ];
+            for (r, row) in MAP.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let col = match v {
+                        1 => grass_hi,
+                        2 => grass,
+                        3 => grass_lo,
+                        4 => dirt_hi,
+                        5 => dirt,
+                        _ => dirt_lo,
+                    };
+                    painter.rect_filled(cell_rect(c, r), CornerRadius::ZERO, col);
+                }
+            }
+            if custom_accent.is_some() {
+                painter.rect_filled(cell_rect(6, 0), CornerRadius::ZERO, gem);
+            }
+        }
+        LoaderType::Fabric => {
+            // 像素羊皮编织卷轴
+            let hi = theme::rgb(0xf2, 0xe3, 0xc0);
+            let mid = theme::rgb(0xdc, 0xc2, 0x8e);
+            let edge = theme::rgb(0xa8, 0x8a, 0x55);
+            let ink = custom_accent.unwrap_or_else(|| {
+                if p.is_dark { theme::rgb(0x7c, 0x5e, 0x35) } else { theme::rgb(0x6b, 0x4f, 0x29) }
+            });
+            const MAP: [[u8; 8]; 8] = [
+                [0, 0, 3, 1, 1, 1, 3, 0],
+                [0, 3, 1, 2, 4, 1, 2, 3],
+                [0, 3, 1, 4, 2, 4, 1, 0],
+                [0, 2, 1, 2, 2, 1, 2, 0],
+                [0, 2, 4, 1, 4, 2, 2, 0],
+                [3, 1, 2, 2, 1, 2, 3, 0],
+                [3, 2, 3, 3, 3, 3, 2, 0],
+                [0, 3, 3, 3, 3, 3, 0, 0],
+            ];
+            for (r, row) in MAP.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let col = match v {
+                        1 => hi,
+                        2 => mid,
+                        3 => edge,
+                        _ => ink,
+                    };
+                    painter.rect_filled(cell_rect(c, r), CornerRadius::ZERO, col);
+                }
+            }
+        }
+        LoaderType::Forge => {
+            // 像素精钢锻砧
+            let base = custom_accent.unwrap_or_else(|| icons::loader_color(LoaderType::Forge, p));
+            let hi = theme::blend(base, Color32::WHITE, 0.35);
+            let mid = base;
+            let lo = theme::blend(base, Color32::BLACK, 0.28);
+            const MAP: [[u8; 8]; 8] = [
+                [0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 1, 1, 1, 1, 1, 1, 1],
+                [2, 2, 2, 2, 2, 2, 2, 3],
+                [0, 3, 2, 2, 2, 2, 3, 0],
+                [0, 0, 3, 2, 2, 3, 0, 0],
+                [0, 0, 2, 2, 2, 3, 0, 0],
+                [0, 2, 2, 2, 2, 2, 3, 0],
+                [3, 3, 3, 3, 3, 3, 3, 3],
+            ];
+            for (r, row) in MAP.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let col = match v {
+                        1 => hi,
+                        2 => mid,
+                        _ => lo,
+                    };
+                    painter.rect_filled(cell_rect(c, r), CornerRadius::ZERO, col);
+                }
+            }
+        }
+        LoaderType::NeoForge => {
+            // 像素星火炽晶
+            let base = custom_accent.unwrap_or_else(|| icons::loader_color(LoaderType::NeoForge, p));
+            let core = theme::rgb(0xff, 0xf1, 0xc8);
+            let hi = theme::blend(base, theme::rgb(0xff, 0xd1, 0x73), 0.45);
+            let lo = theme::blend(base, theme::rgb(0x9a, 0x2c, 0x10), 0.36);
+            const MAP: [[u8; 8]; 8] = [
+                [0, 0, 0, 2, 0, 0, 0, 0],
+                [0, 0, 2, 1, 2, 0, 2, 0],
+                [0, 2, 1, 4, 1, 2, 0, 0],
+                [2, 1, 4, 4, 4, 1, 2, 0],
+                [0, 2, 1, 4, 1, 2, 3, 0],
+                [0, 0, 3, 1, 3, 0, 0, 0],
+                [0, 0, 0, 3, 0, 0, 3, 0],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ];
+            for (r, row) in MAP.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let col = match v {
+                        1 => hi,
+                        2 => base,
+                        3 => lo,
+                        _ => core,
+                    };
+                    painter.rect_filled(cell_rect(c, r), CornerRadius::ZERO, col);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PanelEmptyAction {
     Import,
@@ -610,6 +882,12 @@ enum CustomizeAction {
     Reset,
 }
 
+enum NewsAction {
+    OpenVersions { kind: &'static str, filter: String },
+    RefreshManifest,
+    OpenOfficialUrl,
+}
+
 impl StarTrailApp {
     /// 页面逻辑帧时间（来自 egui 输入时钟；减少动效或 headless 时固定为 0，保证确定性）。
     #[allow(dead_code)]
@@ -628,12 +906,38 @@ impl StarTrailApp {
             self.home.sections_draft = Some(self.settings.home_sections);
             self.home.customize_open = false;
         }
+        if self.home.custom_text_pending_seq == Some(seq) {
+            self.home.custom_text_pending_seq = None;
+            let was_cleared = self
+                .home
+                .custom_text_pending
+                .take()
+                .is_some_and(|s| s.trim().is_empty());
+            self.home.custom_text_draft = Some(self.settings.home_custom_text.clone());
+            self.home.custom_text_editing = false;
+            self.home.custom_text_feedback = Some((
+                BannerLevel::Ok,
+                if was_cleared {
+                    "已清空本地自定义内容".into()
+                } else {
+                    "自定义内容已保存到本地配置".into()
+                },
+            ));
+        }
     }
 
     pub(super) fn on_home_sections_save_failed(&mut self, seq: u64) {
         if self.home.sections_pending_seq == Some(seq) {
             self.home.sections_pending_seq = None;
             self.home.sections_pending = None;
+        }
+        if self.home.custom_text_pending_seq == Some(seq) {
+            self.home.custom_text_pending_seq = None;
+            self.home.custom_text_pending = None;
+            self.home.custom_text_feedback = Some((
+                BannerLevel::Error,
+                "保存失败，已保留当前草稿，请稍后重试".into(),
+            ));
         }
     }
 
@@ -642,17 +946,49 @@ impl StarTrailApp {
             self.notify(BannerLevel::Info, "设置正在保存中，请稍候再试");
             return;
         }
+        let next = HomeSections {
+            shortcuts: false,
+            ..sections
+        };
         let before = self.worker.seq;
         self.patch_settings(
             ctx,
             SettingsPatch {
-                home_sections: Some(sections),
+                home_sections: Some(next),
                 ..Default::default()
             },
         );
         if self.worker.seq > before {
             self.home.sections_pending_seq = Some(self.worker.seq);
-            self.home.sections_pending = Some(sections);
+            self.home.sections_pending = Some(next);
+        }
+    }
+
+    fn save_home_custom_text(&mut self, ctx: &egui::Context, raw_text: String) {
+        if self.busy(RequestKind::SettingsSave) {
+            self.home.custom_text_feedback = Some((
+                BannerLevel::Warn,
+                "设置正在保存中，请稍候再试".into(),
+            ));
+            self.notify(BannerLevel::Info, "设置正在保存中，请稍候再试");
+            return;
+        }
+        let cleaned = sanitize_home_custom_text(&raw_text);
+        let before = self.worker.seq;
+        self.patch_settings(
+            ctx,
+            SettingsPatch {
+                home_custom_text: Some(cleaned.clone()),
+                ..Default::default()
+            },
+        );
+        if self.worker.seq > before {
+            self.home.custom_text_pending_seq = Some(self.worker.seq);
+            self.home.custom_text_pending = Some(cleaned);
+            self.home.custom_text_feedback = Some((
+                BannerLevel::Info,
+                "正在保存到本地配置…".into(),
+            ));
         }
     }
 
@@ -754,7 +1090,7 @@ impl StarTrailApp {
         // 1) 右侧区域：可选局部背景 + 独立垂直滚动自定义主页
         self.draw_home_right_panel(ctx, ui, right_rect, split, reduced_motion);
 
-        // 2) 左侧固定启动面板：不透明原生表面 + 1px 右侧细分割线
+        // 2) 左侧固定启动面板：轻盈原生表面 + 1px 右侧细分割线
         self.draw_home_left_panel(ctx, ui, left_rect, split, reduced_motion);
 
         let div_x = theme::snap_stroke_center(left_right + 0.5, ppp);
@@ -765,7 +1101,7 @@ impl StarTrailApp {
     }
 
     // ------------------------------------------------------------------------
-    // 左侧固定启动面板（账号状态 + 实例选择与规格 + 快捷操作 + 底部主启动 CTA）
+    // 左侧固定启动面板（顶部身份 + 居中 3D 像素皮肤预览 + 底部集中实例选择/设置/主启动 CTA）
     // ------------------------------------------------------------------------
 
     fn draw_home_left_panel(
@@ -784,10 +1120,20 @@ impl StarTrailApp {
 
         let pad_x = split.left_pad_x;
         let pad_y = split.left_pad_y;
-        let cta_h = if split.compact_height { 48.0 } else { 52.0 };
-        let footer_top_pad = if split.compact_height { 10.0 } else { 14.0 };
-        let footer_h = (footer_top_pad + cta_h + pad_y)
-            .min((left_rect.height() * 0.42).max(86.0));
+        let act_h = widgets::control_size_for_ui(ui).height();
+        let sel_h = if split.compact_height { 46.0 } else { 50.0 };
+        let cta_h = if split.compact_height { 44.0 } else { 46.0 };
+        let dock_top_pad = if split.compact_height { 10.0 } else { 14.0 };
+        let dock_gap_a = if split.compact_height { 8.0 } else { 10.0 };
+        let dock_gap_b = if split.compact_height { 10.0 } else { 12.0 };
+
+        let wanted_footer_h = if self.instances.is_empty() {
+            let empty_copy_h = if split.compact_height { 40.0 } else { 44.0 };
+            dock_top_pad + empty_copy_h + 8.0 + 30.0 + dock_gap_b + cta_h + pad_y + 4.0
+        } else {
+            dock_top_pad + sel_h + dock_gap_a + act_h + dock_gap_b + cta_h + pad_y + 2.0
+        };
+        let footer_h = wanted_footer_h.min((left_rect.height() * 0.54).max(148.0));
         let split_y = theme::snap_to_pixel(
             (left_rect.bottom() - footer_h).max(left_rect.top() + 80.0),
             ppp,
@@ -795,7 +1141,27 @@ impl StarTrailApp {
         let upper_rect = Rect::from_min_max(left_rect.min, pos2(left_rect.right(), split_y));
         let footer_rect = Rect::from_min_max(pos2(left_rect.left(), split_y), left_rect.max);
 
-        // 上半区：账号 + 实例选择/规格/快捷操作（800×520 下无需滚动即可完整展示，极矮窗自动安全滚动）
+        let acct_h = if split.compact_height { 46.0 } else { 52.0 };
+        let upper_gap = if split.compact_height { 6.0 } else { 10.0 };
+        let caption_h = 18.0_f32;
+        let upper_bot_pad = if split.compact_height { 6.0 } else { 10.0 };
+        let skin_budget = (upper_rect.height() - pad_y - acct_h - upper_gap - caption_h - upper_bot_pad)
+            .max(96.0);
+        let max_skin_h = if split.compact_height { 196.0 } else { 256.0 };
+        let skin_h = (skin_budget - 6.0).clamp(96.0, max_skin_h).floor();
+        let stage_top_space = ((skin_budget - skin_h - 4.0) * 0.38).clamp(0.0, 56.0).floor();
+
+        let player_seed: String = match (self.account.mode, self.account.display_name()) {
+            (AccountMode::Offline, Some(name)) if !name.trim().is_empty() => name.to_owned(),
+            (AccountMode::Microsoft, Some(name))
+                if self.account.is_official_signed_in() && !name.trim().is_empty() =>
+            {
+                name.to_owned()
+            }
+            _ => "StarTrail".to_owned(),
+        };
+
+        // 上半区：精简账号身份 + 居中 3D 像素皮肤舞台（800×520 零滚动完整可见，极矮窗自动安全滚动）
         let mut upper_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(upper_rect)
@@ -811,7 +1177,7 @@ impl StarTrailApp {
                         left: pad_x as i8,
                         right: pad_x as i8,
                         top: pad_y as i8,
-                        bottom: 8,
+                        bottom: upper_bot_pad as i8,
                     })
                     .show(ui, |ui| {
                         let inner_w = ui.available_width().max(140.0);
@@ -819,100 +1185,37 @@ impl StarTrailApp {
                         ui.set_max_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        // A. 账号区
-                        ui.label(
-                            TextToken::Caption
-                                .rich_text(ctx, "当前账号")
-                                .color(p.faint),
+                        // A. 顶部精简账号身份（无灰色外框、无方形头像底板）
+                        self.draw_panel_account_identity(ctx, ui, inner_w, acct_h, reduced_motion);
+
+                        ui.add_space(upper_gap + stage_top_space);
+
+                        // B. 居中 Minecraft 3D 默认像素皮肤预览（支持慢转与鼠标交互）
+                        let stage_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, skin_h));
+                        paint_skin_stage_aura(&ui.painter().with_clip_rect(upper_rect), stage_rect, &p);
+                        self.home.skin_preview.draw(
+                            ui,
+                            &p,
+                            skin_h,
+                            reduced_motion,
+                            player_seed.as_str(),
                         );
-                        ui.add_space(6.0);
-                        let acct_h = if split.compact_height { 54.0 } else { 58.0 };
-                        self.draw_panel_account_card(ctx, ui, inner_w, acct_h, reduced_motion);
 
-                        ui.add_space(if split.compact_height { 14.0 } else { 20.0 });
-
-                        // B. 实例区标题行
-                        let mut open_new_inst = false;
-                        ui.horizontal(|ui| {
-                            ui.set_width(inner_w);
-                            ui.label(
+                        ui.add_space(2.0);
+                        ui.vertical_centered(|ui| {
+                            let hint_lbl = ui.label(
                                 TextToken::Caption
-                                    .rich_text(ctx, "启动实例")
+                                    .rich_text(ctx, "默认像素预览")
                                     .color(p.faint),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if draw_quiet_inline_link(
-                                    ctx,
-                                    ui,
-                                    &p,
-                                    Id::new("home-left-new-inst"),
-                                    Some(Icon::Plus),
-                                    "新建",
-                                    "新建游戏实例",
-                                    true,
-                                    reduced_motion,
-                                ) {
-                                    open_new_inst = true;
-                                }
-                            });
+                            let _ = hint_lbl.on_hover_text(
+                                "本地默认像素皮肤预览（不联网拉取外部皮肤），鼠标拖拽可旋转视角",
+                            );
                         });
-                        if open_new_inst {
-                            self.dialogs.open_instance_editor(None);
-                        }
-                        ui.add_space(6.0);
-
-                        if self.instances.is_empty() {
-                            if let Some(act) = self.draw_panel_empty_instance_card(
-                                ctx,
-                                ui,
-                                inner_w,
-                                split.compact_height,
-                                reduced_motion,
-                            ) {
-                                match act {
-                                    PanelEmptyAction::Import => {
-                                        self.page = super::Page::Download;
-                                    }
-                                    PanelEmptyAction::Versions => {
-                                        self.page = super::Page::Versions;
-                                    }
-                                }
-                            }
-                        } else if let Some(inst) = self
-                            .selected()
-                            .cloned()
-                            .or_else(|| self.instances.first().cloned())
-                        {
-                            let sel_h = if split.compact_height { 54.0 } else { 58.0 };
-                            self.draw_panel_instance_selector(
-                                ctx,
-                                ui,
-                                &inst,
-                                inner_w,
-                                sel_h,
-                                reduced_motion,
-                            );
-                            ui.add_space(if split.compact_height { 8.0 } else { 12.0 });
-                            self.draw_panel_instance_specs(
-                                ctx,
-                                ui,
-                                &inst,
-                                inner_w,
-                                split.compact_height,
-                            );
-                            ui.add_space(if split.compact_height { 8.0 } else { 12.0 });
-                            self.draw_panel_instance_actions(
-                                ctx,
-                                ui,
-                                &inst,
-                                inner_w,
-                                reduced_motion,
-                            );
-                        }
                     });
             });
 
-        // 底部固定启动区顶部分割线
+        // 底部固定启动控制坞分割线（轻盈内收细线）
         let line_y = theme::snap_stroke_center(footer_rect.top() + 0.5, ppp);
         ui.painter().with_clip_rect(left_rect).line_segment(
             [
@@ -922,7 +1225,7 @@ impl StarTrailApp {
             Stroke::new(1.0, p.border_subtle),
         );
 
-        // 下半区：固定主启动 CTA，完整帮助说明放在悬停提示，避免重复文案
+        // 下半区：实例选择器 + 实例设置/目录/更多 + 简洁主启动 CTA
         let mut footer_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(footer_rect)
@@ -932,7 +1235,7 @@ impl StarTrailApp {
             .inner_margin(Margin {
                 left: pad_x as i8,
                 right: pad_x as i8,
-                top: footer_top_pad as i8,
+                top: dock_top_pad as i8,
                 bottom: pad_y as i8,
             })
             .show(&mut footer_ui, |ui| {
@@ -942,6 +1245,23 @@ impl StarTrailApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
                 if self.instances.is_empty() {
+                    if let Some(act) = self.draw_panel_empty_instance_dock(
+                        ctx,
+                        ui,
+                        inner_w,
+                        split.compact_height,
+                        reduced_motion,
+                    ) {
+                        match act {
+                            PanelEmptyAction::Import => {
+                                self.page = super::Page::Download;
+                            }
+                            PanelEmptyAction::Versions => {
+                                self.page = super::Page::Versions;
+                            }
+                        }
+                    }
+                    ui.add_space(dock_gap_b);
                     if self.draw_panel_cta(
                         ctx,
                         ui,
@@ -949,7 +1269,6 @@ impl StarTrailApp {
                         Id::new("home-left-cta-empty"),
                         Icon::Plus,
                         "创建第一个实例",
-                        "选择版本与加载器即可开玩",
                         "创建第一个游戏实例并配置 Minecraft 版本与加载器",
                         false,
                         false,
@@ -965,6 +1284,24 @@ impl StarTrailApp {
                     .cloned()
                     .or_else(|| self.instances.first().cloned())
                 {
+                    self.draw_panel_instance_selector(
+                        ctx,
+                        ui,
+                        &inst,
+                        inner_w,
+                        sel_h,
+                        reduced_motion,
+                    );
+                    ui.add_space(dock_gap_a);
+                    self.draw_panel_instance_actions(
+                        ctx,
+                        ui,
+                        &inst,
+                        inner_w,
+                        act_h,
+                        reduced_motion,
+                    );
+                    ui.add_space(dock_gap_b);
                     self.draw_panel_hero_cta(
                         ctx,
                         ui,
@@ -977,7 +1314,8 @@ impl StarTrailApp {
             });
     }
 
-    fn draw_panel_account_card(
+    /// 顶部精简账号身份：无灰框与方形头像底板，聚焦玩家昵称、真实账号模式与一键切换入口。
+    fn draw_panel_account_identity(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
@@ -1013,7 +1351,7 @@ impl StarTrailApp {
             _ => "未登录账号".into(),
         };
         let subtitle = if is_offline && self.account.active_offline.is_some() {
-            "仅单人/离线服"
+            "离线 · 仅单人/离线服"
         } else if self.account_busy() {
             "正在同步账号…"
         } else if is_official {
@@ -1033,70 +1371,83 @@ impl StarTrailApp {
             p.warn
         };
 
-        let fill = lerp_color(
-            lerp_color(panel_inset_fill(&p), panel_inset_hover(&p), hover_t),
-            panel_inset_pressed(&p),
-            press_t,
-        );
-        let border_col = lerp_color(p.border_subtle, p.border, hover_t.max(press_t));
+        let hover_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.11 } else { 0.06 });
+        let press_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.17 } else { 0.10 });
+        let fill = if press_t > 0.01 {
+            lerp_color(lerp_color(Color32::TRANSPARENT, hover_bg, hover_t), press_bg, press_t)
+        } else if hover_t > 0.01 {
+            lerp_color(Color32::TRANSPARENT, hover_bg, hover_t)
+        } else {
+            Color32::TRANSPARENT
+        };
         let radius = p.control_radius();
         let ppp = ctx.pixels_per_point();
 
-        let av_side = 32.0_f32;
-        let av_rect = Rect::from_min_size(
-            pos2(
-                theme::snap_to_pixel(rect.left() + 10.0, ppp),
-                theme::snap_to_pixel(rect.center().y - av_side * 0.5, ppp),
-            ),
-            vec2(av_side, av_side),
-        );
-        let text_left = av_rect.right() + 10.0;
-        let chev_reserve = 20.0_f32;
-        let text_budget = (rect.right() - text_left - chev_reserve).max(32.0);
-        let name_font = TextToken::BodyStrong.font_id(ctx);
+        let text_budget = (rect.width() - 28.0).max(48.0);
+        let name_font = TextToken::CardTitle.font_id(ctx);
         let sub_font = TextToken::Caption.font_id(ctx);
         let shown_name = widgets::elide_string(ui, &display, name_font.clone(), text_budget);
-        let shown_sub =
-            widgets::elide_string(ui, subtitle, sub_font.clone(), (text_budget - 10.0).max(24.0));
+        let shown_sub = widgets::elide_string(
+            ui,
+            subtitle,
+            sub_font.clone(),
+            (text_budget - 14.0).max(36.0),
+        );
+        let sub_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(shown_sub.clone(), sub_font.clone(), p.muted)
+                .size()
+                .x
+        });
 
         let painter = ui.painter();
-        painter.rect_filled(rect, radius, fill);
-        painter.rect_stroke(rect, radius, Stroke::new(1.0, border_col), StrokeKind::Inside);
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, radius, fill);
+        }
         if resp.has_focus() {
             painter.rect_stroke(
-                rect.expand(1.5),
+                rect.expand(1.0),
                 radius,
                 widgets::focus_stroke(&p, &resp),
                 StrokeKind::Outside,
             );
         }
 
-        match (self.account.mode, &self.account.active_offline) {
-            (AccountMode::Offline, Some(prof)) => {
-                account_center::paint_offline_avatar(painter, av_rect, &prof.name, &prof.uuid, &p);
-            }
-            _ => {
-                account_center::paint_microsoft_avatar(painter, av_rect, is_official, &p);
-            }
-        }
+        let cx = theme::snap_to_pixel(rect.center().x, ppp);
+        let name_y = theme::snap_to_pixel(rect.center().y - 9.0, ppp);
+        let sub_y = theme::snap_to_pixel(rect.center().y + 9.5, ppp);
+        let name_col = if hovered || pressed {
+            theme::readable_on(p.surface, p.accent)
+        } else {
+            p.text
+        };
+        painter.text(pos2(cx, name_y), Align2::CENTER_CENTER, &shown_name, name_font, name_col);
 
-        let name_y = theme::snap_to_pixel(rect.center().y - 8.5, ppp);
-        let sub_y = theme::snap_to_pixel(rect.center().y + 9.0, ppp);
-        painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, p.text);
-        painter.circle_filled(pos2(text_left + 3.0, sub_y), 3.0, dot_color);
+        let dot_r = 3.0_f32;
+        let sub_total_w = dot_r * 2.0 + 6.0 + sub_w;
+        let sub_start_x = theme::snap_to_pixel(cx - sub_total_w * 0.5, ppp);
+        painter.circle_filled(pos2(sub_start_x + dot_r, sub_y), dot_r, dot_color);
         painter.text(
-            pos2(text_left + 10.0, sub_y),
+            pos2(sub_start_x + dot_r * 2.0 + 6.0, sub_y),
             Align2::LEFT_CENTER,
             &shown_sub,
             sub_font,
             p.muted,
         );
 
-        let cx = theme::snap_to_pixel(rect.right() - 12.0, ppp);
-        let cy = theme::snap_to_pixel(rect.center().y, ppp);
-        let chev_col = if hovered || pressed { p.accent } else { p.faint };
-        painter.line_segment([pos2(cx - 2.5, cy - 4.0), pos2(cx + 2.0, cy)], Stroke::new(1.4, chev_col));
-        painter.line_segment([pos2(cx + 2.0, cy), pos2(cx - 2.5, cy + 4.0)], Stroke::new(1.4, chev_col));
+        // 仅悬停或聚焦时轻柔浮现切换箭头，保持静息零噪声
+        if hover_t > 0.05 || resp.has_focus() {
+            let chev_x = theme::snap_to_pixel(rect.right() - 10.0, ppp);
+            let chev_y = theme::snap_to_pixel(rect.center().y, ppp);
+            let chev_col = premul_scale(p.accent, hover_t.max(if resp.has_focus() { 1.0 } else { 0.0 }));
+            painter.line_segment(
+                [pos2(chev_x - 2.2, chev_y - 3.6), pos2(chev_x + 1.8, chev_y)],
+                Stroke::new(1.4, chev_col),
+            );
+            painter.line_segment(
+                [pos2(chev_x + 1.8, chev_y), pos2(chev_x - 2.2, chev_y + 3.6)],
+                Stroke::new(1.4, chev_col),
+            );
+        }
 
         let accessible = format!("账号中心：{display}（{subtitle}）");
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.clone()));
@@ -1104,12 +1455,15 @@ impl StarTrailApp {
         if resp.clicked() {
             self.dialogs.account_center = true;
         }
-        if shown_name != display || shown_sub != subtitle {
-            let _ = resp.on_hover_text(format!("{display}\n{subtitle}"));
-        }
+        let tip = if shown_name != display || shown_sub != subtitle {
+            format!("{display}\n{subtitle}\n点击打开账号中心")
+        } else {
+            "点击打开账号中心（切换正版 / 离线档案）".into()
+        };
+        let _ = resp.on_hover_text(tip);
     }
 
-    fn draw_panel_empty_instance_card(
+    fn draw_panel_empty_instance_dock(
         &self,
         ctx: &egui::Context,
         ui: &mut Ui,
@@ -1119,81 +1473,68 @@ impl StarTrailApp {
     ) -> Option<PanelEmptyAction> {
         let p = self.palette;
         let mut action = None;
-        let pad = if compact { 10 } else { 12 };
-        Frame::default()
-            .fill(panel_inset_fill(&p))
-            .stroke(Stroke::new(1.0, p.border_subtle))
-            .corner_radius(p.card_radius())
-            .inner_margin(Margin::same(pad))
-            .show(ui, |ui| {
-                let inner_w = (width - pad as f32 * 2.0).max(120.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
+        let ppp = ctx.pixels_per_point();
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (br, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(br, p.control_radius(), p.accent_soft);
-                    icons::paint(
-                        ui.painter(),
-                        br.shrink(7.0),
-                        Icon::Cube,
-                        theme::readable_on(p.accent_soft, p.accent),
-                    );
-                    let text_w = (inner_w - 42.0).max(64.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(TextToken::BodyStrong.layout_job(ctx, "还没有游戏实例", p.text, text_w));
-                        ui.label(
-                            TextToken::Caption.layout_job(
-                                ctx,
-                                "新建实例或导入整合包后即可开始",
-                                p.muted,
-                                text_w,
-                            ),
-                        );
-                    });
-                });
-
-                ui.add_space(if compact { 10.0 } else { 12.0 });
-
-                let gap = 6.0_f32;
-                let btn_w = ((inner_w - gap) * 0.5).floor().max(64.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    if draw_panel_secondary_btn(
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+            paint_pixel_game_icon(ui.painter(), ir, LoaderType::Vanilla, None, &p, ppp);
+            let tw = (width - 36.0).max(80.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(TextToken::BodyStrong.layout_job(ctx, "还没有游戏实例", p.text, tw));
+                ui.label(
+                    TextToken::Caption.layout_job(
                         ctx,
-                        ui,
-                        &p,
-                        Id::new("home-left-empty-import"),
-                        Icon::Import,
-                        "导入整合包",
-                        "前往下载中心导入整合包",
-                        true,
-                        reduced_motion,
-                        btn_w,
-                        30.0,
-                    ) {
-                        action = Some(PanelEmptyAction::Import);
-                    }
-                    if draw_panel_secondary_btn(
-                        ctx,
-                        ui,
-                        &p,
-                        Id::new("home-left-empty-versions"),
-                        Icon::Versions,
-                        "官方版本",
-                        "浏览与安装官方版本",
-                        true,
-                        reduced_motion,
-                        btn_w,
-                        30.0,
-                    ) {
-                        action = Some(PanelEmptyAction::Versions);
-                    }
-                });
+                        if compact {
+                            "新建实例或导入整合包"
+                        } else {
+                            "创建实例或导入整合包即可开始"
+                        },
+                        p.muted,
+                        tw,
+                    ),
+                );
             });
+        });
+
+        ui.add_space(8.0);
+        let gap = 6.0_f32;
+        let btn_w = ((width - gap) * 0.5).floor().max(64.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if draw_panel_quiet_action_btn(
+                ctx,
+                ui,
+                &p,
+                Id::new("home-left-empty-import"),
+                Icon::Import,
+                "导入整合包",
+                "前往下载中心导入整合包",
+                true,
+                reduced_motion,
+                btn_w,
+                30.0,
+            ) {
+                action = Some(PanelEmptyAction::Import);
+            }
+            if draw_panel_quiet_action_btn(
+                ctx,
+                ui,
+                &p,
+                Id::new("home-left-empty-versions"),
+                Icon::Versions,
+                "官方版本",
+                "浏览与安装官方版本",
+                true,
+                reduced_motion,
+                btn_w,
+                30.0,
+            ) {
+                action = Some(PanelEmptyAction::Versions);
+            }
+        });
         action
     }
 
@@ -1235,20 +1576,25 @@ impl StarTrailApp {
         let installed = instance_installed(&self.installed_versions, inst);
         let custom_accent = theme::parse_hex_accent(&inst.accent);
 
-        let fill = lerp_color(
-            lerp_color(panel_inset_fill(&p), panel_inset_hover(&p), hover_t),
-            panel_inset_pressed(&p),
-            press_t,
-        );
+        let rest_fill = if p.is_dark {
+            theme::blend(p.surface, p.surface_alt, 0.55)
+        } else {
+            theme::blend(p.surface, p.bg, 0.72)
+        };
+        let hover_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.10 } else { 0.06 });
+        let press_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.16 } else { 0.10 });
+        let fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), press_fill, press_t);
         let border = if is_open {
             Stroke::new(1.2, p.accent)
+        } else if hover_t > 0.05 || press_t > 0.05 {
+            Stroke::new(1.0, lerp_color(Color32::TRANSPARENT, p.control_border_selected(), hover_t.max(press_t)))
         } else {
-            Stroke::new(1.0, lerp_color(p.border_subtle, p.border, hover_t.max(press_t)))
+            Stroke::NONE
         };
         let radius = p.control_radius();
         let ppp = ctx.pixels_per_point();
 
-        let emb_side = 30.0_f32;
+        let emb_side = 26.0_f32;
         let emb_rect = Rect::from_min_size(
             pos2(
                 theme::snap_to_pixel(rect.left() + 10.0, ppp),
@@ -1257,10 +1603,10 @@ impl StarTrailApp {
             vec2(emb_side, emb_side),
         );
         let text_left = emb_rect.right() + 10.0;
-        let chev_reserve = 26.0_f32;
+        let chev_reserve = 24.0_f32;
         let text_budget = (rect.right() - text_left - chev_reserve).max(40.0);
 
-        let title_font = TextToken::CardTitle.font_id(ctx);
+        let title_font = TextToken::BodyStrong.font_id(ctx);
         let spec_font = TextToken::Caption.font_id(ctx);
         let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_budget);
         let status_dot = if running {
@@ -1268,7 +1614,7 @@ impl StarTrailApp {
         } else if !installed {
             p.warn
         } else {
-            theme::blend(p.faint, p.ok, 0.65)
+            theme::blend(p.faint, p.ok, 0.70)
         };
         let sub_line = format!("MC {} · {}", inst.version_id, loader_label(inst.loader));
         let shown_sub = widgets::elide_string(
@@ -1280,7 +1626,9 @@ impl StarTrailApp {
 
         let painter = ui.painter();
         painter.rect_filled(rect, radius, fill);
-        painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+        if border != Stroke::NONE {
+            painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+        }
         if resp.has_focus() {
             painter.rect_stroke(
                 rect.expand(1.5),
@@ -1290,12 +1638,12 @@ impl StarTrailApp {
             );
         }
 
-        icons::loader_emblem(painter, emb_rect, inst.loader, custom_accent, &p);
+        paint_pixel_game_icon(painter, emb_rect, inst.loader, custom_accent, &p, ppp);
 
-        let name_y = theme::snap_to_pixel(rect.center().y - 8.5, ppp);
-        let sub_y = theme::snap_to_pixel(rect.center().y + 9.0, ppp);
+        let name_y = theme::snap_to_pixel(rect.center().y - 8.0, ppp);
+        let sub_y = theme::snap_to_pixel(rect.center().y + 8.5, ppp);
         painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, title_font, p.text);
-        painter.circle_filled(pos2(text_left + 3.0, sub_y), 2.8, status_dot);
+        painter.circle_filled(pos2(text_left + 3.0, sub_y), 2.6, status_dot);
         painter.text(
             pos2(text_left + 10.0, sub_y),
             Align2::LEFT_CENTER,
@@ -1311,7 +1659,7 @@ impl StarTrailApp {
         } else {
             p.muted
         };
-        paint_panel_chevron(painter, pos2(rect.right() - 14.0, rect.center().y), is_open, chev_col, ppp);
+        paint_panel_chevron(painter, pos2(rect.right() - 13.0, rect.center().y), is_open, chev_col, ppp);
 
         let accessible = format!("切换游戏实例：{}（{}）", inst.name, sub_line);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.clone()));
@@ -1338,7 +1686,7 @@ impl StarTrailApp {
             return;
         }
 
-        // 弹出全部实例选择菜单（优先向下展开，矮窗自动贴合安全视口边界）
+        // 弹出全部实例选择菜单（位于面板下方时优先向上/右侧展开，贴合视口边界）
         let screen = ctx.content_rect();
         let menu_w = rect
             .width()
@@ -1348,8 +1696,18 @@ impl StarTrailApp {
         let row_h = 44.0_f32;
         let raw_list_h = self.instances.len() as f32 * row_h
             + self.instances.len().saturating_sub(1) as f32 * 4.0;
+        let space_above = (rect.top() - screen.top() - 14.0).max(0.0);
         let space_below = (screen.bottom() - rect.bottom() - 14.0).max(0.0);
-        let (x, y, max_list_h) = if space_below >= 132.0 {
+        let (x, y, max_list_h) = if space_above >= 140.0 {
+            let max_lh = (space_above - header_h - 32.0).clamp(80.0, 280.0);
+            let est_h = 16.0 + header_h + 10.0 + raw_list_h.min(max_lh);
+            let px = rect.left().clamp(
+                screen.left() + 8.0,
+                (screen.right() - menu_w - 8.0).max(screen.left() + 8.0),
+            );
+            let py = (rect.top() - est_h - 6.0).max(screen.top() + 8.0);
+            (px, py, max_lh)
+        } else if space_below >= 132.0 {
             let max_lh = (space_below - header_h - 32.0).clamp(80.0, 280.0);
             let px = rect.left().clamp(
                 screen.left() + 8.0,
@@ -1469,11 +1827,11 @@ impl StarTrailApp {
                                     let er = Rect::from_min_size(
                                         pos2(
                                             theme::snap_to_pixel(r.left() + 8.0, ppp),
-                                            theme::snap_to_pixel(r.center().y - 12.0, ppp),
+                                            theme::snap_to_pixel(r.center().y - 11.0, ppp),
                                         ),
-                                        vec2(24.0, 24.0),
+                                        vec2(22.0, 22.0),
                                     );
-                                    let tx = er.right() + 8.0;
+                                    let tx = er.right() + 9.0;
                                     let right_reserve = if is_selected { 26.0 } else { 10.0 };
                                     let budget = (r.right() - tx - right_reserve).max(40.0);
                                     let nf = TextToken::BodyStrong.font_id(ctx);
@@ -1518,7 +1876,7 @@ impl StarTrailApp {
                                             StrokeKind::Inside,
                                         );
                                     }
-                                    icons::loader_emblem(pnt, er, item.loader, item_accent, &p);
+                                    paint_pixel_game_icon(pnt, er, item.loader, item_accent, &p, ppp);
                                     pnt.text(
                                         pos2(tx, theme::snap_to_pixel(r.center().y - 7.5, ppp)),
                                         Align2::LEFT_CENTER,
@@ -1582,163 +1940,42 @@ impl StarTrailApp {
         }
     }
 
-    fn draw_panel_instance_specs(
-        &self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        inst: &Instance,
-        width: f32,
-        compact: bool,
-    ) {
-        let p = self.palette;
-        let running = self.is_running(&inst.id);
-        let installed = instance_installed(&self.installed_versions, inst);
-        let missing_lv = needs_loader_version_for_install(inst);
-
-        let sheet_fill = if p.is_dark {
-            theme::blend(p.surface, p.bg, 0.42)
-        } else {
-            p.bg
-        };
-        let pad_x: i8 = if compact { 10 } else { 12 };
-        let pad_y: i8 = if compact { 8 } else { 10 };
-        let row_h = if compact { 20.0 } else { 22.0 };
-        let row_gap = if compact { 2.0 } else { 4.0 };
-
-        let loader_text = if inst.loader == LoaderType::Vanilla {
-            "官方原版".to_owned()
-        } else if let Some(lv) = inst.loader_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            format!("{} {lv}", loader_label(inst.loader))
-        } else {
-            format!("{} · 待指定版本", loader_label(inst.loader))
-        };
-        let (status_text, status_dot, status_fg) = if running {
-            ("运行中", p.ok, theme::readable_on(sheet_fill, p.ok))
-        } else if !installed {
-            ("未安装", p.warn, theme::readable_on(sheet_fill, p.warn))
-        } else {
-            ("已就绪", p.ok, theme::readable_on(sheet_fill, p.ok))
-        };
-
-        Frame::default()
-            .fill(sheet_fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(p.control_radius())
-            .inner_margin(Margin::symmetric(pad_x, pad_y))
-            .show(ui, |ui| {
-                let inner_w = (width - pad_x as f32 * 2.0).max(120.0);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = row_gap;
-
-                draw_spec_kv_row(
-                    ctx,
-                    ui,
-                    &p,
-                    inner_w,
-                    row_h,
-                    "游戏版本",
-                    &inst.version_id,
-                    TextToken::Numeric,
-                    p.text,
-                    None,
-                );
-                draw_spec_kv_row(
-                    ctx,
-                    ui,
-                    &p,
-                    inner_w,
-                    row_h,
-                    "加载器",
-                    &loader_text,
-                    TextToken::Aux,
-                    if missing_lv {
-                        theme::readable_on(sheet_fill, p.warn)
-                    } else {
-                        p.text
-                    },
-                    None,
-                );
-                draw_spec_kv_row(
-                    ctx,
-                    ui,
-                    &p,
-                    inner_w,
-                    row_h,
-                    "分配内存",
-                    &format_memory_short(inst.memory_mb),
-                    TextToken::TabularNumeric,
-                    p.text,
-                    None,
-                );
-                draw_spec_kv_row(
-                    ctx,
-                    ui,
-                    &p,
-                    inner_w,
-                    row_h,
-                    "实例状态",
-                    status_text,
-                    TextToken::Aux,
-                    status_fg,
-                    Some(status_dot),
-                );
-                if !compact {
-                    let dir_label = if inst.game_dir_mode == "shared" {
-                        "共享 .minecraft"
-                    } else {
-                        "独立版本目录"
-                    };
-                    draw_spec_kv_row(
-                        ctx,
-                        ui,
-                        &p,
-                        inner_w,
-                        row_h,
-                        "游戏目录",
-                        dir_label,
-                        TextToken::Aux,
-                        p.muted,
-                        None,
-                    );
-                }
-            });
-    }
-
+    /// 底部轻量化实例设置与上下文操作行：收拢技术参数至「实例设置」，保留目录与更多上下文操作。
     fn draw_panel_instance_actions(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
         inst: &Instance,
         width: f32,
+        btn_h: f32,
         reduced_motion: bool,
     ) {
         let p = self.palette;
         let installed = instance_installed(&self.installed_versions, inst);
-        let more_h = widgets::control_size_for_ui(ui).height();
         let gap = 6.0_f32;
-        let btn_w = ((width - more_h - gap * 2.0) * 0.5).floor().max(56.0);
+        let dir_w = 66.0_f32;
+        let settings_w = (width - dir_w - btn_h - gap * 2.0).floor().max(84.0);
 
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = gap;
 
-            if draw_panel_secondary_btn(
+            if draw_panel_quiet_action_btn(
                 ctx,
                 ui,
                 &p,
                 Id::new("home-left-edit-inst"),
-                Icon::Edit,
-                "编辑",
-                "编辑当前实例设置",
+                Icon::Sliders,
+                "实例设置",
+                "编辑当前实例的版本、加载器、内存、Java 与目录设置",
                 true,
                 reduced_motion,
-                btn_w,
-                more_h,
+                settings_w,
+                btn_h,
             ) {
                 self.dialogs.open_instance_editor(Some(inst));
             }
-            if draw_panel_secondary_btn(
+            if draw_panel_quiet_action_btn(
                 ctx,
                 ui,
                 &p,
@@ -1748,8 +1985,8 @@ impl StarTrailApp {
                 "打开实例游戏目录",
                 !self.busy(RequestKind::OpenLocal),
                 reduced_motion,
-                btn_w,
-                more_h,
+                dir_w,
+                btn_h,
             ) {
                 self.open_instance_dir(ctx, &inst.id);
             }
@@ -1843,17 +2080,10 @@ impl StarTrailApp {
             self.account.is_official_signed_in(),
         );
         let client_id_ok = ms_client_id_configured(&self.settings.microsoft_client_id);
-        let full_hint = step.hint(
-            self.account.mode,
-            ready,
-            client_id_ok,
-            self.account.display_name(),
-        );
-        let subtitle = if busy {
-            "正在执行操作…".to_owned()
+        let full_hint = if busy {
+            "正在执行操作，请稍候…".to_owned()
         } else {
-            step.panel_subtitle(
-                inst,
+            step.hint(
                 self.account.mode,
                 ready,
                 client_id_ok,
@@ -1868,7 +2098,6 @@ impl StarTrailApp {
             Id::new("home-left-cta-primary"),
             step.icon(),
             step.label(),
-            &subtitle,
             &full_hint,
             step == HeroAction::Stop,
             step.needs_attention(),
@@ -1889,10 +2118,9 @@ impl StarTrailApp {
                 HeroAction::Launch => self.launch_instance(ctx, inst),
             }
         }
-
-
     }
 
+    /// 简洁利落的单一主启动 CTA：纯色主题锚点 + 轻盈高光 + 200ms 顺滑悬停，详尽说明收敛至悬停提示。
     #[allow(clippy::too_many_arguments)]
     fn draw_panel_cta(
         &self,
@@ -1902,7 +2130,6 @@ impl StarTrailApp {
         anim_id: Id,
         kind: Icon,
         heading: &str,
-        subtitle: &str,
         tooltip: &str,
         danger_mode: bool,
         attention_mode: bool,
@@ -1934,11 +2161,6 @@ impl StarTrailApp {
         } else {
             theme::readable_text_on(fill)
         };
-        let sub_fg = if !effective {
-            p.faint
-        } else {
-            theme::blend(fg, fill, 0.22)
-        };
 
         let radius = if p.radius <= 0.5 {
             CornerRadius::same(0)
@@ -1946,32 +2168,17 @@ impl StarTrailApp {
             CornerRadius::same(p.radius.clamp(6.0, 12.0).round() as u8)
         };
         let icon_s = 16.0_f32;
-        let gap = 10.0_f32;
+        let gap = 8.0_f32;
         let pad_x = 14.0_f32;
         let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(24.0);
         let head_font = TextToken::CardTitle.font_id(ctx);
-        let sub_font = TextToken::Caption.font_id(ctx);
         let head_shown = widgets::elide_string(ui, heading, head_font.clone(), text_budget);
         let head_w = ui.fonts_mut(|f| {
             f.layout_no_wrap(head_shown.clone(), head_font.clone(), fg)
                 .size()
                 .x
         });
-        let sub_shown = if subtitle.is_empty() {
-            String::new()
-        } else {
-            widgets::elide_string(ui, subtitle, sub_font.clone(), text_budget)
-        };
-        let sub_w = if sub_shown.is_empty() {
-            0.0
-        } else {
-            ui.fonts_mut(|f| {
-                f.layout_no_wrap(sub_shown.clone(), sub_font.clone(), sub_fg)
-                    .size()
-                    .x
-            })
-        };
-        let content_w = icon_s + gap + head_w.max(sub_w);
+        let content_w = icon_s + gap + head_w;
         let ppp = ctx.pixels_per_point();
         let start_x = theme::snap_to_pixel(
             (rect.center().x - content_w * 0.5).max(rect.left() + pad_x),
@@ -2000,7 +2207,7 @@ impl StarTrailApp {
                 [pos2(rect.left() + inset, hy), pos2(rect.right() - inset, hy)],
                 Stroke::new(
                     1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, if p.is_dark { 38 } else { 52 }),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if p.is_dark { 42 } else { 58 }),
                 ),
             );
             if attention_mode {
@@ -2017,25 +2224,8 @@ impl StarTrailApp {
             );
         }
 
-        icons::paint(painter, icon_r, kind, fg);
-        if sub_shown.is_empty() {
-            painter.text(pos2(text_x, cy), Align2::LEFT_CENTER, &head_shown, head_font, fg);
-        } else {
-            painter.text(
-                pos2(text_x, theme::snap_to_pixel(cy - 9.0, ppp)),
-                Align2::LEFT_CENTER,
-                &head_shown,
-                head_font,
-                fg,
-            );
-            painter.text(
-                pos2(text_x, theme::snap_to_pixel(cy + 9.5, ppp)),
-                Align2::LEFT_CENTER,
-                &sub_shown,
-                sub_font,
-                sub_fg,
-            );
-        }
+        icons::paint_styled(painter, icon_r, kind, fg, icons::IconStyle::Filled);
+        painter.text(pos2(text_x, cy), Align2::LEFT_CENTER, &head_shown, head_font, fg);
 
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective, heading.to_owned()));
         let resp = if effective {
@@ -2046,14 +2236,14 @@ impl StarTrailApp {
         let clicked = effective && resp.clicked();
         if !tooltip.is_empty() {
             let _ = resp.on_hover_text(tooltip);
-        } else if !subtitle.is_empty() && (sub_shown != subtitle || head_shown != heading) {
-            let _ = resp.on_hover_text(format!("{heading}\n{subtitle}"));
+        } else if head_shown != heading {
+            let _ = resp.on_hover_text(heading);
         }
         clicked
     }
 
     // ------------------------------------------------------------------------
-    // 右侧独立滚动自定义主页（页眉 + 自定义菜单 + 快捷入口 + 最近实例 + 任务动态）
+    // 右侧独立滚动自定义主页（问候页眉 + 自定义菜单 + 空闲隐藏任务 + 最近游玩 + 游戏资讯 + 公告 + 自定义内容）
     // ------------------------------------------------------------------------
 
     fn draw_home_right_panel(
@@ -2117,49 +2307,126 @@ impl StarTrailApp {
                                     ui.add_space(section_gap);
 
                                     let sections = self.settings.home_sections;
+                                    let active_tasks = if sections.tasks {
+                                        visible_home_tasks(&self.tasks, 3)
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let mut shown_any = false;
 
-                                    if sections.shortcuts {
-                                        self.draw_right_shortcuts_section(
-                                            ctx,
-                                            ui,
-                                            content_w,
-                                            reduced_motion,
-                                        );
-                                        shown_any = true;
-                                    }
-
-                                    if sections.recent_instances {
-                                        if shown_any {
-                                            ui.add_space(section_gap);
-                                        }
-                                        self.draw_right_recent_instances_section(
-                                            ctx,
-                                            ui,
-                                            content_w,
-                                            reduced_motion,
-                                        );
-                                        shown_any = true;
-                                    }
-
-                                    if sections.tasks {
-                                        if shown_any {
-                                            ui.add_space(section_gap);
-                                        }
+                                    // 1) 任务动态：仅在有进行中/排队中/异常任务时展示，空闲完全隐藏
+                                    if !active_tasks.is_empty() {
                                         self.draw_right_tasks_section(
                                             ctx,
                                             ui,
                                             content_w,
+                                            &active_tasks,
                                             reduced_motion,
                                         );
                                         shown_any = true;
                                     }
 
+                                    // 2) 最近游玩：仅展示真实有游玩记录的实例，未游玩时呈简洁有用空态
+                                    if sections.recent_instances {
+                                        if shown_any {
+                                            ui.add_space(section_gap);
+                                        }
+                                        self.draw_right_recent_playing_section(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        shown_any = true;
+                                    }
+
+                                    // 3) 游戏资讯 + 启动器公告：宽屏并排成轻盈双栏杂志感，窄屏自动堆叠
+                                    if sections.game_news && sections.announcements && content_w >= 660.0 {
+                                        if shown_any {
+                                            ui.add_space(section_gap);
+                                        }
+                                        let col_gap = 16.0_f32;
+                                        let news_w = ((content_w - col_gap) * 0.56).floor().max(260.0);
+                                        let ann_w = (content_w - col_gap - news_w).max(220.0);
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.allocate_ui_with_layout(
+                                                vec2(news_w, 0.0),
+                                                Layout::top_down(Align::LEFT),
+                                                |ui| {
+                                                    ui.set_width(news_w);
+                                                    ui.set_max_width(news_w);
+                                                    self.draw_right_game_news_section(
+                                                        ctx,
+                                                        ui,
+                                                        news_w,
+                                                        reduced_motion,
+                                                    );
+                                                },
+                                            );
+                                            ui.add_space(col_gap);
+                                            ui.allocate_ui_with_layout(
+                                                vec2(ann_w, 0.0),
+                                                Layout::top_down(Align::LEFT),
+                                                |ui| {
+                                                    ui.set_width(ann_w);
+                                                    ui.set_max_width(ann_w);
+                                                    self.draw_right_announcements_section(
+                                                        ctx,
+                                                        ui,
+                                                        ann_w,
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        shown_any = true;
+                                    } else {
+                                        if sections.game_news {
+                                            if shown_any {
+                                                ui.add_space(section_gap);
+                                            }
+                                            self.draw_right_game_news_section(
+                                                ctx,
+                                                ui,
+                                                content_w,
+                                                reduced_motion,
+                                            );
+                                            shown_any = true;
+                                        }
+                                        if sections.announcements {
+                                            if shown_any {
+                                                ui.add_space(section_gap);
+                                            }
+                                            self.draw_right_announcements_section(
+                                                ctx,
+                                                ui,
+                                                content_w,
+                                            );
+                                            shown_any = true;
+                                        }
+                                    }
+
+                                    // 4) 本地纯文本自定义内容（默认关闭，用户可按需开启并显式保存）
+                                    if sections.custom_content {
+                                        if shown_any {
+                                            ui.add_space(section_gap);
+                                        }
+                                        self.draw_right_custom_content_section(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        shown_any = true;
+                                    }
+
+                                    // 5) 所有可见模块均已隐藏（或仅开启任务动态且当前空闲）
                                     if !shown_any {
                                         let open_pop = self.draw_right_all_hidden_empty(
                                             ctx,
                                             ui,
                                             content_w,
+                                            sections.tasks,
                                             reduced_motion,
                                         );
                                         if open_pop {
@@ -2190,25 +2457,36 @@ impl StarTrailApp {
         reduced_motion: bool,
     ) -> (Rect, bool) {
         let p = self.palette;
-        let running_n = self.active_running_count();
-        let inst_n = self.instances.len();
-        let ver_n = self.installed_versions.len();
-        let summary = if running_n > 0 {
-            format!("{running_n} 个实例运行中 · 共 {inst_n} 个本地实例")
-        } else if inst_n > 0 {
-            format!("共 {inst_n} 个本地实例 · {ver_n} 个已安装版本")
-        } else {
-            "本地工作区就绪 · 创建实例即可开始游玩".to_owned()
+        let active_name = match (self.account.mode, self.account.display_name()) {
+            (AccountMode::Offline, Some(name)) if !name.trim().is_empty() => Some(name.to_owned()),
+            (AccountMode::Microsoft, Some(name))
+                if self.account.is_official_signed_in() && !name.trim().is_empty() =>
+            {
+                Some(name.to_owned())
+            }
+            _ => None,
         };
-        let saving_sections =
-            self.home.sections_pending.is_some() && self.busy(RequestKind::SettingsSave);
+        let greeting_title = match active_name {
+            Some(name) => format!("欢迎回来，{name}"),
+            None => "星轨主页".to_owned(),
+        };
+        let greeting_sub = if self.active_running_count() > 0 {
+            "游戏运行中，祝你在方块世界旅途愉快"
+        } else if self.instances.is_empty() {
+            "创建或导入游戏实例，开启你的新冒险"
+        } else {
+            "挑选心仪的世界，随时从左侧启程"
+        };
+        let saving_any = (self.home.sections_pending.is_some()
+            || self.home.custom_text_pending.is_some())
+            && self.busy(RequestKind::SettingsSave);
         let is_open = self.home.customize_open;
 
         let mut btn_rect = Rect::NOTHING;
         let mut clicked = false;
 
         let draw_inner = |ui: &mut Ui, inner_w: f32, btn_rect: &mut Rect, clicked: &mut bool| {
-            let btn_reserve = if saving_sections { 164.0 } else { 112.0 };
+            let btn_reserve = if saving_any { 164.0 } else { 114.0 };
             let title_w = (inner_w - btn_reserve - 12.0).max(120.0);
             ui.horizontal(|ui| {
                 ui.set_width(inner_w);
@@ -2219,13 +2497,28 @@ impl StarTrailApp {
                     |ui| {
                         ui.set_width(title_w);
                         ui.set_max_width(title_w);
-                        ui.label(TextToken::PageTitle.rich_text(ctx, "主页").color(p.text));
+                        let title_font = TextToken::PageTitle.font_id(ctx);
+                        let shown_title =
+                            widgets::elide_string(ui, &greeting_title, title_font, title_w);
+                        let t_lbl = ui.label(
+                            TextToken::PageTitle
+                                .rich_text(ctx, &shown_title)
+                                .color(p.text),
+                        );
+                        if shown_title != greeting_title {
+                            let _ = t_lbl.on_hover_text(&greeting_title);
+                        }
                         ui.add_space(2.0);
                         let aux_font = TextToken::Aux.font_id(ctx);
-                        let shown = widgets::elide_string(ui, &summary, aux_font, title_w);
-                        let lbl = ui.label(TextToken::Aux.rich_text(ctx, &shown).color(p.muted));
-                        if shown != summary {
-                            let _ = lbl.on_hover_text(&summary);
+                        let shown_sub =
+                            widgets::elide_string(ui, greeting_sub, aux_font, title_w);
+                        let s_lbl = ui.label(
+                            TextToken::Aux
+                                .rich_text(ctx, &shown_sub)
+                                .color(p.muted),
+                        );
+                        if shown_sub != greeting_sub {
+                            let _ = s_lbl.on_hover_text(greeting_sub);
                         }
                     },
                 );
@@ -2240,15 +2533,19 @@ impl StarTrailApp {
                     );
                     *btn_rect = r;
                     *clicked = c;
-                    if saving_sections {
-                        ui.label(TextToken::Caption.rich_text(ctx, "保存中…").color(p.accent));
+                    if saving_any {
+                        ui.label(
+                            TextToken::Caption
+                                .rich_text(ctx, "保存中…")
+                                .color(theme::readable_on(p.bg, p.accent)),
+                        );
                     }
                 });
             });
         };
 
         if has_wallpaper {
-            right_card_frame(&p)
+            light_home_card(&p)
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     let inner_w = (width - 32.0).max(140.0);
@@ -2282,8 +2579,9 @@ impl StarTrailApp {
         let defaults = HomeSections::default();
 
         let screen = ctx.content_rect();
-        let pop_w = 288.0_f32.min((screen.width() - 16.0).max(210.0));
-        let est_h = 256.0_f32;
+        let pop_w = 304.0_f32.min((screen.width() - 16.0).max(210.0));
+        let max_list_h = (screen.height() - 210.0).clamp(112.0, 240.0);
+        let est_h = (max_list_h + 156.0).min(screen.height() - 16.0);
         let anchor_right = if anchor_rect.is_positive() && anchor_rect.max.x.is_finite() {
             anchor_rect.right()
         } else {
@@ -2331,7 +2629,7 @@ impl StarTrailApp {
                         ui.label(
                             TextToken::Caption.layout_job(
                                 ctx,
-                                "显示或隐藏右侧本地内容区块，点击「应用」后持久化保存。",
+                                "选择右侧主页要展示的模块，点击「应用」后写入本地配置。",
                                 p.muted,
                                 inner_w,
                             ),
@@ -2340,59 +2638,97 @@ impl StarTrailApp {
                         widgets::hairline(ui, &p);
                         ui.add_space(6.0);
 
-                        draw_customize_toggle_row(
-                            ctx,
-                            ui,
-                            &p,
-                            Id::new("home-sec-shortcuts"),
-                            "快捷入口",
-                            "实例、下载、版本与设置直达",
-                            &mut draft.shortcuts,
-                            !save_busy,
-                            reduced_motion,
-                            inner_w,
-                        );
-                        ui.add_space(4.0);
-                        draw_customize_toggle_row(
-                            ctx,
-                            ui,
-                            &p,
-                            Id::new("home-sec-recent"),
-                            "最近实例",
-                            "当前与近期游玩的实例摘要",
-                            &mut draft.recent_instances,
-                            !save_busy,
-                            reduced_motion,
-                            inner_w,
-                        );
-                        ui.add_space(4.0);
-                        draw_customize_toggle_row(
-                            ctx,
-                            ui,
-                            &p,
-                            Id::new("home-sec-tasks"),
-                            "任务动态",
-                            "安装、下载与整合包导入进度",
-                            &mut draft.tasks,
-                            !save_busy,
-                            reduced_motion,
-                            inner_w,
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("home-customize-toggles-scroll")
+                            .max_height(max_list_h)
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                draw_customize_toggle_row(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-sec-recent"),
+                                    "最近游玩",
+                                    "近期游玩过的本地实例记录",
+                                    &mut draft.recent_instances,
+                                    !save_busy,
+                                    reduced_motion,
+                                    inner_w,
+                                );
+                                ui.add_space(4.0);
+                                draw_customize_toggle_row(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-sec-news"),
+                                    "游戏资讯",
+                                    "官方版本清单的最新正式版与快照",
+                                    &mut draft.game_news,
+                                    !save_busy,
+                                    reduced_motion,
+                                    inner_w,
+                                );
+                                ui.add_space(4.0);
+                                draw_customize_toggle_row(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-sec-announcements"),
+                                    "启动器公告",
+                                    "本地内置版本说明与使用提示",
+                                    &mut draft.announcements,
+                                    !save_busy,
+                                    reduced_motion,
+                                    inner_w,
+                                );
+                                ui.add_space(4.0);
+                                draw_customize_toggle_row(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-sec-custom-content"),
+                                    "自定义内容",
+                                    "本地纯文本公告板与个人备忘",
+                                    &mut draft.custom_content,
+                                    !save_busy,
+                                    reduced_motion,
+                                    inner_w,
+                                );
+                                ui.add_space(4.0);
+                                draw_customize_toggle_row(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-sec-tasks"),
+                                    "任务动态",
+                                    "仅在有进行中或异常任务时显示",
+                                    &mut draft.tasks,
+                                    !save_busy,
+                                    reduced_motion,
+                                    inner_w,
+                                );
+                            });
 
                         ui.add_space(8.0);
                         widgets::hairline(ui, &p);
                         ui.add_space(8.0);
 
+                        let dirty = home_sections_visible_diff(draft, saved);
+                        let can_reset = home_sections_visible_diff(draft, defaults)
+                            || home_sections_visible_diff(saved, defaults);
+
                         let status_text = if save_busy {
                             "正在保存主页配置…"
-                        } else if draft != saved {
+                        } else if dirty {
                             "有未应用的更改"
                         } else {
                             "已与本地配置同步"
                         };
                         let status_col = if save_busy {
-                            p.accent
-                        } else if draft != saved {
+                            theme::readable_on(p.surface, p.accent)
+                        } else if dirty {
                             p.muted
                         } else {
                             p.faint
@@ -2408,7 +2744,7 @@ impl StarTrailApp {
                                     ui,
                                     &p,
                                     "应用",
-                                    !save_busy && draft != saved,
+                                    !save_busy && dirty,
                                 ) {
                                     action = Some(CustomizeAction::Apply(draft));
                                 }
@@ -2416,7 +2752,7 @@ impl StarTrailApp {
                                     ui,
                                     &p,
                                     "恢复默认",
-                                    !save_busy && (draft != defaults || saved != defaults),
+                                    !save_busy && can_reset,
                                 ) {
                                     action = Some(CustomizeAction::Reset);
                                 }
@@ -2433,7 +2769,7 @@ impl StarTrailApp {
             }
             Some(CustomizeAction::Reset) => {
                 self.home.sections_draft = Some(defaults);
-                if saved != defaults {
+                if home_sections_visible_diff(saved, defaults) || saved.shortcuts {
                     self.save_home_sections(ctx, defaults);
                 }
             }
@@ -2452,83 +2788,7 @@ impl StarTrailApp {
         }
     }
 
-    fn draw_right_shortcuts_section(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        width: f32,
-        reduced_motion: bool,
-    ) {
-        let p = self.palette;
-        ui.label(TextToken::Badge.rich_text(ctx, "快捷入口").color(p.muted));
-        ui.add_space(8.0);
-
-        let inst_sub = if self.instances.is_empty() {
-            "新建与管理实例".to_owned()
-        } else {
-            format!("共 {} 个实例", self.instances.len())
-        };
-        let ver_sub = if self.installed_versions.is_empty() {
-            "浏览官方版本".to_owned()
-        } else {
-            format!("已装 {} 个版本", self.installed_versions.len())
-        };
-        let items: [(Icon, &str, String, super::Page); 4] = [
-            (Icon::Cube, "实例管理", inst_sub, super::Page::Instances),
-            (
-                Icon::Download,
-                "下载中心",
-                "模组、光影与整合包".to_owned(),
-                super::Page::Download,
-            ),
-            (Icon::Versions, "版本管理", ver_sub, super::Page::Versions),
-            (
-                Icon::Settings,
-                "启动器设置",
-                "外观、Java 与账号".to_owned(),
-                super::Page::Settings,
-            ),
-        ];
-
-        let cols = if width >= 620.0 { 4 } else { 2 };
-        let gap = if cols == 4 { 12.0 } else { 10.0 };
-        let tile_w = ((width - gap * (cols - 1) as f32) / cols as f32)
-            .floor()
-            .max(110.0);
-        let tile_h = if cols == 4 { 66.0 } else { 62.0 };
-
-        let mut nav_target: Option<super::Page> = None;
-        for (row_idx, chunk) in items.chunks(cols).enumerate() {
-            if row_idx > 0 {
-                ui.add_space(gap);
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (col_idx, (icon, title, subtitle, page)) in chunk.iter().enumerate() {
-                    let idx = row_idx * cols + col_idx;
-                    if draw_shortcut_tile(
-                        ctx,
-                        ui,
-                        &p,
-                        Id::new("home-shortcut-tile").with(idx),
-                        *icon,
-                        title,
-                        subtitle,
-                        tile_w,
-                        tile_h,
-                        reduced_motion,
-                    ) {
-                        nav_target = Some(*page);
-                    }
-                }
-            });
-        }
-        if let Some(target) = nav_target {
-            self.page = target;
-        }
-    }
-
-    fn draw_right_recent_instances_section(
+    fn draw_right_recent_playing_section(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
@@ -2540,17 +2800,18 @@ impl StarTrailApp {
         let mut open_all = false;
         ui.horizontal(|ui| {
             ui.set_width(width);
-            ui.label(TextToken::Badge.rich_text(ctx, "最近实例").color(p.muted));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            paint_section_accent_bar(ui, p.accent);
+            ui.label(TextToken::CardTitle.rich_text(ctx, "最近游玩").color(p.text));
             if total > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let all_label = format!("查看全部 ({total})");
                     if draw_quiet_inline_link(
                         ctx,
                         ui,
                         &p,
                         Id::new("home-recent-view-all"),
                         Some(Icon::ChevronRight),
-                        &all_label,
+                        "全部实例",
                         "前往实例管理查看全部实例",
                         true,
                         reduced_motion,
@@ -2567,11 +2828,16 @@ impl StarTrailApp {
 
         let recent = recent_home_instances(&self.instances, self.selected_instance.as_deref(), 3);
         let selected_id = self.selected_instance.clone();
-        let dir_summary_for = self.home.dir_summary_for.clone();
-        let dir_summary = self.home.dir_summary.clone();
+        let selected_fallback = if recent.is_empty() {
+            self.selected()
+                .cloned()
+                .or_else(|| self.instances.first().cloned())
+        } else {
+            None
+        };
         let mut action: Option<RecentInstanceAction> = None;
 
-        right_card_frame(&p).show(ui, |ui| {
+        light_home_card(&p).show(ui, |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -2582,64 +2848,110 @@ impl StarTrailApp {
                     .show(ui, |ui| {
                         let inner_w = (width - 32.0).max(140.0);
                         ui.set_width(inner_w);
-                        let stacked = inner_w < 420.0;
-                        let draw_copy = |ui: &mut Ui, copy_w: f32| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                let (br, _) =
-                                    ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                                ui.painter().rect_filled(br, p.control_radius(), p.surface_alt);
-                                icons::paint(ui.painter(), br.shrink(8.0), Icon::Cube, p.muted);
-                                let tw = (copy_w - 48.0).max(80.0);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        TextToken::BodyStrong
-                                            .layout_job(ctx, "暂无实例记录", p.text, tw),
-                                    );
-                                    ui.label(
-                                        TextToken::Caption.layout_job(
-                                            ctx,
-                                            "新建游戏实例或前往下载中心导入整合包，完成后会在此展示最近使用摘要。",
-                                            p.muted,
-                                            tw,
-                                        ),
-                                    );
-                                });
-                            });
-                        };
-                        let draw_btns = |ui: &mut Ui, act: &mut Option<RecentInstanceAction>| {
+                        let ppp = ctx.pixels_per_point();
+                        if let Some(sel) = selected_fallback.as_ref() {
+                            // 有实例但尚无游玩记录：如实说明尚未游玩，同时保留当前已选实例的便捷编辑入口
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                if icons::quiet_button(ui, Icon::Plus, "新建实例", &p, true) {
-                                    *act = Some(RecentInstanceAction::OpenNew);
-                                }
-                                if icons::quiet_button(ui, Icon::Download, "下载中心", &p, true) {
-                                    *act = Some(RecentInstanceAction::OpenDownload);
-                                }
-                            });
-                        };
-                        if stacked {
-                            draw_copy(ui, inner_w);
-                            ui.add_space(10.0);
-                            draw_btns(ui, &mut action);
-                        } else {
-                            let btn_reserve = 196.0_f32;
-                            let copy_w = (inner_w - btn_reserve - 12.0).max(140.0);
-                            ui.horizontal(|ui| {
-                                ui.set_width(inner_w);
-                                ui.allocate_ui_with_layout(
-                                    vec2(copy_w, 0.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.set_width(copy_w);
-                                        draw_copy(ui, copy_w);
-                                    },
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    TextToken::BodyStrong
+                                        .rich_text(ctx, "尚未游玩任何实例")
+                                        .color(p.text),
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    draw_btns(ui, &mut action);
-                                });
+                                ui.label(
+                                    TextToken::Caption
+                                        .rich_text(ctx, "· 从左侧启动后将自动记录近期游玩")
+                                        .color(p.muted),
+                                );
                             });
+                            ui.add_space(10.0);
+                            paint_inset_hairline(ui, &p, 0.0);
+                            ui.add_space(8.0);
+
+                            let running = self.is_running(&sel.id);
+                            let installed = instance_installed(&self.installed_versions, sel);
+                            if let Some(row_act) = draw_recent_instance_row(
+                                ctx,
+                                ui,
+                                &p,
+                                sel,
+                                true,
+                                false,
+                                true,
+                                running,
+                                installed,
+                                true,
+                                inner_w,
+                                reduced_motion,
+                            ) {
+                                action = Some(row_act);
+                            }
+                        } else {
+                            let stacked = inner_w < 420.0;
+                            let draw_copy = |ui: &mut Ui, copy_w: f32| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    let (ir, _) =
+                                        ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                                    paint_pixel_game_icon(
+                                        ui.painter(),
+                                        ir,
+                                        LoaderType::Vanilla,
+                                        None,
+                                        &p,
+                                        ppp,
+                                    );
+                                    let tw = (copy_w - 40.0).max(80.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.label(
+                                            TextToken::BodyStrong
+                                                .layout_job(ctx, "还没有游玩记录", p.text, tw),
+                                        );
+                                        ui.label(
+                                            TextToken::Caption.layout_job(
+                                                ctx,
+                                                "新建游戏实例或导入整合包后，近期游玩的世界会出现在这里。",
+                                                p.muted,
+                                                tw,
+                                            ),
+                                        );
+                                    });
+                                });
+                            };
+                            let draw_btns = |ui: &mut Ui, act: &mut Option<RecentInstanceAction>| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if icons::quiet_button(ui, Icon::Plus, "新建实例", &p, true) {
+                                        *act = Some(RecentInstanceAction::OpenNew);
+                                    }
+                                    if icons::quiet_button(ui, Icon::Download, "下载中心", &p, true) {
+                                        *act = Some(RecentInstanceAction::OpenDownload);
+                                    }
+                                });
+                            };
+                            if stacked {
+                                draw_copy(ui, inner_w);
+                                ui.add_space(10.0);
+                                draw_btns(ui, &mut action);
+                            } else {
+                                let btn_reserve = 196.0_f32;
+                                let copy_w = (inner_w - btn_reserve - 12.0).max(140.0);
+                                ui.horizontal(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(copy_w, 0.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.set_width(copy_w);
+                                            draw_copy(ui, copy_w);
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        draw_btns(ui, &mut action);
+                                    });
+                                });
+                            }
                         }
                     });
                 return;
@@ -2648,21 +2960,11 @@ impl StarTrailApp {
             let recent_len = recent.len();
             for (idx, item) in recent.iter().enumerate() {
                 if idx > 0 {
-                    paint_inset_hairline(ui, &p, 12.0);
+                    paint_inset_hairline(ui, &p, 14.0);
                 }
                 let is_selected = selected_id.as_deref() == Some(item.id.as_str());
                 let running = self.is_running(&item.id);
                 let installed = instance_installed(&self.installed_versions, item);
-                let mod_count = if is_selected
-                    && dir_summary_for.as_deref() == Some(item.id.as_str())
-                {
-                    dir_summary
-                        .as_ref()
-                        .filter(|s| s.exists && s.mod_count > 0)
-                        .map(|s| s.mod_count)
-                } else {
-                    None
-                };
                 if let Some(row_act) = draw_recent_instance_row(
                     ctx,
                     ui,
@@ -2673,7 +2975,7 @@ impl StarTrailApp {
                     idx + 1 == recent_len,
                     running,
                     installed,
-                    mod_count,
+                    false,
                     width,
                     reduced_motion,
                 ) {
@@ -2694,7 +2996,8 @@ impl StarTrailApp {
         }
     }
 
-    fn draw_right_tasks_section(
+    /// 游戏资讯：完全基于真实的 `self.manifest`（最新正式版、最新快照与近期官方版本），绝不编造文章。
+    fn draw_right_game_news_section(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
@@ -2702,57 +3005,703 @@ impl StarTrailApp {
         reduced_motion: bool,
     ) {
         let p = self.palette;
-        let active_n = self.active_task_count();
-        let has_finished = self.tasks.iter().any(|t| {
-            matches!(
-                t.status,
-                TaskStatus::Done | TaskStatus::Error | TaskStatus::Cancelled
-            )
+        let summary = manifest_news_highlights(&self.manifest, 3);
+        let manifest_busy = self.busy(RequestKind::Manifest);
+        let mut action: Option<NewsAction> = None;
+
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            paint_section_accent_bar(ui, p.accent);
+            ui.label(TextToken::CardTitle.rich_text(ctx, "游戏资讯").color(p.text));
+            draw_subtle_source_tag(ctx, ui, &p, "官方清单", Some(p.accent));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if draw_quiet_inline_link(
+                    ctx,
+                    ui,
+                    &p,
+                    Id::new("home-news-versions"),
+                    Some(Icon::ChevronRight),
+                    "版本管理",
+                    "打开版本管理查看完整官方清单",
+                    true,
+                    reduced_motion,
+                ) {
+                    action = Some(NewsAction::OpenVersions {
+                        kind: "release",
+                        filter: String::new(),
+                    });
+                }
+                if draw_quiet_inline_link(
+                    ctx,
+                    ui,
+                    &p,
+                    Id::new("home-news-official-site"),
+                    None,
+                    "官网",
+                    "在浏览器中打开 Minecraft 官方网站 (https://www.minecraft.net/)",
+                    true,
+                    reduced_motion,
+                ) {
+                    action = Some(NewsAction::OpenOfficialUrl);
+                }
+            });
         });
-        let total_tasks = self.tasks.len();
+        ui.add_space(8.0);
+
+        light_home_card(&p).show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            Frame::default()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    let inner_w = (width - 32.0).max(140.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    if summary.is_empty() {
+                        ui.label(
+                            TextToken::BodyStrong
+                                .layout_job(
+                                    ctx,
+                                    if manifest_busy {
+                                        "正在同步官方版本清单…"
+                                    } else {
+                                        "暂无官方版本数据"
+                                    },
+                                    p.text,
+                                    inner_w,
+                                ),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            TextToken::Caption.layout_job(
+                                ctx,
+                                if manifest_busy {
+                                    "获取 Mojang 版本清单后，最新正式版与快照将自动显示在此处。"
+                                } else {
+                                    "当前尚未加载或缓存 Mojang 官方版本清单，可刷新清单或前往版本管理查看。"
+                                },
+                                p.muted,
+                                inner_w,
+                            ),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            if icons::quiet_button(
+                                ui,
+                                Icon::Refresh,
+                                "刷新清单",
+                                &p,
+                                !manifest_busy,
+                            ) {
+                                action = Some(NewsAction::RefreshManifest);
+                            }
+                            if icons::quiet_button(
+                                ui,
+                                Icon::Versions,
+                                "前往版本管理",
+                                &p,
+                                true,
+                            ) {
+                                action = Some(NewsAction::OpenVersions {
+                                    kind: "release",
+                                    filter: String::new(),
+                                });
+                            }
+                        });
+                        return;
+                    }
+
+                    // A. 最新正式版 / 最新快照 轻量主题焦点条
+                    let has_both_latest =
+                        summary.latest_release.is_some() && summary.latest_snapshot.is_some();
+                    if has_both_latest && inner_w >= 320.0 {
+                        let gap = 10.0_f32;
+                        let tile_w = ((inner_w - gap) * 0.5).floor().max(130.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if let Some(rel) = &summary.latest_release {
+                                let installed = self.version_installed(&rel.id);
+                                if draw_manifest_spotlight_tile(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-news-latest-release"),
+                                    "最新正式版",
+                                    rel,
+                                    p.accent,
+                                    installed,
+                                    tile_w,
+                                    reduced_motion,
+                                ) {
+                                    action = Some(NewsAction::OpenVersions {
+                                        kind: "release",
+                                        filter: String::new(),
+                                    });
+                                }
+                            }
+                            if let Some(snap) = &summary.latest_snapshot {
+                                let installed = self.version_installed(&snap.id);
+                                if draw_manifest_spotlight_tile(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-news-latest-snapshot"),
+                                    "最新快照",
+                                    snap,
+                                    p.warn,
+                                    installed,
+                                    tile_w,
+                                    reduced_motion,
+                                ) {
+                                    action = Some(NewsAction::OpenVersions {
+                                        kind: "snapshot",
+                                        filter: String::new(),
+                                    });
+                                }
+                            }
+                        });
+                    } else {
+                        if let Some(rel) = &summary.latest_release {
+                            let installed = self.version_installed(&rel.id);
+                            if draw_manifest_spotlight_tile(
+                                ctx,
+                                ui,
+                                &p,
+                                Id::new("home-news-latest-release"),
+                                "最新正式版",
+                                rel,
+                                p.accent,
+                                installed,
+                                inner_w,
+                                reduced_motion,
+                            ) {
+                                action = Some(NewsAction::OpenVersions {
+                                    kind: "release",
+                                    filter: String::new(),
+                                });
+                            }
+                            if summary.latest_snapshot.is_some() {
+                                ui.add_space(8.0);
+                            }
+                        }
+                        if let Some(snap) = &summary.latest_snapshot {
+                            let installed = self.version_installed(&snap.id);
+                            if draw_manifest_spotlight_tile(
+                                ctx,
+                                ui,
+                                &p,
+                                Id::new("home-news-latest-snapshot"),
+                                "最新快照",
+                                snap,
+                                p.warn,
+                                installed,
+                                inner_w,
+                                reduced_motion,
+                            ) {
+                                action = Some(NewsAction::OpenVersions {
+                                    kind: "snapshot",
+                                    filter: String::new(),
+                                });
+                            }
+                        }
+                    }
+
+                    // B. 近期官方版本条目
+                    if !summary.recent.is_empty() {
+                        ui.add_space(10.0);
+                        for (idx, item) in summary.recent.iter().enumerate() {
+                            if idx > 0 {
+                                paint_inset_hairline(ui, &p, 4.0);
+                            }
+                            let installed = self.version_installed(&item.id);
+                            if draw_manifest_version_row(
+                                ctx,
+                                ui,
+                                &p,
+                                Id::new("home-news-ver-row").with(&item.id),
+                                item,
+                                installed,
+                                inner_w,
+                                reduced_motion,
+                            ) {
+                                action = Some(NewsAction::OpenVersions {
+                                    kind: if item.release_type == "snapshot" {
+                                        "snapshot"
+                                    } else if item.release_type == "release" {
+                                        "release"
+                                    } else {
+                                        "all"
+                                    },
+                                    filter: item.id.clone(),
+                                });
+                            }
+                        }
+                    }
+                });
+        });
+
+        match action {
+            Some(NewsAction::OpenVersions { kind, filter }) => {
+                self.versions.kind = kind.to_owned();
+                self.versions.filter = filter;
+                self.page = super::Page::Versions;
+            }
+            Some(NewsAction::RefreshManifest) => {
+                if !self.busy(RequestKind::Manifest) {
+                    let svc = self.service.clone();
+                    self.dispatch(ctx, RequestKind::Manifest, move || {
+                        Ok(Payload::Manifest(svc.manifests.fetch_manifest(true)?))
+                    });
+                }
+            }
+            Some(NewsAction::OpenOfficialUrl) => {
+                ctx.open_url(egui::OpenUrl::new_tab(MINECRAFT_OFFICIAL_URL));
+            }
+            None => {}
+        }
+    }
+
+    /// 启动器公告：诚实的本地内置 R11 更新说明，明确标注「本地内置」以区分线上数据。
+    fn draw_right_announcements_section(&self, ctx: &egui::Context, ui: &mut Ui, width: f32) {
+        let p = self.palette;
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            paint_section_accent_bar(ui, p.accent);
+            ui.label(TextToken::CardTitle.rich_text(ctx, "启动器公告").color(p.text));
+            draw_subtle_source_tag(ctx, ui, &p, "本地内置", None);
+        });
+        ui.add_space(8.0);
+
+        let notes: [(&str, &str); 3] = [
+            (
+                "新的星轨旅程",
+                "拖动你的像素探险家，挑选喜欢的世界，随时开启下一段冒险。",
+            ),
+            (
+                "打造属于你的主页",
+                "选择关心的资讯与游玩记录，也可以写下自己的冒险小记。",
+            ),
+            (
+                "每位玩家都有自己的旅程",
+                "微软正版与本地离线档案独立管理，离线档案适用于单人和离线服。",
+            ),
+        ];
+
+        light_home_card(&p).show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            Frame::default()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    let inner_w = (width - 32.0).max(140.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    for (idx, (title, body)) in notes.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(9.0);
+                            paint_inset_hairline(ui, &p, 0.0);
+                            ui.add_space(9.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (dr, _) = ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                pos2(dr.center().x, dr.center().y),
+                                2.6,
+                                if idx == 0 { p.accent } else { p.muted },
+                            );
+                            let tw = (inner_w - 13.0).max(80.0);
+                            ui.label(TextToken::BodyStrong.layout_job(ctx, *title, p.text, tw));
+                        });
+                        ui.add_space(2.0);
+                        ui.label(TextToken::Caption.layout_job(ctx, *body, p.muted, inner_w));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        TextToken::Caption
+                            .rich_text(
+                                ctx,
+                                format!("StarTrail v{LAUNCHER_VERSION} · 本地说明，非在线推送"),
+                            )
+                            .color(p.faint),
+                    );
+                });
+        });
+    }
+
+    /// 本地纯文本自定义内容模块：支持显式编辑、保存、清空与收起隐藏，不解析 HTML 或脚本。
+    fn draw_right_custom_content_section(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let save_busy = self.busy(RequestKind::SettingsSave);
+        let saved_text = self.settings.home_custom_text.clone();
+        let editing = self.home.custom_text_editing;
+
+        let mut start_edit = false;
+        let mut clear_saved = false;
+        let mut archive_module = false;
+
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            paint_section_accent_bar(ui, p.accent);
+            ui.label(TextToken::CardTitle.rich_text(ctx, "自定义内容").color(p.text));
+            draw_subtle_source_tag(ctx, ui, &p, "本地纯文本", None);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if editing {
+                    let count = self
+                        .home
+                        .custom_text_draft
+                        .as_deref()
+                        .unwrap_or(&saved_text)
+                        .chars()
+                        .count();
+                    let count_col = if count >= 1900 {
+                        theme::readable_on(p.bg, p.warn)
+                    } else {
+                        p.faint
+                    };
+                    ui.label(
+                        TextToken::TabularNumeric
+                            .rich_text(ctx, format!("{count} / {HOME_CUSTOM_TEXT_MAX_CHARS}"))
+                            .color(count_col),
+                    );
+                } else {
+                    if draw_quiet_inline_link(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-custom-archive"),
+                        None,
+                        "隐藏模块",
+                        "收起自定义内容模块（可在自定义主页中重新开启）",
+                        !save_busy,
+                        reduced_motion,
+                    ) {
+                        archive_module = true;
+                    }
+                    if !saved_text.is_empty()
+                        && draw_quiet_inline_link(
+                            ctx,
+                            ui,
+                            &p,
+                            Id::new("home-custom-clear"),
+                            None,
+                            "清空",
+                            "清空并保存本地自定义文本",
+                            !save_busy,
+                            reduced_motion,
+                        )
+                    {
+                        clear_saved = true;
+                    }
+                    if draw_quiet_inline_link(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-custom-edit"),
+                        Some(Icon::Edit),
+                        "编辑",
+                        "编辑本地纯文本自定义内容",
+                        !save_busy,
+                        reduced_motion,
+                    ) {
+                        start_edit = true;
+                    }
+                }
+            });
+        });
+
+        if start_edit {
+            self.home.custom_text_editing = true;
+            self.home.custom_text_draft = Some(saved_text.clone());
+            self.home.custom_text_feedback = None;
+        } else if clear_saved {
+            self.home.custom_text_draft = Some(String::new());
+            self.save_home_custom_text(ctx, String::new());
+        } else if archive_module {
+            let mut next = self.settings.home_sections;
+            next.custom_content = false;
+            self.home.sections_draft = Some(next);
+            self.save_home_sections(ctx, next);
+        }
+
+        ui.add_space(8.0);
+
+        let mut save_draft_text: Option<String> = None;
+        let mut cancel_edit = false;
+        let mut clear_draft = false;
+        let mut dismiss_feedback = false;
+        let mut enter_edit_from_empty = false;
+
+        let feedback = self.home.custom_text_feedback.clone();
+        let is_editing = self.home.custom_text_editing;
+
+        light_home_card(&p).show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            Frame::default()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    let inner_w = (width - 32.0).max(140.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    if let Some((lvl, msg)) = &feedback {
+                        let tone = match lvl {
+                            BannerLevel::Ok => theme::readable_on(p.surface, p.ok),
+                            BannerLevel::Warn => theme::readable_on(p.surface, p.warn),
+                            BannerLevel::Error => theme::readable_on(p.surface, p.danger),
+                            BannerLevel::Info => theme::readable_on(p.surface, p.accent),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dr, _) = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 2.6, tone);
+                            let msg_w = (inner_w - 42.0).max(80.0);
+                            ui.label(TextToken::Caption.layout_job(ctx, msg.as_str(), tone, msg_w));
+                            if !save_busy {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if draw_quiet_inline_link(
+                                        ctx,
+                                        ui,
+                                        &p,
+                                        Id::new("home-custom-dismiss-fb"),
+                                        None,
+                                        "关闭",
+                                        "关闭提示",
+                                        true,
+                                        reduced_motion,
+                                    ) {
+                                        dismiss_feedback = true;
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+
+                    if is_editing {
+                        let mut draft = self
+                            .home
+                            .custom_text_draft
+                            .clone()
+                            .unwrap_or_else(|| saved_text.clone());
+
+                        let edit_resp = ui.add_enabled(
+                            !save_busy,
+                            egui::TextEdit::multiline(&mut draft)
+                                .desired_width(inner_w)
+                                .desired_rows(4)
+                                .char_limit(HOME_CUSTOM_TEXT_MAX_CHARS)
+                                .hint_text(
+                                    "记录服务器地址、游玩备忘或自定义说明（纯文本，最多 2000 字符，不解析 HTML 或脚本）…",
+                                ),
+                        );
+                        if edit_resp.changed() {
+                            draft = sanitize_home_custom_text(&draft);
+                            if self
+                                .home
+                                .custom_text_feedback
+                                .as_ref()
+                                .is_some_and(|(lvl, _)| *lvl == BannerLevel::Ok)
+                            {
+                                self.home.custom_text_feedback = None;
+                            }
+                        }
+                        self.home.custom_text_draft = Some(draft.clone());
+
+                        let dirty = draft != saved_text;
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            let hint = if save_busy {
+                                "正在保存本地内容…"
+                            } else if dirty {
+                                "修改尚未保存 · 纯文本本地保存"
+                            } else {
+                                "已与本地配置一致"
+                            };
+                            ui.label(
+                                TextToken::Caption
+                                    .rich_text(ctx, hint)
+                                    .color(if save_busy {
+                                        theme::readable_on(p.surface, p.accent)
+                                    } else {
+                                        p.faint
+                                    }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if widgets::primary_btn(ui, &p, "保存", !save_busy && dirty) {
+                                    save_draft_text = Some(draft.clone());
+                                }
+                                if widgets::ghost_btn(
+                                    ui,
+                                    &p,
+                                    "清空草稿",
+                                    !save_busy && !draft.is_empty(),
+                                ) {
+                                    clear_draft = true;
+                                }
+                                if widgets::ghost_btn(ui, &p, "取消", !save_busy) {
+                                    cancel_edit = true;
+                                }
+                            });
+                        });
+                    } else if saved_text.trim().is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                            let copy_w = (inner_w - 110.0).max(140.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(copy_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.label(
+                                        TextToken::BodyStrong
+                                            .layout_job(ctx, "还没有自定义内容", p.text, copy_w),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        TextToken::Caption.layout_job(
+                                            ctx,
+                                            "可用于记录常用服务器地址、游玩计划或模组清单；仅以本地纯文本保存，不解析 HTML 或代码。",
+                                            p.muted,
+                                            copy_w,
+                                        ),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icons::quiet_button(
+                                    ui,
+                                    Icon::Edit,
+                                    "编写内容",
+                                    &p,
+                                    !save_busy,
+                                ) {
+                                    enter_edit_from_empty = true;
+                                }
+                            });
+                        });
+                    } else {
+                        // 纯文本展示：严格不解析 HTML、Markdown 或可执行代码
+                        ui.label(
+                            TextToken::Body.layout_job(ctx, saved_text.as_str(), p.text, inner_w),
+                        );
+                    }
+                });
+        });
+
+        if dismiss_feedback {
+            self.home.custom_text_feedback = None;
+        }
+        if enter_edit_from_empty {
+            self.home.custom_text_editing = true;
+            self.home.custom_text_draft = Some(saved_text);
+            self.home.custom_text_feedback = None;
+        } else if clear_draft {
+            self.home.custom_text_draft = Some(String::new());
+        } else if cancel_edit {
+            self.home.custom_text_editing = false;
+            self.home.custom_text_draft = None;
+            self.home.custom_text_feedback = None;
+        } else if let Some(text) = save_draft_text {
+            self.save_home_custom_text(ctx, text);
+        }
+    }
+
+    fn draw_right_tasks_section(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        top_tasks: &[TaskInfo],
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let active_n = self.active_task_count();
+        let has_error = top_tasks.iter().any(|t| t.status == TaskStatus::Error);
+        let remaining = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    TaskStatus::Running | TaskStatus::Queued | TaskStatus::Error
+                )
+            })
+            .count()
+            .saturating_sub(top_tasks.len());
 
         let mut clear_finished = false;
         let mut open_download = false;
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(TextToken::Badge.rich_text(ctx, "任务动态").color(p.muted));
+            paint_section_accent_bar(
+                ui,
+                if active_n > 0 { p.accent } else { p.danger },
+            );
+            ui.label(TextToken::CardTitle.rich_text(ctx, "任务动态").color(p.text));
             if active_n > 0 {
                 widgets::badge(ui, &p, format!("{active_n} 进行中"), Some(p.accent));
+            } else if has_error {
+                widgets::badge(ui, &p, "存在异常", Some(p.danger));
             }
-            if total_tasks > 0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if draw_quiet_inline_link(
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if draw_quiet_inline_link(
+                    ctx,
+                    ui,
+                    &p,
+                    Id::new("home-tasks-view-all"),
+                    Some(Icon::ChevronRight),
+                    "下载中心",
+                    "在下载中心查看全部任务",
+                    true,
+                    reduced_motion,
+                ) {
+                    open_download = true;
+                }
+                if has_error
+                    && draw_quiet_inline_link(
                         ctx,
                         ui,
                         &p,
-                        Id::new("home-tasks-view-all"),
-                        Some(Icon::ChevronRight),
-                        "下载中心",
-                        "在下载中心查看全部任务",
+                        Id::new("home-tasks-clear-finished"),
+                        None,
+                        "清除已完成/异常",
+                        "清除已完成或失败的任务记录",
                         true,
                         reduced_motion,
-                    ) {
-                        open_download = true;
-                    }
-                    if has_finished
-                        && draw_quiet_inline_link(
-                            ctx,
-                            ui,
-                            &p,
-                            Id::new("home-tasks-clear-finished"),
-                            None,
-                            "清除已完成",
-                            "清除已完成或失败的任务记录",
-                            true,
-                            reduced_motion,
-                        )
-                    {
-                        clear_finished = true;
-                    }
-                });
-            }
+                    )
+                {
+                    clear_finished = true;
+                }
+            });
         });
         if open_download {
             self.page = super::Page::Download;
@@ -2763,51 +3712,12 @@ impl StarTrailApp {
         }
         ui.add_space(8.0);
 
-        let top_tasks = headline_tasks(&self.tasks, 3);
-        let remaining = self.tasks.len().saturating_sub(top_tasks.len());
         let mut task_action: Option<HomeTaskAction> = None;
 
-        right_card_frame(&p).show(ui, |ui| {
+        light_home_card(&p).show(ui, |ui| {
             ui.set_width(width);
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
-
-            if top_tasks.is_empty() {
-                Frame::default()
-                    .inner_margin(Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        let inner_w = (width - 32.0).max(140.0);
-                        ui.set_width(inner_w);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-                            let (br, _) =
-                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                            ui.painter().rect_filled(br, p.control_radius(), p.surface_alt);
-                            icons::paint(ui.painter(), br.shrink(8.0), Icon::Check, p.faint);
-                            let tw = (inner_w - 44.0).max(80.0);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(
-                                    TextToken::BodyStrong.layout_job(
-                                        ctx,
-                                        "当前无进行中的后台任务",
-                                        p.text,
-                                        tw,
-                                    ),
-                                );
-                                ui.label(
-                                    TextToken::Caption.layout_job(
-                                        ctx,
-                                        "安装版本、下载模组或导入整合包时，实时进度与错误会显示在这里。",
-                                        p.muted,
-                                        tw,
-                                    ),
-                                );
-                            });
-                        });
-                    });
-                return;
-            }
 
             for (idx, task) in top_tasks.iter().enumerate() {
                 if idx > 0 {
@@ -2827,7 +3737,7 @@ impl StarTrailApp {
                             TextToken::Caption
                                 .rich_text(
                                     ctx,
-                                    format!("另有 {remaining} 项任务记录，可在下载中心查看完整列表"),
+                                    format!("另有 {remaining} 项活动或异常任务，可在下载中心查看完整列表"),
                                 )
                                 .color(p.faint),
                         );
@@ -2855,6 +3765,7 @@ impl StarTrailApp {
         ctx: &egui::Context,
         ui: &mut Ui,
         width: f32,
+        tasks_enabled_idle: bool,
         _reduced_motion: bool,
     ) -> bool {
         let p = self.palette;
@@ -2862,25 +3773,34 @@ impl StarTrailApp {
         let mut open_customize = false;
         let mut restore_defaults = false;
 
-        right_card_frame(&p)
-            .inner_margin(Margin::symmetric(20, 24))
+        light_home_card(&p)
+            .inner_margin(Margin::symmetric(20, 26))
             .show(ui, |ui| {
                 let inner_w = (width - 40.0).max(160.0);
                 ui.set_width(inner_w);
                 ui.vertical_centered(|ui| {
-                    let (br, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                    ui.painter().rect_filled(br, p.card_radius(), p.surface_alt);
-                    icons::paint(ui.painter(), br.shrink(11.0), Icon::Sliders, p.muted);
-                    ui.add_space(12.0);
+                    let (ir, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    icons::paint(ui.painter(), ir, Icon::Sliders, p.accent);
+                    ui.add_space(10.0);
+                    let heading = if tasks_enabled_idle {
+                        "当前无活动任务，其余模块已隐藏"
+                    } else {
+                        "主页内容区块已全部隐藏"
+                    };
+                    let detail = if tasks_enabled_idle {
+                        "有下载或安装任务时会自动出现；点击「自定义主页」可重新启用其他模块。"
+                    } else {
+                        "点击右上角「自定义主页」可按需重新显示本地模块。"
+                    };
                     ui.label(
                         TextToken::CardTitle
-                            .rich_text(ctx, "主页内容区块已全部隐藏")
+                            .rich_text(ctx, heading)
                             .color(p.text),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         TextToken::Aux
-                            .rich_text(ctx, "点击右上角「自定义主页」可按需重新显示本地模块。")
+                            .rich_text(ctx, detail)
                             .color(p.muted),
                     );
                     ui.add_space(14.0);
@@ -2906,62 +3826,251 @@ impl StarTrailApp {
 }
 
 // ----------------------------------------------------------------------------
-// 首页精炼本地基础绘图辅助（统一 4px 栅格、色板驱动、150–200ms 过渡、完整焦点与无障碍）
+// 首页精炼本地基础绘图辅助（统一 4px 栅格、主题轻盈表面、150–200ms 过渡、完整焦点与无障碍）
 // ----------------------------------------------------------------------------
 
-fn draw_spec_kv_row(
+fn draw_subtle_source_tag(
     ctx: &egui::Context,
     ui: &mut Ui,
     p: &Palette,
-    width: f32,
-    height: f32,
-    label: &str,
-    value: &str,
-    value_token: TextToken,
-    value_color: Color32,
-    dot_color: Option<Color32>,
+    text: &str,
+    accent: Option<Color32>,
 ) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let ppp = ctx.pixels_per_point();
-    let cy = theme::snap_to_pixel(rect.center().y, ppp);
-    let key_font = TextToken::Caption.font_id(ctx);
-    let val_font = value_token.font_id(ctx);
-    let key_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(label.to_owned(), key_font.clone(), p.muted)
+    let font_id = TextToken::Caption.font_id(ctx);
+    let tw = ui.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
             .size()
             .x
     });
-    let dot_space = if dot_color.is_some() { 10.0 } else { 0.0 };
-    let val_budget = (width - key_w - 12.0 - dot_space).max(36.0);
-    let shown_val = widgets::elide_string(ui, value, val_font.clone(), val_budget);
-    let val_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(shown_val.clone(), val_font.clone(), value_color)
-            .size()
-            .x
-    });
-
-    let painter = ui.painter();
-    painter.text(pos2(rect.left(), cy), Align2::LEFT_CENTER, label, key_font, p.muted);
-    painter.text(
-        pos2(rect.right(), cy),
-        Align2::RIGHT_CENTER,
-        &shown_val,
-        val_font,
-        value_color,
-    );
-    if let Some(dot) = dot_color {
-        let dot_x = theme::snap_to_pixel(rect.right() - val_w - 7.0, ppp);
-        if dot_x > rect.left() + key_w + 4.0 {
-            painter.circle_filled(pos2(dot_x, cy), 2.8, dot);
-        }
-    }
-    if shown_val != value {
-        let _ = resp.on_hover_text(format!("{label}：{value}"));
-    }
+    let w = (tw + 12.0).ceil();
+    let h = 18.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let fill = match accent {
+        Some(c) => theme::blend(p.bg, c, if p.is_dark { 0.18 } else { 0.11 }),
+        None => theme::blend(p.bg, p.muted, if p.is_dark { 0.14 } else { 0.08 }),
+    };
+    let fg = match accent {
+        Some(c) => theme::readable_on(fill, c),
+        None => p.muted,
+    };
+    ui.painter().rect_filled(rect, p.compact_radius(), fill);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font_id, fg);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_panel_secondary_btn(
+fn draw_manifest_spotlight_tile(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    anim_id: Id,
+    eyebrow: &str,
+    item: &ManifestHighlight,
+    tone: Color32,
+    installed: bool,
+    width: f32,
+    reduced_motion: bool,
+) -> bool {
+    let height = 62.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
+
+    let rest_fill = theme::blend(p.surface, tone, if p.is_dark { 0.11 } else { 0.055 });
+    let hover_fill = theme::blend(p.surface, tone, if p.is_dark { 0.18 } else { 0.10 });
+    let press_fill = theme::blend(p.surface, tone, if p.is_dark { 0.24 } else { 0.14 });
+    let fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), press_fill, press_t);
+    let tone_fg = theme::readable_on(fill, tone);
+    let radius = p.control_radius();
+    let ppp = ctx.pixels_per_point();
+
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, radius, fill);
+    if hover_t > 0.05 {
+        let stroke_col = theme::blend(fill, tone, 0.42 * hover_t);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.2),
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Outside,
+        );
+    }
+
+    // 左侧轻盈色条，取代厚重整圈边框
+    let bar = Rect::from_min_max(
+        pos2(rect.left() + 4.0, rect.top() + 10.0),
+        pos2(rect.left() + 7.0, rect.bottom() - 10.0),
+    );
+    painter.rect_filled(bar, CornerRadius::same(2), tone);
+
+    let left_x = rect.left() + 14.0;
+    let right_x = rect.right() - 12.0;
+    let budget = (right_x - left_x).max(40.0);
+
+    let eye_font = TextToken::Caption.font_id(ctx);
+    let ver_font = TextToken::CardTitle.font_id(ctx);
+    let top_y = theme::snap_to_pixel(rect.top() + 19.0, ppp);
+    let bot_y = theme::snap_to_pixel(rect.bottom() - 19.0, ppp);
+
+    painter.text(pos2(left_x, top_y), Align2::LEFT_CENTER, eyebrow, eye_font.clone(), tone_fg);
+    if installed {
+        painter.text(
+            pos2(right_x, top_y),
+            Align2::RIGHT_CENTER,
+            "已安装",
+            eye_font.clone(),
+            theme::readable_on(fill, p.ok),
+        );
+    } else if let Some(date) = item.release_date.as_deref() {
+        painter.text(
+            pos2(right_x, top_y),
+            Align2::RIGHT_CENTER,
+            date,
+            eye_font.clone(),
+            p.faint,
+        );
+    }
+
+    let date_reserve = if installed && item.release_date.is_some() { 76.0 } else { 0.0 };
+    let shown_id = widgets::elide_string(
+        ui,
+        &item.id,
+        ver_font.clone(),
+        (budget - date_reserve).max(44.0),
+    );
+    painter.text(pos2(left_x, bot_y), Align2::LEFT_CENTER, &shown_id, ver_font, p.text);
+    if installed {
+        if let Some(date) = item.release_date.as_deref() {
+            painter.text(pos2(right_x, bot_y), Align2::RIGHT_CENTER, date, eye_font, p.faint);
+        }
+    }
+
+    let tip = match item.release_date.as_deref() {
+        Some(d) => format!("{eyebrow}：Minecraft {}（发布于 {d}）\n点击前往版本管理", item.id),
+        None => format!("{eyebrow}：Minecraft {}\n点击前往版本管理", item.id),
+    };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{eyebrow} {}", item.id)));
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_manifest_version_row(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    anim_id: Id,
+    item: &ManifestHighlight,
+    installed: bool,
+    width: f32,
+    reduced_motion: bool,
+) -> bool {
+    let row_h = 32.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+
+    let fill = if pressed {
+        p.control_pressed()
+    } else if hover_t > 0.01 {
+        lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let radius = p.compact_radius();
+    let ppp = ctx.pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+
+    let painter = ui.painter().clone();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Inside,
+        );
+    }
+
+    let is_release = item.release_type == "release";
+    let dot_col = if is_release { p.accent } else { p.muted };
+    let left_x = rect.left() + 6.0;
+    painter.circle_filled(pos2(left_x + 3.0, cy), 2.5, dot_col);
+
+    let right_x = rect.right() - 6.0;
+    let cap_font = TextToken::Caption.font_id(ctx);
+    let date_text = item.release_date.as_deref().unwrap_or("—");
+    let date_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(date_text.to_owned(), cap_font.clone(), p.faint)
+            .size()
+            .x
+    });
+    let type_lbl = release_type_label(&item.release_type);
+    let type_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(type_lbl.to_owned(), cap_font.clone(), p.muted)
+            .size()
+            .x
+    });
+    let inst_w = if installed { 42.0 } else { 0.0 };
+
+    let id_left = left_x + 12.0;
+    let id_budget = (right_x - date_w - type_w - inst_w - 24.0 - id_left).max(40.0);
+    let id_font = TextToken::Numeric.font_id(ctx);
+    let shown_id = widgets::elide_string(ui, &item.id, id_font.clone(), id_budget);
+    painter.text(pos2(id_left, cy), Align2::LEFT_CENTER, &shown_id, id_font, p.text);
+
+    painter.text(pos2(right_x, cy), Align2::RIGHT_CENTER, date_text, cap_font.clone(), p.faint);
+    let type_right = right_x - date_w - 10.0;
+    if type_right > id_left + 44.0 {
+        painter.text(
+            pos2(type_right, cy),
+            Align2::RIGHT_CENTER,
+            type_lbl,
+            cap_font.clone(),
+            if is_release {
+                theme::readable_on(p.surface, p.accent)
+            } else {
+                p.muted
+            },
+        );
+    }
+    if installed {
+        let inst_right = type_right - type_w - 8.0;
+        if inst_right > id_left + 44.0 {
+            painter.text(
+                pos2(inst_right, cy),
+                Align2::RIGHT_CENTER,
+                "已装",
+                cap_font,
+                theme::readable_on(p.surface, p.ok),
+            );
+        }
+    }
+
+    resp.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            true,
+            format!("查看版本 {}（{type_lbl}）", item.id),
+        )
+    });
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("前往版本管理查看 {}", item.id));
+    resp.clicked()
+}
+
+/// 左侧启动面板无框轻量化次级按钮（静息极轻柔、悬停显露主题微tint，告别灰色矩形感）。
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_quiet_action_btn(
     ctx: &egui::Context,
     ui: &mut Ui,
     p: &Palette,
@@ -2982,24 +4091,18 @@ fn draw_panel_secondary_btn(
     let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
     let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
 
+    let rest_fill = Color32::TRANSPARENT;
+    let hover_fill = theme::blend(p.surface, p.accent, if p.is_dark { 0.12 } else { 0.07 });
+    let press_fill = theme::blend(p.surface, p.accent, if p.is_dark { 0.18 } else { 0.12 });
     let fill = if !effective {
-        p.control_disabled_bg()
+        Color32::TRANSPARENT
     } else {
-        lerp_color(
-            lerp_color(panel_inset_fill(p), panel_inset_hover(p), hover_t),
-            panel_inset_pressed(p),
-            press_t,
-        )
-    };
-    let border = if !effective {
-        p.control_disabled_border()
-    } else {
-        lerp_color(p.border_subtle, p.border, hover_t.max(press_t))
+        lerp_color(lerp_color(rest_fill, hover_fill, hover_t), press_fill, press_t)
     };
     let fg = if !effective {
         p.faint
     } else if hovered || pressed {
-        p.text
+        theme::readable_on(p.surface, p.accent)
     } else {
         p.muted
     };
@@ -3007,7 +4110,7 @@ fn draw_panel_secondary_btn(
     let radius = p.control_radius();
     let icon_s = 13.5_f32;
     let gap = 5.0_f32;
-    let pad_x = 8.0_f32;
+    let pad_x = 6.0_f32;
     let font_id = TextToken::Aux.font_id(ctx);
     let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(16.0);
     let shown = widgets::elide_string(ui, label, font_id.clone(), text_budget);
@@ -3021,8 +4124,9 @@ fn draw_panel_secondary_btn(
     let cy = theme::snap_to_pixel(rect.center().y, ppp);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
     if resp.has_focus() {
         painter.rect_stroke(
             rect.expand(1.0),
@@ -3093,7 +4197,7 @@ fn draw_quiet_inline_link(
     let fg = if !effective {
         p.faint
     } else if hovered || pressed {
-        p.accent
+        theme::readable_on(p.surface, p.accent)
     } else {
         p.muted
     };
@@ -3203,7 +4307,11 @@ fn draw_customize_trigger_btn(
     let border = if is_open {
         p.control_border_selected()
     } else {
-        lerp_color(p.border_subtle, p.border, hover_t.max(press_t))
+        lerp_color(
+            theme::blend(p.bg, p.border_subtle, 0.72),
+            p.border,
+            hover_t.max(press_t),
+        )
     };
     let fg = if is_open {
         p.accent_soft_text
@@ -3245,7 +4353,7 @@ fn draw_customize_trigger_btn(
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
     let resp = resp
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("显示或隐藏右侧主页内容区块");
+        .on_hover_text("显示或隐藏右侧主页内容模块");
     (rect, resp.clicked())
 }
 
@@ -3262,7 +4370,7 @@ fn draw_customize_toggle_row(
     reduced_motion: bool,
     width: f32,
 ) {
-    let row_h = 44.0_f32;
+    let row_h = 42.0_f32;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), sense);
     if enabled && resp.clicked() {
@@ -3318,7 +4426,7 @@ fn draw_customize_toggle_row(
     let title_col = if enabled { p.text } else { p.faint };
     let desc_col = if enabled { p.muted } else { p.faint };
     painter.text(
-        pos2(text_x, theme::snap_to_pixel(rect.center().y - 8.0, ppp)),
+        pos2(text_x, theme::snap_to_pixel(rect.center().y - 7.5, ppp)),
         Align2::LEFT_CENTER,
         &shown_title,
         title_font,
@@ -3386,104 +4494,6 @@ fn draw_customize_toggle_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shortcut_tile(
-    ctx: &egui::Context,
-    ui: &mut Ui,
-    p: &Palette,
-    anim_id: Id,
-    icon: Icon,
-    title: &str,
-    subtitle: &str,
-    width: f32,
-    height: f32,
-    reduced_motion: bool,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
-    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
-
-    let hover_surface = if p.is_dark {
-        p.surface_elevated
-    } else {
-        theme::blend(p.surface, p.accent, 0.03)
-    };
-    let press_surface = if p.is_dark {
-        theme::blend(p.surface_alt, p.bg, 0.25)
-    } else {
-        p.surface_alt
-    };
-    let fill = lerp_color(lerp_color(p.surface, hover_surface, hover_t), press_surface, press_t);
-    let border = lerp_color(
-        p.border_subtle,
-        theme::blend(p.border, p.accent, 0.28),
-        hover_t.max(press_t),
-    );
-    let radius = p.card_radius();
-    let ppp = ctx.pixels_per_point();
-
-    let badge_s = 32.0_f32;
-    let badge_rect = Rect::from_min_size(
-        pos2(
-            theme::snap_to_pixel(rect.left() + 12.0, ppp),
-            theme::snap_to_pixel(rect.center().y - badge_s * 0.5, ppp),
-        ),
-        vec2(badge_s, badge_s),
-    );
-    let text_left = badge_rect.right() + 10.0;
-    let text_budget = (rect.right() - text_left - 10.0).max(32.0);
-    let title_font = TextToken::BodyStrong.font_id(ctx);
-    let sub_font = TextToken::Caption.font_id(ctx);
-    let shown_title = widgets::elide_string(ui, title, title_font.clone(), text_budget);
-    let shown_sub = widgets::elide_string(ui, subtitle, sub_font.clone(), text_budget);
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill);
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect.expand(1.5),
-            radius,
-            widgets::focus_stroke(p, &resp),
-            StrokeKind::Outside,
-        );
-    }
-
-    let badge_bg = lerp_color(p.surface_alt, p.accent_soft, hover_t);
-    let icon_col = lerp_color(
-        p.muted,
-        theme::readable_on(badge_bg, p.accent),
-        hover_t.max(0.45),
-    );
-    painter.rect_filled(badge_rect, p.control_radius(), badge_bg);
-    icons::paint(painter, badge_rect.shrink(7.5), icon, icon_col);
-
-    painter.text(
-        pos2(text_left, theme::snap_to_pixel(rect.center().y - 8.5, ppp)),
-        Align2::LEFT_CENTER,
-        &shown_title,
-        title_font,
-        p.text,
-    );
-    painter.text(
-        pos2(text_left, theme::snap_to_pixel(rect.center().y + 9.0, ppp)),
-        Align2::LEFT_CENTER,
-        &shown_sub,
-        sub_font,
-        p.muted,
-    );
-
-    let accessible = format!("{title}（{subtitle}）");
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.clone()));
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if shown_title != title || shown_sub != subtitle {
-        let _ = resp.clone().on_hover_text(format!("{title}\n{subtitle}"));
-    }
-    resp.clicked()
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_recent_instance_row(
     ctx: &egui::Context,
     ui: &mut Ui,
@@ -3494,13 +4504,13 @@ fn draw_recent_instance_row(
     is_last: bool,
     running: bool,
     installed: bool,
-    mod_count: Option<u64>,
+    unplayed_selected_hint: bool,
     width: f32,
     reduced_motion: bool,
 ) -> Option<RecentInstanceAction> {
-    let row_h = 58.0_f32;
-    let action_btn_w = 30.0_f32;
-    let action_right_pad = 12.0_f32;
+    let row_h = 54.0_f32;
+    let action_btn_w = 28.0_f32;
+    let action_right_pad = if unplayed_selected_hint { 2.0 } else { 12.0 };
     let main_w = (width - action_btn_w - action_right_pad - 6.0).max(120.0);
     let ppp = ctx.pixels_per_point();
 
@@ -3525,33 +4535,30 @@ fn draw_recent_instance_row(
     let hover_t = home_anim(ctx, row_id.with("hover"), row_hovered, reduced_motion, ANIM_HOVER_S);
     let press_t = home_anim(ctx, row_id.with("press"), row_pressed, reduced_motion, ANIM_PRESS_S);
 
-    let rest_fill = if is_selected {
+    let rest_fill = if is_selected && !unplayed_selected_hint {
         theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.04 })
     } else {
         Color32::TRANSPARENT
     };
-    let hover_fill = if p.is_dark {
-        p.surface_elevated
-    } else {
-        theme::blend(p.surface, p.surface_alt, 0.72)
-    };
+    let hover_fill = theme::blend(p.surface, p.accent, if p.is_dark { 0.11 } else { 0.055 });
     let row_fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), p.control_pressed(), press_t);
 
-    let emb_side = 30.0_f32;
+    let emb_side = 26.0_f32;
+    let left_pad = if unplayed_selected_hint { 4.0 } else { 14.0 };
     let emb_rect = Rect::from_min_size(
         pos2(
-            theme::snap_to_pixel(row_rect.left() + 14.0, ppp),
+            theme::snap_to_pixel(row_rect.left() + left_pad, ppp),
             theme::snap_to_pixel(row_rect.center().y - emb_side * 0.5, ppp),
         ),
         vec2(emb_side, emb_side),
     );
 
     let (status_word, status_dot, status_fg) = if running {
-        ("运行中", p.ok, p.ok)
+        ("运行中", p.ok, theme::readable_on(p.surface, p.ok))
     } else if !installed {
         ("未安装", p.warn, p.muted)
     } else {
-        ("已就绪", theme::blend(p.faint, p.ok, 0.60), p.muted)
+        ("已就绪", theme::blend(p.faint, p.ok, 0.65), p.muted)
     };
     let status_font = TextToken::Caption.font_id(ctx);
     let status_w = ui.fonts_mut(|f| {
@@ -3567,7 +4574,22 @@ fn draw_recent_instance_row(
 
     let name_font = TextToken::BodyStrong.font_id(ctx);
     let sub_font = TextToken::Caption.font_id(ctx);
-    let badge_reserve = if is_selected { 38.0 } else { 0.0 };
+    let tag_text = if unplayed_selected_hint {
+        Some("当前已选 · 尚未游玩")
+    } else if is_selected {
+        Some("当前")
+    } else {
+        None
+    };
+    let tag_w = tag_text.map_or(0.0, |t| {
+        let tw = ui.fonts_mut(|f| {
+            f.layout_no_wrap(t.to_owned(), sub_font.clone(), p.accent_soft_text)
+                .size()
+                .x
+        });
+        (tw + 12.0).ceil()
+    });
+    let badge_reserve = if tag_w > 0.0 { tag_w + 6.0 } else { 0.0 };
     let shown_name = widgets::elide_string(
         ui,
         &inst.name,
@@ -3580,35 +4602,45 @@ fn draw_recent_instance_row(
             .x
     });
 
-    let mut meta = format!(
-        "MC {} · {} · {}",
-        inst.version_id,
-        loader_label(inst.loader),
-        format_memory_short(inst.memory_mb),
-    );
-    if let Some(date) = inst.last_played.and_then(short_date_ms) {
-        meta.push_str(&format!(" · 最近 {date}"));
-    } else if let Some(mods) = mod_count {
-        meta.push_str(&format!(" · {mods} 个模组"));
-    }
+    let meta = if let Some(date) = inst.last_played.and_then(short_date_ms) {
+        format!(
+            "MC {} · {} · 最近游玩 {date}",
+            inst.version_id,
+            loader_label(inst.loader),
+        )
+    } else {
+        format!("MC {} · {}", inst.version_id, loader_label(inst.loader))
+    };
     let shown_meta = widgets::elide_string(ui, &meta, sub_font.clone(), text_budget);
 
     let painter = ui.painter();
     if row_fill != Color32::TRANSPARENT {
-        let cr = p.card_radius().nw.saturating_sub(1);
-        let row_r = CornerRadius {
-            nw: if is_first { cr } else { 0 },
-            ne: if is_first { cr } else { 0 },
-            sw: if is_last { cr } else { 0 },
-            se: if is_last { cr } else { 0 },
+        let cr = if unplayed_selected_hint {
+            p.compact_radius().nw
+        } else {
+            p.card_radius().nw.saturating_sub(1)
         };
-        let fill_rect = Rect::from_min_max(
-            pos2(row_rect.left() + 1.0, row_rect.top() + if is_first { 1.0 } else { 0.0 }),
-            pos2(row_rect.right() - 1.0, row_rect.bottom() - if is_last { 1.0 } else { 0.0 }),
-        );
+        let row_r = if unplayed_selected_hint {
+            CornerRadius::same(cr)
+        } else {
+            CornerRadius {
+                nw: if is_first { cr } else { 0 },
+                ne: if is_first { cr } else { 0 },
+                sw: if is_last { cr } else { 0 },
+                se: if is_last { cr } else { 0 },
+            }
+        };
+        let fill_rect = if unplayed_selected_hint {
+            row_rect
+        } else {
+            Rect::from_min_max(
+                pos2(row_rect.left() + 1.0, row_rect.top() + if is_first { 1.0 } else { 0.0 }),
+                pos2(row_rect.right() - 1.0, row_rect.bottom() - if is_last { 1.0 } else { 0.0 }),
+            )
+        };
         painter.rect_filled(fill_rect, row_r, row_fill);
     }
-    if is_selected {
+    if is_selected && !unplayed_selected_hint {
         let bar = Rect::from_min_max(
             pos2(row_rect.left() + 2.0, row_rect.top() + 11.0),
             pos2(row_rect.left() + 5.0, row_rect.bottom() - 11.0),
@@ -3625,26 +4657,31 @@ fn draw_recent_instance_row(
     }
 
     let custom_accent = theme::parse_hex_accent(&inst.accent);
-    icons::loader_emblem(painter, emb_rect, inst.loader, custom_accent, p);
+    paint_pixel_game_icon(painter, emb_rect, inst.loader, custom_accent, p, ppp);
 
-    let name_y = theme::snap_to_pixel(row_rect.center().y - 9.0, ppp);
-    let meta_y = theme::snap_to_pixel(row_rect.center().y + 9.0, ppp);
+    let name_y = theme::snap_to_pixel(row_rect.center().y - 8.5, ppp);
+    let meta_y = theme::snap_to_pixel(row_rect.center().y + 8.5, ppp);
     painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, p.text);
 
-    if is_selected {
+    if let Some(tag) = tag_text {
         let tag_x = text_left + shown_name_w + 6.0;
         let tag_r = Rect::from_min_size(
             pos2(tag_x, theme::snap_to_pixel(name_y - 8.5, ppp)),
-            vec2(32.0, 17.0),
+            vec2(tag_w, 17.0),
         );
         if tag_r.right() <= status_right - status_block_w {
-            painter.rect_filled(tag_r, p.compact_radius(), p.accent_soft);
+            let (tag_bg, tag_fg) = if unplayed_selected_hint {
+                (p.surface_alt, p.muted)
+            } else {
+                (p.accent_soft, p.accent_soft_text)
+            };
+            painter.rect_filled(tag_r, p.compact_radius(), tag_bg);
             painter.text(
                 tag_r.center(),
                 Align2::CENTER_CENTER,
-                "当前",
+                tag,
                 TextToken::Caption.font_id(ctx),
-                p.accent_soft_text,
+                tag_fg,
             );
         }
     }
@@ -3660,7 +4697,7 @@ fn draw_recent_instance_row(
         status_font,
         status_fg,
     );
-    painter.circle_filled(pos2(status_right - status_w - 6.0, cy), 2.8, status_dot);
+    painter.circle_filled(pos2(status_right - status_w - 6.0, cy), 2.6, status_dot);
 
     // 右侧编辑快捷图标按钮
     let edit_hov = edit_resp.hovered();
@@ -3685,7 +4722,7 @@ fn draw_recent_instance_row(
             StrokeKind::Outside,
         );
     }
-    icons::paint(painter, edit_rect.shrink(7.5), Icon::Edit, edit_fg);
+    icons::paint(painter, edit_rect.shrink(7.0), Icon::Edit, edit_fg);
 
     main_resp.widget_info(|| {
         WidgetInfo::labeled(Role::Button, true, format!("选择实例 {}", inst.name))
@@ -3702,7 +4739,7 @@ fn draw_recent_instance_row(
     edit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, edit_label.clone()));
     if edit_resp
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("编辑实例")
+        .on_hover_text("打开实例设置")
         .clicked()
     {
         out = Some(RecentInstanceAction::Edit(inst.clone()));
@@ -4657,7 +5694,10 @@ mod tests {
     use egui::{Pos2, RawInput, Rect, Shape, pos2, vec2};
     use startrail_core::config::{InstanceCreate, Store};
     use startrail_core::contracts::mock_service;
-    use startrail_core::model::{AppearanceSettings, OfflineProfile, TaskKind, ThemeMode};
+    use startrail_core::model::{
+        AppearanceSettings, OfflineProfile, TaskKind, ThemeMode, VersionManifestEntry,
+        VersionManifestLatest,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -4729,10 +5769,90 @@ mod tests {
             });
         }
         let recent = recent_home_instances(&list, Some("inst-0"), 3);
-        assert_eq!(recent.len(), 3, "首页最近实例不得复制完整实例网格");
-        assert_eq!(recent[0].id, "inst-0", "当前选中实例应置顶");
-        assert_eq!(recent[1].id, "inst-3", "其余按最近游玩时间降序");
-        assert_eq!(recent[2].id, "inst-1");
+        assert_eq!(recent.len(), 2, "最近游玩仅应包含真实游玩过的实例，不得将未游玩实例伪造为已游玩");
+        assert_eq!(recent[0].id, "inst-3", "按最近游玩时间降序");
+        assert_eq!(recent[1].id, "inst-1");
+
+        let unplayed: Vec<Instance> = list
+            .into_iter()
+            .map(|mut i| {
+                i.last_played = None;
+                i
+            })
+            .collect();
+        assert!(recent_home_instances(&unplayed, Some("inst-0"), 3).is_empty());
+    }
+
+    #[test]
+    fn manifest_news_visible_tasks_and_custom_text_helpers_are_truthful() {
+        // 1) 空版本清单必须诚实为空
+        let empty_news = manifest_news_highlights(&VersionManifest::default(), 3);
+        assert!(empty_news.is_empty());
+
+        // 2) 真实清单提取最新正式版、快照与近期版本，且绝不伪造日期
+        let manifest = VersionManifest {
+            latest: VersionManifestLatest {
+                release: "1.21.4".into(),
+                snapshot: "25w02a".into(),
+            },
+            versions: vec![
+                VersionManifestEntry {
+                    id: "1.21.4".into(),
+                    release_type: "release".into(),
+                    release_time: "2024-12-03T10:00:00+00:00".into(),
+                    ..Default::default()
+                },
+                VersionManifestEntry {
+                    id: "1.21.3".into(),
+                    release_type: "release".into(),
+                    release_time: "2024-10-23T12:00:00+00:00".into(),
+                    ..Default::default()
+                },
+                VersionManifestEntry {
+                    id: "24w45a".into(),
+                    release_type: "snapshot".into(),
+                    release_time: "2024-11-06T12:00:00+00:00".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let news = manifest_news_highlights(&manifest, 3);
+        assert!(!news.is_empty());
+        assert_eq!(news.latest_release.as_ref().unwrap().id, "1.21.4");
+        assert_eq!(
+            news.latest_release.as_ref().unwrap().release_date.as_deref(),
+            Some("2024-12-03")
+        );
+        assert_eq!(news.latest_snapshot.as_ref().unwrap().id, "25w02a");
+        assert_eq!(news.latest_snapshot.as_ref().unwrap().release_date, None);
+        assert_eq!(news.recent.len(), 2);
+        assert_eq!(news.recent[0].id, "1.21.3");
+        assert_eq!(news.recent[1].id, "24w45a");
+
+        // 3) 任务动态空闲（仅已完成/已取消）时返回空以自动隐藏；活动或异常任务按优先级展示
+        let idle_tasks = vec![
+            TaskInfo { id: "d".into(), status: TaskStatus::Done, updated_at: 10, ..Default::default() },
+            TaskInfo { id: "c".into(), status: TaskStatus::Cancelled, updated_at: 20, ..Default::default() },
+        ];
+        assert!(visible_home_tasks(&idle_tasks, 3).is_empty());
+        let active_tasks = vec![
+            TaskInfo { id: "e".into(), status: TaskStatus::Error, updated_at: 30, ..Default::default() },
+            TaskInfo { id: "q".into(), status: TaskStatus::Queued, updated_at: 20, ..Default::default() },
+            TaskInfo { id: "r".into(), status: TaskStatus::Running, updated_at: 10, ..Default::default() },
+            TaskInfo { id: "d".into(), status: TaskStatus::Done, updated_at: 99, ..Default::default() },
+        ];
+        let shown = visible_home_tasks(&active_tasks, 3);
+        assert_eq!(shown.len(), 3);
+        assert_eq!(shown[0].id, "r");
+        assert_eq!(shown[1].id, "q");
+        assert_eq!(shown[2].id, "e");
+
+        // 4) 纯文本自定义内容：过滤控制字符（保留换行与制表）并截断至 2000 字符
+        let raw = format!("hello\x07\nworld\t{}", "星".repeat(2100));
+        let cleaned = sanitize_home_custom_text(&raw);
+        assert!(!cleaned.contains('\x07'));
+        assert!(cleaned.starts_with("hello\nworld\t"));
+        assert_eq!(cleaned.chars().count(), HOME_CUSTOM_TEXT_MAX_CHARS);
     }
 
     #[test]
@@ -5012,7 +6132,7 @@ mod tests {
         let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store.clone())));
         app.settings.appearance.motion = MotionPreference::Reduced;
 
-        // 1) 空态：左侧创建/导入/官方版本 + 右侧主页页眉、自定义入口、快捷入口与静谧空态
+        // 1) 空态：左侧 3D 像素预览/创建/导入/官方版本 + 右侧问候页眉、最近游玩、游戏资讯、本地公告；空闲隐藏任务动态，无重复快捷入口
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             app.settings.theme = mode;
             app.sync_visuals(&ctx);
@@ -5041,17 +6161,25 @@ mod tests {
                 assert!(texts.iter().any(|t| t == "创建第一个实例"), "空态缺少主 CTA: {texts:?}");
                 assert!(texts.iter().any(|t| t == "导入整合包"), "空态缺少导入入口: {texts:?}");
                 assert!(texts.iter().any(|t| t == "官方版本"), "空态缺少官方版本入口: {texts:?}");
+                assert!(texts.iter().any(|t| t == "默认像素预览"), "左侧缺少默认皮肤预览提示: {texts:?}");
                 assert!(texts.iter().any(|t| t == "自定义主页"), "右侧缺少自定义入口: {texts:?}");
-                assert!(texts.iter().any(|t| t == "快捷入口"), "右侧缺少快捷入口: {texts:?}");
-                assert!(texts.iter().any(|t| t == "最近实例"), "右侧缺少最近实例: {texts:?}");
-                assert!(texts.iter().any(|t| t == "任务动态"), "右侧缺少任务动态: {texts:?}");
-                assert!(texts.iter().any(|t| t.contains("当前无进行中的后台任务")), "缺少静谧任务空态: {texts:?}");
+                assert!(texts.iter().any(|t| t == "最近游玩"), "右侧缺少最近游玩模块: {texts:?}");
+                assert!(texts.iter().any(|t| t == "游戏资讯"), "右侧缺少游戏资讯模块: {texts:?}");
+                assert!(texts.iter().any(|t| t == "暂无官方版本数据" || t == "正在同步官方版本清单…"), "无清单时应诚实显示空态或同步中: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "最新正式版"), "无真实数据时不能杜撰版本资讯");
+                if size[0] >= 1000.0 {
+                    assert!(texts.iter().any(|t| t == "启动器公告"), "宽窗缺少启动器公告模块: {texts:?}");
+                    assert!(texts.iter().any(|t| t == "本地内置"), "公告应标注本地内置: {texts:?}");
+                }
+                assert!(!texts.iter().any(|t| t == "快捷入口"), "R11 不得展示重复快捷入口: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "任务动态"), "空闲时必须隐藏任务动态: {texts:?}");
+                assert!(!texts.iter().any(|t| t.contains("个本地实例")), "页眉不得保留后台统计计数: {texts:?}");
                 assert!(!texts.iter().any(|t| t.starts_with("我的实例")), "首页不得渲染完整实例卡片网格");
             }
         }
 
-        // 2) 有实例 + 离线档案 + 后台任务：检验左侧规格/账号/CTA 与右侧摘要及无水平溢出
-        let alpha = store
+        // 2) 有实例（1 游玩过 + 1 未游玩）+ 离线档案 + 官方清单 + 后台活动任务：检验左/右视觉重塑与零横向溢出
+        let mut alpha = store
             .create_instance(InstanceCreate {
                 name: "星谷生存 1.21.4".into(),
                 version_id: "1.21.4".into(),
@@ -5059,6 +6187,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        alpha.last_played = Some(1_735_000_000_000);
         let beta = store
             .create_instance(InstanceCreate {
                 name: "红石工坊 1.20.1".into(),
@@ -5069,6 +6198,26 @@ mod tests {
             .unwrap();
         app.instances = vec![alpha.clone(), beta];
         app.selected_instance = Some(alpha.id.clone());
+        app.manifest = VersionManifest {
+            latest: VersionManifestLatest {
+                release: "1.21.4".into(),
+                snapshot: "24w45a".into(),
+            },
+            versions: vec![
+                VersionManifestEntry {
+                    id: "1.21.4".into(),
+                    release_type: "release".into(),
+                    release_time: "2024-12-03T10:00:00+00:00".into(),
+                    ..Default::default()
+                },
+                VersionManifestEntry {
+                    id: "1.21.3".into(),
+                    release_type: "release".into(),
+                    release_time: "2024-10-23T12:00:00+00:00".into(),
+                    ..Default::default()
+                },
+            ],
+        };
         app.account.mode = AccountMode::Offline;
         app.account.active_offline = Some(OfflineProfile {
             id: "off-1".into(),
@@ -5122,28 +6271,14 @@ mod tests {
                 assert!(texts.iter().any(|t| t.contains("仅单人/离线服")), "左侧缺少离线限制提示: {texts:?}");
                 assert!(!texts.iter().any(|t| t.contains("正版已登录")), "离线模式不得显示正版已登录");
                 assert!(texts.iter().any(|t| t.contains("星谷生存")), "缺少当前选中实例: {texts:?}");
+                assert!(texts.iter().any(|t| t == "实例设置"), "左侧缺少实例设置入口: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "分配内存" || t == "游戏目录"), "左侧不得常驻技术参数表: {texts:?}");
                 assert!(texts.iter().any(|t| t == "安装游戏与加载器"), "左侧缺少主 CTA: {texts:?}");
-                assert!(texts.iter().any(|t| t == "任务动态"), "缺少任务区标题: {texts:?}");
+                assert!(texts.iter().any(|t| t == "任务动态"), "存在运行任务时应显示任务动态: {texts:?}");
+                assert!(texts.iter().any(|t| t.contains("Fabric 1.21.4")), "任务动态缺少真实活动任务: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "快捷入口"), "首页不得出现重复快捷入口: {texts:?}");
                 if size[0] >= 1000.0 {
-                    assert!(texts.iter().any(|t| t.contains("Fabric 1.21.4")), "宽窗缺少真实任务动态: {texts:?}");
-                } else {
-                    // 紧凑窗口的右侧任务行可滚动进入视口；实际滚轮输入验证，不要求所有内容挤在首屏。
-                    let mut revealed = false;
-                    for _ in 0..8 {
-                        let mut scrolled = ctx.run_ui(RawInput {
-                            screen_rect: Some(screen),
-                            events: vec![egui::Event::PointerMoved(pos2(screen.right()-60.0, screen.center().y)), egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0,-160.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default(),
-                            }], ..Default::default()
-                        }, |ui| {
-                            let mut stage = ui.new_child(egui::UiBuilder::new().max_rect(screen).layout(Layout::top_down(Align::LEFT)));
-                            app.draw_home(&ctx, &mut stage);
-                        });
-                        scrolled.textures_delta.clear();
-                        revealed |= scrolled.shapes.iter().any(|cs| matches!(&cs.shape, Shape::Text(t) if t.galley.job.text.contains("Fabric 1.21.4") && cs.shape.visual_bounding_rect().intersects(cs.clip_rect)));
-                        if revealed { break; }
-                    }
-                    assert!(revealed, "窄窗右侧滚轮应露出真实任务标题");
+                    assert!(texts.iter().any(|t| t.contains("24w45a")), "宽窗游戏资讯应展示官方快照: {texts:?}");
                 }
                 for cs in &out.shapes {
                     let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
@@ -5157,7 +6292,7 @@ mod tests {
             }
         }
 
-        // 3) 交互验证：点击左侧账号卡打开账号中心，点击左侧实例选择器展开全部实例列表
+        // 3) 交互验证：点击左侧账号身份打开账号中心、点击实例设置打开编辑器、点击实例选择器展开列表
         app.settings.theme = ThemeMode::Light;
         app.sync_visuals(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 712.0));
@@ -5185,7 +6320,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("应定位到左侧账号卡文本命中区域");
+            .expect("应定位到左侧账号身份文本命中区域");
         let sel_pos = warm
             .shapes
             .iter()
@@ -5197,6 +6332,17 @@ mod tests {
                 _ => None,
             })
             .expect("应定位到左侧实例选择器文本命中区域");
+        let edit_pos = warm
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Text(t) if t.galley.job.text == "实例设置" => {
+                    let r = cs.shape.visual_bounding_rect();
+                    (r.center().x < split.left_width).then_some(r.center())
+                }
+                _ => None,
+            })
+            .expect("应定位到左侧实例设置按钮命中区域");
 
         let click_at = |app: &mut StarTrailApp, pos: Pos2| {
             let mut out = ctx.run_ui(
@@ -5237,8 +6383,13 @@ mod tests {
 
         assert!(!app.dialogs.account_center);
         click_at(&mut app, acct_pos);
-        assert!(app.dialogs.account_center, "点击左侧账号卡应打开账号中心弹窗");
+        assert!(app.dialogs.account_center, "点击左侧账号身份应打开账号中心弹窗");
         app.dialogs.account_center = false;
+
+        assert!(app.dialogs.instance_editor.is_none());
+        click_at(&mut app, edit_pos);
+        assert!(app.dialogs.instance_editor.is_some(), "点击左侧实例设置应打开实例编辑器");
+        app.dialogs.instance_editor = None;
 
         click_at(&mut app, sel_pos);
         let mut out_pop = ctx.run_ui(
@@ -5311,20 +6462,30 @@ mod tests {
                 .collect()
         };
 
+        // 0) 即使旧配置反序列化为 shortcuts: true，R11 仍绝不展示重复快捷入口
+        app.settings.home_sections.shortcuts = true;
+        let legacy_texts = render_texts(&mut app);
+        assert!(!legacy_texts.iter().any(|t| t == "快捷入口"), "旧配置 shortcuts=true 也不得展示重复快捷入口");
+
         // 1) 应用部分隐藏配置并持久化
         let custom = HomeSections {
             shortcuts: false,
             recent_instances: true,
             tasks: false,
+            game_news: false,
+            announcements: true,
+            custom_content: true,
         };
         app.save_home_sections(&ctx, custom);
         drain_worker(&mut app);
         assert_eq!(app.settings.home_sections, custom);
         assert_eq!(Store::open(&root).unwrap().settings().home_sections, custom);
         let texts = render_texts(&mut app);
-        assert!(!texts.iter().any(|t| t == "快捷入口"), "隐藏快捷入口后不应绘制");
-        assert!(texts.iter().any(|t| t == "最近实例"), "保留最近实例应继续展示");
-        assert!(!texts.iter().any(|t| t == "任务动态"), "隐藏任务动态后不应绘制");
+        assert!(!texts.iter().any(|t| t == "快捷入口"));
+        assert!(texts.iter().any(|t| t == "最近游玩"), "保留最近游玩应继续展示");
+        assert!(!texts.iter().any(|t| t == "游戏资讯"), "隐藏游戏资讯后不应绘制");
+        assert!(texts.iter().any(|t| t == "启动器公告"), "保留启动器公告应继续展示");
+        assert!(texts.iter().any(|t| t == "自定义内容"), "开启自定义内容后应展示");
         assert!(texts.iter().any(|t| t == "自定义主页"), "自定义入口必须始终保留");
 
         // 2) 全部隐藏时展示静谧空态，并保留自定义与恢复默认入口
@@ -5332,6 +6493,9 @@ mod tests {
             shortcuts: false,
             recent_instances: false,
             tasks: false,
+            game_news: false,
+            announcements: false,
+            custom_content: false,
         };
         app.save_home_sections(&ctx, all_hidden);
         drain_worker(&mut app);
@@ -5360,9 +6524,89 @@ mod tests {
         assert_eq!(Store::open(&root).unwrap().settings().home_sections, HomeSections::default());
         assert!(!app.home.customize_open, "保存成功后应收起自定义弹层");
         let restored = render_texts(&mut app);
-        assert!(restored.iter().any(|t| t == "快捷入口"));
-        assert!(restored.iter().any(|t| t == "最近实例"));
-        assert!(restored.iter().any(|t| t == "任务动态"));
+        assert!(!restored.iter().any(|t| t == "快捷入口"));
+        assert!(restored.iter().any(|t| t == "最近游玩"));
+        assert!(restored.iter().any(|t| t == "游戏资讯"));
+        assert!(restored.iter().any(|t| t == "启动器公告"));
+        assert!(!restored.iter().any(|t| t == "任务动态"), "空闲时默认不展示任务动态");
+
+        app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn home_custom_text_persists_with_explicit_save_clear_and_busy_guard() {
+        let root = std::env::temp_dir().join(format!("startrail-home-custom-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        store
+            .update_settings(SettingsPatch {
+                download_concurrency: Some(6),
+                home_sections: Some(HomeSections {
+                    custom_content: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctx = egui::Context::default();
+        theme::install_system_font(&ctx);
+        theme::apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
+        let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
+        app.settings.appearance.motion = MotionPreference::Reduced;
+
+        let drain_worker = |app: &mut StarTrailApp| {
+            for _ in 0..300 {
+                app.tick(&ctx);
+                if !app.worker.busy.values().any(|_| true) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!app.worker.busy.values().any(|_| true), "worker drain timeout");
+        };
+        drain_worker(&mut app);
+        assert!(app.settings.home_sections.custom_content);
+
+        // 1) 显式保存纯文本并通过 Store 持久化，同时保留其他配置
+        let note = "周六联机服务器：mc.local\n待办：升级 Fabric 加载器".to_owned();
+        app.home.custom_text_editing = true;
+        app.home.custom_text_draft = Some(note.clone());
+        app.save_home_custom_text(&ctx, note.clone());
+        drain_worker(&mut app);
+        assert_eq!(app.settings.home_custom_text, note);
+        assert!(!app.home.custom_text_editing);
+        assert!(app
+            .home
+            .custom_text_feedback
+            .as_ref()
+            .is_some_and(|(lvl, msg)| *lvl == BannerLevel::Ok && msg.contains("已保存")));
+        let reopened = Store::open(&root).unwrap().settings();
+        assert_eq!(reopened.home_custom_text, note);
+        assert_eq!(reopened.download_concurrency, 6, "保存自定义文本不得覆盖其他设置");
+        assert!(reopened.home_sections.custom_content);
+
+        // 2) SettingsSave 忙态时拒绝覆盖并显示可见反馈
+        app.worker.busy.insert(RequestKind::SettingsSave, 8888);
+        app.save_home_custom_text(&ctx, "忙态写入尝试".into());
+        assert_eq!(app.settings.home_custom_text, note);
+        assert!(app
+            .home
+            .custom_text_feedback
+            .as_ref()
+            .is_some_and(|(lvl, msg)| *lvl == BannerLevel::Warn && msg.contains("保存中")));
+        app.worker.busy.remove(&RequestKind::SettingsSave);
+
+        // 3) 清空文本同样通过真实 Store patch 持久化并反馈
+        app.save_home_custom_text(&ctx, String::new());
+        drain_worker(&mut app);
+        assert!(app.settings.home_custom_text.is_empty());
+        assert!(Store::open(&root).unwrap().settings().home_custom_text.is_empty());
+        assert!(app
+            .home
+            .custom_text_feedback
+            .as_ref()
+            .is_some_and(|(lvl, msg)| *lvl == BannerLevel::Ok && msg.contains("已清空")));
 
         app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
         std::fs::remove_dir_all(&root).unwrap();

@@ -79,6 +79,7 @@ fn parse_cases() -> Result<Vec<Case>, String> {
                     let page = if page.eq_ignore_ascii_case("all") { "all" } else { page.as_str() };
                     let pages: &[&'static str] = match page {
                         "Home" | "home" => &["Home"],
+                        "HomePlayer" | "homeplayer" => &["HomePlayer"],
                         "Instances" | "instances" => &["Instances"],
                         "Account" | "account" => &["Account"],
                         "Download" | "download" => &["Download"],
@@ -180,14 +181,16 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     appearance.motion = MotionPreference::Reduced;
     store.update_settings(SettingsPatch { theme: Some(case.theme), appearance: Some(appearance), ..Default::default() })
         .map_err(|e| format!("update_settings: {e}"))?;
-    if case.page == "Account" {
+    if case.page == "Account" || case.page == "HomePlayer" {
         store.create_offline_profile("StarTrailDev").map_err(|e| e.to_string())?;
-        store.create_offline_profile("TestPlayer").map_err(|e| e.to_string())?;
-        store.create_offline_profile("VoxelLab").map_err(|e| e.to_string())?;
+        if case.page == "Account" {
+            store.create_offline_profile("TestPlayer").map_err(|e| e.to_string())?;
+            store.create_offline_profile("VoxelLab").map_err(|e| e.to_string())?;
+        }
     }
     let fixtures = instance_fixtures(case.long_names);
-    for &(name, version_id, loader, memory_mb, notes) in fixtures.iter().take(case.instances) {
-        store.create_instance(InstanceCreate {
+    for (idx, &(name, version_id, loader, memory_mb, notes)) in fixtures.iter().take(case.instances).enumerate() {
+        let inst = store.create_instance(InstanceCreate {
             name: name.to_string(),
             version_id: version_id.to_string(),
             loader,
@@ -195,13 +198,17 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
             notes: notes.map(str::to_string),
             ..Default::default()
         }).map_err(|e| format!("create_instance({name}): {e}"))?;
+        // 离屏预览夹具：示例离线玩家的历史只在临时测试目录中，绝不修改用户真实实例。
+        if case.page == "HomePlayer" && idx < 3 {
+            store.record_instance_launch(&inst.id, startrail_core::tasks::now_millis().saturating_sub((idx as u64 + 1) * 86_400_000)).map_err(|e| e.to_string())?;
+        }
     }
 
     let ctx = egui::Context::default();
     let service = build_service(store);
     let mut app = ui::StarTrailApp::from_ctx(&ctx, service);
     app.page = match case.page {
-        "Home" | "Account" => ui::Page::Home,
+        "Home" | "Account" | "HomePlayer" => ui::Page::Home,
         "Instances" => ui::Page::Instances,
         "Download" => ui::Page::Download,
         "Versions" => ui::Page::Versions,
@@ -237,7 +244,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
         let mut output = ctx.run_ui(raw, |ui| app.draw(ui));
         apply_texture_delta(&mut output.textures_delta, &mut textures)?;
 
-        if app.instances.len() == case.instances && (case.page != "Account" || app.account.mode == startrail_core::model::AccountMode::Offline) {
+        if app.instances.len() == case.instances && (!matches!(case.page, "Account" | "HomePlayer") || app.account.mode == startrail_core::model::AccountMode::Offline) {
             ready_frames += 1;
         } else {
             ready_frames = 0;

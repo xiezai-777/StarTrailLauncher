@@ -12,6 +12,7 @@ mod icons;
 mod logs;
 mod platform;
 pub(crate) mod settings;
+mod skin_preview;
 mod theme;
 mod versions;
 mod widgets;
@@ -525,6 +526,7 @@ impl StarTrailApp {
                                 None => "已启动游戏".into(),
                             });
                             self.refresh_poll(ctx);
+                            self.refresh_instances(ctx); // 刷新真实最近游玩记录
                         } else {
                             self.notify_err(res.reason.unwrap_or_else(|| "启动失败，请查看日志".into()));
                         }
@@ -1063,9 +1065,8 @@ impl StarTrailApp {
         let active_procs = self.active_running_count();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ppp = ctx.pixels_per_point();
+        let top_colors = TopBarColors::from_palette(p);
         let mut control_rects = Vec::with_capacity(12);
-
-        let nav_accent = p.accent;
 
         let resp = egui::Panel::top("top_nav")
             .resizable(false)
@@ -1080,77 +1081,111 @@ impl StarTrailApp {
                 let bar_rect = ui.max_rect();
                 ui.allocate_rect(bar_rect, egui::Sense::hover());
 
-                // 1) 顶栏底板：统一原生主题表面 + 底部 1px 细分割线，清爽通透、不叠加黑玻璃。
+                // 1) 顶栏底板：主题联动饱和纯色表面（无渐变/玻璃装饰），保持整条顶栏克制连贯。
                 ui.painter()
-                    .rect_filled(bar_rect, egui::CornerRadius::ZERO, p.surface);
-                let y = theme::snap_stroke_center(bar_rect.bottom() - 0.5, ppp);
-                ui.painter().line_segment(
-                    [egui::pos2(bar_rect.left(), y), egui::pos2(bar_rect.right(), y)],
-                    egui::Stroke::new(1.0, p.border_subtle),
-                );
+                    .rect_filled(bar_rect, egui::CornerRadius::ZERO, top_colors.bg);
 
                 let left_pad = if bar_rect.width() < 860.0 { 12.0 } else { 16.0 };
-                let right_pad = 8.0_f32;
                 let inner_left = bar_rect.left() + left_pad;
-                let inner_right = bar_rect.right() - right_pad;
-                let inner_w = (inner_right - inner_left).max(0.0);
+                let inner_w = (bar_rect.width() - left_pad).max(0.0);
                 let cy = theme::snap_to_pixel(bar_rect.center().y, ppp);
+                let tab_r = if p.radius <= 0.5 {
+                    egui::CornerRadius::ZERO
+                } else {
+                    egui::CornerRadius::same((p.radius - 3.0).clamp(4.0, 6.0).round() as u8)
+                };
 
-                // 2) 预测量右侧工具区与窗口控制按钮，确保任意宽度/DPI 均零重叠。
-                let compact_right = inner_w < 860.0;
-                let win_btn_w = if compact_right { 28.0 } else { 32.0 };
-                let win_btn_h = 28.0_f32;
-                let win_gap = 4.0_f32;
-                let win_controls_w = win_btn_w * 3.0 + win_gap * 2.0;
+                // 2) 预测量右侧原生 Windows 窗口控制与轻量工具区（无装饰底框，纯白图标与安静白字）。
+                let compact_right = bar_rect.width() < 900.0;
+                let win_btn_w = if compact_right { 38.0 } else { 46.0 };
+                let win_controls_w = win_btn_w * 3.0;
+                let win_start_x = (bar_rect.right() - win_controls_w).max(inner_left);
+
                 let sep_pad = if compact_right { 6.0 } else { 8.0 };
                 let sep_total_w = sep_pad * 2.0 + 1.0;
 
-                let account_icon_only = inner_w < 680.0;
+                let account_icon_only = bar_rect.width() < 700.0;
                 let account_raw = account_pill_label(&self.account);
-                let pill_font = egui::TextStyle::Button.resolve(ui.style());
-                let account_text_w = ui
-                    .fonts_mut(|f| {
-                        f.layout_no_wrap(account_raw.clone(), pill_font, egui::Color32::WHITE)
+                let util_font = TextToken::Aux.font_id(ctx);
+                let max_acct_text_w = if compact_right { 84.0 } else { 112.0 };
+                let account_shown = if account_icon_only {
+                    String::new()
+                } else {
+                    account_center::elide_string(ui, &account_raw, &util_font, max_acct_text_w)
+                };
+                let account_text_w = if account_icon_only {
+                    0.0
+                } else {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap(account_shown.clone(), util_font.clone(), top_colors.fg_quiet)
                             .size()
                             .x
+                            .ceil()
                     })
-                    .min(96.0);
-                let account_w = if account_icon_only {
-                    28.0
-                } else {
-                    (36.0 + account_text_w).ceil() + 2.0
                 };
-                let theme_btn_w = 28.0_f32;
-                let util_gap = 6.0_f32;
+                let util_h = 30.0_f32;
+                let util_top = theme::snap_to_pixel(cy - util_h * 0.5, ppp);
+                let account_w = if account_icon_only {
+                    30.0
+                } else {
+                    (8.0 + 14.0 + 6.0 + account_text_w + 8.0).ceil()
+                };
+                let theme_btn_w = 30.0_f32;
+                let util_gap = 4.0_f32;
                 let right_cluster_w = theme_btn_w + util_gap + account_w + sep_total_w + win_controls_w;
-                let right_cluster_left = (inner_right - right_cluster_w).max(inner_left);
+                let right_cluster_left = (bar_rect.right() - right_cluster_w).max(inner_left);
 
-                // 3) 预测量品牌与 6 个导航标签宽度，按实测宽度自适应档位并保留拖拽空隙。
-                let brand_font = TextToken::BodyStrong.font_id(ctx);
+                // 3) 预测量原创品牌字标与 6 个导航标签宽度，按实测宽度自适应档位并保留拖拽空隙。
+                let brand_cn_font =
+                    egui::FontId::new(15.5, TextToken::SectionTitle.font_id(ctx).family);
+                let brand_en_font =
+                    egui::FontId::new(13.0, TextToken::Button.font_id(ctx).family);
                 let nav_font = TextToken::Button.font_id(ctx);
                 let badge_font = TextToken::Badge.font_id(ctx);
-                let brand_badge_s = 28.0_f32;
-                let (brand_full_tw, brand_short_tw) = ui.fonts_mut(|f| {
-                    let full = f
-                        .layout_no_wrap("星轨 StarTrail".to_owned(), brand_font.clone(), egui::Color32::WHITE)
-                        .size()
-                        .x;
+                let brand_icon_s = 24.0_f32;
+
+                let mut brand_full_job = egui::text::LayoutJob::default();
+                brand_full_job.append(
+                    "星轨",
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: brand_cn_font.clone(),
+                        color: top_colors.fg_primary,
+                        valign: egui::Align::BOTTOM,
+                        ..egui::text::TextFormat::default()
+                    },
+                );
+                brand_full_job.append(
+                    " StarTrail",
+                    2.0,
+                    egui::text::TextFormat {
+                        font_id: brand_en_font,
+                        extra_letter_spacing: 0.35,
+                        color: top_colors.fg_brand_latin,
+                        valign: egui::Align::BOTTOM,
+                        ..egui::text::TextFormat::default()
+                    },
+                );
+                let (brand_full_galley, brand_short_tw) = ui.fonts_mut(|f| {
+                    let full = f.layout_job(brand_full_job);
                     let short = f
-                        .layout_no_wrap("星轨".to_owned(), brand_font.clone(), egui::Color32::WHITE)
+                        .layout_no_wrap("星轨".to_owned(), brand_cn_font.clone(), top_colors.fg_primary)
                         .size()
-                        .x;
-                    (full.ceil(), short.ceil())
+                        .x
+                        .ceil();
+                    (full, short)
                 });
-                let brand_full_w = brand_badge_s + 8.0 + brand_full_tw;
-                let brand_short_w = brand_badge_s + 6.0 + brand_short_tw;
-                let brand_icon_w = brand_badge_s;
+                let brand_full_tw = brand_full_galley.size().x.ceil();
+                let brand_full_w = brand_icon_s + 8.0 + brand_full_tw;
+                let brand_short_w = brand_icon_s + 7.0 + brand_short_tw;
+                let brand_icon_w = brand_icon_s;
 
                 let mut label_widths = [0.0_f32; 6];
                 let mut badge_widths = [0.0_f32; 6];
                 ui.fonts_mut(|f| {
                     for (idx, page) in Page::ALL.iter().enumerate() {
                         label_widths[idx] = f
-                            .layout_no_wrap(page.label().to_owned(), nav_font.clone(), egui::Color32::WHITE)
+                            .layout_no_wrap(page.label().to_owned(), nav_font.clone(), top_colors.fg_primary)
                             .size()
                             .x
                             .ceil();
@@ -1161,7 +1196,7 @@ impl StarTrailApp {
                         };
                         if let Some(n) = count {
                             let cw = f
-                                .layout_no_wrap(n.to_string(), badge_font.clone(), egui::Color32::WHITE)
+                                .layout_no_wrap(n.to_string(), badge_font.clone(), top_colors.fg_primary)
                                 .size()
                                 .x
                                 .ceil();
@@ -1170,7 +1205,8 @@ impl StarTrailApp {
                     }
                 });
 
-                let nav_gap = 4.0_f32;
+                let nav_gap_normal = 4.0_f32;
+                let nav_gap_tight = 2.0_f32;
                 let full_tabs_w: f32 = (0..6)
                     .map(|i| {
                         let badge_extra = if badge_widths[i] > 0.0 {
@@ -1181,13 +1217,23 @@ impl StarTrailApp {
                         (20.0 + 14.0 + 6.0 + label_widths[i] + badge_extra).ceil()
                     })
                     .sum::<f32>()
-                    + nav_gap * 5.0;
+                    + nav_gap_normal * 5.0;
                 let label_tabs_w: f32 = (0..6)
                     .map(|i| (16.0 + label_widths[i]).ceil())
                     .sum::<f32>()
-                    + nav_gap * 5.0;
+                    + nav_gap_normal * 5.0;
+                let tight_label_tabs_w: f32 = (0..6)
+                    .map(|i| (12.0 + label_widths[i]).ceil())
+                    .sum::<f32>()
+                    + nav_gap_tight * 5.0;
 
-                let min_drag_gap = if inner_w < 700.0 { 12.0 } else { 24.0 };
+                let min_drag_gap = if inner_w < 700.0 {
+                    12.0
+                } else if inner_w < 860.0 {
+                    16.0
+                } else {
+                    24.0
+                };
                 let left_budget = (right_cluster_left - inner_left - min_drag_gap).max(0.0);
 
                 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1200,70 +1246,75 @@ impl StarTrailApp {
                 enum NavMode {
                     IconAndLabel,
                     LabelOnly,
+                    CompactLabelOnly,
                     IconOnly,
                 }
 
-                let (brand_mode, brand_gap, nav_mode) =
-                    if brand_full_w + 16.0 + full_tabs_w <= left_budget {
-                        (BrandMode::Full, 16.0, NavMode::IconAndLabel)
-                    } else if brand_short_w + 12.0 + full_tabs_w <= left_budget {
-                        (BrandMode::Short, 12.0, NavMode::IconAndLabel)
-                    } else if brand_short_w + 10.0 + label_tabs_w <= left_budget {
-                        (BrandMode::Short, 10.0, NavMode::LabelOnly)
-                    } else if brand_icon_w + 8.0 + label_tabs_w <= left_budget {
-                        (BrandMode::IconOnly, 8.0, NavMode::LabelOnly)
+                let (brand_mode, brand_gap, nav_mode, nav_gap) =
+                    if brand_full_w + 24.0 + full_tabs_w <= left_budget {
+                        (BrandMode::Full, 24.0, NavMode::IconAndLabel, nav_gap_normal)
+                    } else if brand_short_w + 16.0 + full_tabs_w <= left_budget {
+                        (BrandMode::Short, 16.0, NavMode::IconAndLabel, nav_gap_normal)
+                    } else if brand_short_w + 14.0 + label_tabs_w <= left_budget {
+                        (BrandMode::Short, 14.0, NavMode::LabelOnly, nav_gap_normal)
+                    } else if brand_short_w + 10.0 + tight_label_tabs_w <= left_budget {
+                        (BrandMode::Short, 10.0, NavMode::CompactLabelOnly, nav_gap_tight)
+                    } else if brand_icon_w + 8.0 + tight_label_tabs_w <= left_budget {
+                        (BrandMode::IconOnly, 8.0, NavMode::CompactLabelOnly, nav_gap_tight)
                     } else {
-                        (BrandMode::IconOnly, 8.0, NavMode::IconOnly)
+                        (BrandMode::IconOnly, 8.0, NavMode::IconOnly, nav_gap_tight)
                     };
 
-                // 4) 左侧原创「星轨 StarTrail」品牌徽标（保留为拖拽区域的一部分，无冗余聚焦停靠）。
-                let badge_rect = egui::Rect::from_min_size(
-                    egui::pos2(inner_left, theme::snap_to_pixel(cy - brand_badge_s * 0.5, ppp)),
-                    egui::vec2(brand_badge_s, brand_badge_s),
+                // 4) 左侧原创「星轨 StarTrail」品牌徽标（无外框，直接以纯白矢量星轨与双语字标呈现，保留为拖拽区）。
+                let brand_icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(inner_left, theme::snap_to_pixel(cy - brand_icon_s * 0.5, ppp)),
+                    egui::vec2(brand_icon_s, brand_icon_s),
                 );
-                let badge_r = egui::CornerRadius::same(8);
-                ui.painter().rect_filled(badge_rect, badge_r, p.brand_bg);
-                icons::paint(ui.painter(), badge_rect.shrink(5.0), icons::Icon::Brand, p.brand_fg);
+                icons::paint_styled(
+                    ui.painter(),
+                    brand_icon_rect,
+                    icons::Icon::Brand,
+                    top_colors.fg_primary,
+                    icons::IconStyle::Filled,
+                );
 
                 let brand_right = match brand_mode {
                     BrandMode::Full => {
-                        let tx = badge_rect.right() + 8.0;
-                        ui.painter().text(
-                            egui::pos2(tx, cy),
-                            egui::Align2::LEFT_CENTER,
-                            "星轨 StarTrail",
-                            brand_font,
-                            p.text,
+                        let tx = theme::snap_to_pixel(brand_icon_rect.right() + 8.0, ppp);
+                        let ty = theme::snap_to_pixel(cy - brand_full_galley.size().y * 0.5, ppp);
+                        ui.painter().galley(
+                            egui::pos2(tx, ty),
+                            brand_full_galley,
+                            top_colors.fg_primary,
                         );
                         tx + brand_full_tw
                     }
                     BrandMode::Short => {
-                        let tx = badge_rect.right() + 6.0;
+                        let tx = theme::snap_to_pixel(brand_icon_rect.right() + 7.0, ppp);
                         ui.painter().text(
                             egui::pos2(tx, cy),
                             egui::Align2::LEFT_CENTER,
                             "星轨",
-                            brand_font,
-                            p.text,
+                            brand_cn_font,
+                            top_colors.fg_primary,
                         );
                         tx + brand_short_tw
                     }
                     BrandMode::IconOnly => {
                         let _ = ui
-                            .interact(badge_rect, ui.id().with("brand_tip"), egui::Sense::hover())
+                            .interact(brand_icon_rect, ui.id().with("brand_tip"), egui::Sense::hover())
                             .on_hover_text(format!(
                                 "星轨 StarTrail v{}",
                                 startrail_core::constants::LAUNCHER_VERSION
                             ));
-                        badge_rect.right()
+                        brand_icon_rect.right()
                     }
                 };
 
-                // 5) 顶部水平 6 页导航标签（支持悬停/按下/激活/聚焦态与 180ms 动效，遵循减少动效）。
-                let mut cursor_x = brand_right + brand_gap;
+                // 5) 顶部水平 6 页导航标签：静息无底框/边框，选中仅用单一浅色半透填充，纯白图标与标签。
+                let mut cursor_x = theme::snap_to_pixel(brand_right + brand_gap, ppp);
                 let tab_h = 32.0_f32;
                 let tab_top = theme::snap_to_pixel(cy - tab_h * 0.5, ppp);
-                let tab_r = egui::CornerRadius::same((p.radius - 2.0).clamp(4.0, 8.0) as u8);
                 let nav_avail = (right_cluster_left - cursor_x - min_drag_gap).max(0.0);
                 let icon_only_tab_w = if nav_mode == NavMode::IconOnly {
                     ((nav_avail - nav_gap * 5.0) / 6.0).clamp(22.0, 32.0)
@@ -1282,6 +1333,7 @@ impl StarTrailApp {
                             (20.0 + 14.0 + 6.0 + label_widths[idx] + badge_extra).ceil()
                         }
                         NavMode::LabelOnly => (16.0 + label_widths[idx]).ceil(),
+                        NavMode::CompactLabelOnly => (12.0 + label_widths[idx]).ceil(),
                         NavMode::IconOnly => icon_only_tab_w,
                     };
                     let rect = egui::Rect::from_min_size(
@@ -1310,48 +1362,45 @@ impl StarTrailApp {
 
                     let fill = if pressed {
                         if active {
-                            p.accent_soft_pressed()
+                            top_colors.tab_selected_pressed
                         } else {
-                            p.control_pressed()
+                            top_colors.tab_pressed
                         }
                     } else if active_t > 0.01 {
-                        let active_fill = lerp_rgba(p.accent_soft, p.accent_soft_hover(), hover_t);
-                        let idle_fill = lerp_rgba(egui::Color32::TRANSPARENT, p.control_hover(), hover_t);
+                        let active_fill = lerp_rgba(
+                            top_colors.tab_selected,
+                            top_colors.tab_selected_hover,
+                            hover_t,
+                        );
+                        let idle_fill = lerp_rgba(
+                            egui::Color32::TRANSPARENT,
+                            top_colors.tab_hover,
+                            hover_t,
+                        );
                         lerp_rgba(idle_fill, active_fill, active_t)
                     } else if hover_t > 0.001 {
-                        lerp_rgba(egui::Color32::TRANSPARENT, p.control_hover(), hover_t)
+                        lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, hover_t)
                     } else {
                         egui::Color32::TRANSPARENT
                     };
 
-                    let fg = if active {
-                        p.accent_soft_text
-                    } else if hovered || pressed {
-                        p.text
+                    let emphasis = if active || pressed {
+                        1.0
                     } else {
-                        p.muted
+                        active_t.max(hover_t)
                     };
-                    let icon_col = if active { nav_accent } else { fg };
+                    let fg = lerp_rgba(top_colors.fg_quiet, top_colors.fg_primary, emphasis);
 
                     let painter = ui.painter();
                     if fill != egui::Color32::TRANSPARENT {
                         painter.rect_filled(rect, tab_r, fill);
                     }
-                    // 底部激活指示条（随 180ms 动效平滑展开）
-                    if active_t > 0.05 {
-                        let ind_w = (16.0 * active_t).min((rect.width() - 8.0).max(4.0));
-                        let ind_rect = egui::Rect::from_center_size(
-                            egui::pos2(rect.center().x, rect.bottom() - 2.25),
-                            egui::vec2(ind_w, 2.5),
-                        );
-                        painter.rect_filled(ind_rect, egui::CornerRadius::same(2), nav_accent);
-                    }
                     if item_resp.has_focus() {
                         painter.rect_stroke(
-                            rect.expand(1.0),
+                            rect,
                             tab_r,
-                            egui::Stroke::new(1.6, nav_accent),
-                            egui::StrokeKind::Outside,
+                            egui::Stroke::new(1.8, top_colors.fg_primary),
+                            egui::StrokeKind::Inside,
                         );
                     }
 
@@ -1361,7 +1410,7 @@ impl StarTrailApp {
                                 egui::pos2(rect.left() + 10.0, theme::snap_to_pixel(cy - 7.0, ppp)),
                                 egui::vec2(14.0, 14.0),
                             );
-                            icons::paint(painter, ir, page.icon(), icon_col);
+                            icons::paint(painter, ir, page.icon(), fg);
                             let label_x = ir.right() + 6.0;
                             painter.text(
                                 egui::pos2(label_x, cy),
@@ -1371,10 +1420,10 @@ impl StarTrailApp {
                                 fg,
                             );
                             if badge_widths[idx] > 0.0 {
-                                let (count, badge_bg, badge_fg) = if page == Page::Download {
-                                    (active_tasks, nav_accent, theme::readable_text_on(nav_accent))
+                                let count = if page == Page::Download {
+                                    active_tasks
                                 } else {
-                                    (active_procs, p.ok, theme::readable_text_on(p.ok))
+                                    active_procs
                                 };
                                 let pill_r = egui::Rect::from_min_size(
                                     egui::pos2(
@@ -1383,17 +1432,21 @@ impl StarTrailApp {
                                     ),
                                     egui::vec2(badge_widths[idx], 16.0),
                                 );
-                                painter.rect_filled(pill_r, egui::CornerRadius::same(8), badge_bg);
+                                painter.rect_filled(
+                                    pill_r,
+                                    egui::CornerRadius::same(8),
+                                    top_colors.badge_bg,
+                                );
                                 painter.text(
                                     pill_r.center(),
                                     egui::Align2::CENTER_CENTER,
                                     count.to_string(),
                                     badge_font.clone(),
-                                    badge_fg,
+                                    top_colors.fg_primary,
                                 );
                             }
                         }
-                        NavMode::LabelOnly => {
+                        NavMode::LabelOnly | NavMode::CompactLabelOnly => {
                             painter.text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
@@ -1401,17 +1454,13 @@ impl StarTrailApp {
                                 nav_font.clone(),
                                 fg,
                             );
-                            if page == Page::Download && active_tasks > 0 {
+                            if (page == Page::Download && active_tasks > 0)
+                                || (page == Page::Logs && active_procs > 0)
+                            {
                                 painter.circle_filled(
                                     egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
                                     2.5,
-                                    nav_accent,
-                                );
-                            } else if page == Page::Logs && active_procs > 0 {
-                                painter.circle_filled(
-                                    egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
-                                    2.5,
-                                    p.ok,
+                                    top_colors.fg_primary,
                                 );
                             }
                         }
@@ -1420,18 +1469,14 @@ impl StarTrailApp {
                                 rect.center(),
                                 egui::vec2(16.0, 16.0),
                             );
-                            icons::paint(painter, ir, page.icon(), icon_col);
-                            if page == Page::Download && active_tasks > 0 {
+                            icons::paint(painter, ir, page.icon(), fg);
+                            if (page == Page::Download && active_tasks > 0)
+                                || (page == Page::Logs && active_procs > 0)
+                            {
                                 painter.circle_filled(
                                     egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
                                     2.5,
-                                    nav_accent,
-                                );
-                            } else if page == Page::Logs && active_procs > 0 {
-                                painter.circle_filled(
-                                    egui::pos2(rect.right() - 5.0, rect.top() + 5.0),
-                                    2.5,
-                                    p.ok,
+                                    top_colors.fg_primary,
                                 );
                             }
                         }
@@ -1456,8 +1501,8 @@ impl StarTrailApp {
 
                 // 6) 右侧工具区（按左到右注册以保持自然键盘 Tab 焦点顺序）：主题切换 + 账号入口 + 分隔线 + 窗口控制。
                 let theme_rect = egui::Rect::from_min_size(
-                    egui::pos2(right_cluster_left, theme::snap_to_pixel(cy - 14.0, ppp)),
-                    egui::vec2(theme_btn_w, 28.0),
+                    egui::pos2(theme::snap_to_pixel(right_cluster_left, ppp), util_top),
+                    egui::vec2(theme_btn_w, util_h),
                 );
                 let (theme_icon, theme_label, theme_tip) = if self.settings.theme == ThemeMode::Dark {
                     (icons::Icon::Sun, "浅色主题", "切换为浅色主题")
@@ -1477,9 +1522,9 @@ impl StarTrailApp {
                     ctx.animate_bool_with_time(theme_id.with("hover"), t_hovered, NAV_TRANSITION_SECS)
                 };
                 let t_fill = if t_pressed {
-                    p.control_pressed()
+                    top_colors.tab_pressed
                 } else if t_hover_t > 0.001 {
-                    lerp_rgba(egui::Color32::TRANSPARENT, p.control_hover(), t_hover_t)
+                    lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, t_hover_t)
                 } else {
                     egui::Color32::TRANSPARENT
                 };
@@ -1488,17 +1533,17 @@ impl StarTrailApp {
                 }
                 if theme_resp.has_focus() {
                     ui.painter().rect_stroke(
-                        theme_rect.expand(1.0),
+                        theme_rect,
                         tab_r,
-                        egui::Stroke::new(1.6, nav_accent),
-                        egui::StrokeKind::Outside,
+                        egui::Stroke::new(1.8, top_colors.fg_primary),
+                        egui::StrokeKind::Inside,
                     );
                 }
-                let t_fg = if t_hovered || t_pressed {
-                    p.text
-                } else {
-                    p.muted
-                };
+                let t_fg = lerp_rgba(
+                    top_colors.fg_quiet,
+                    top_colors.fg_primary,
+                    if t_pressed { 1.0 } else { t_hover_t },
+                );
                 icons::paint(
                     ui.painter(),
                     egui::Rect::from_center_size(theme_rect.center(), egui::vec2(15.0, 15.0)),
@@ -1516,98 +1561,92 @@ impl StarTrailApp {
                     self.toggle_theme(ctx);
                 }
 
-                // 账号入口（标准宽度复用紧凑账号胶囊，极窄宽度切换为高辨识图标按钮+提示）。
-                let acct_left = theme_rect.right() + util_gap;
-                let acct_slot = egui::Rect::from_min_size(
-                    egui::pos2(acct_left, theme::snap_to_pixel(cy - 14.0, ppp)),
-                    egui::vec2(account_w, 28.0),
+                // 账号入口：静息无装饰按钮底板，纯白用户图标 + 安静白字；悬停呈现轻透白反馈。
+                let acct_left = theme::snap_to_pixel(theme_rect.right() + util_gap, ppp);
+                let acct_rect = egui::Rect::from_min_size(
+                    egui::pos2(acct_left, util_top),
+                    egui::vec2(account_w, util_h),
+                );
+                let acct_id = ui.id().with("top_account_btn");
+                let acct_resp = ui.interact(acct_rect, acct_id, egui::Sense::click());
+                control_rects.push(acct_rect);
+                let a_hov = acct_resp.hovered();
+                let a_prs = acct_resp.is_pointer_button_down_on();
+                let a_hover_t = if reduced_motion {
+                    if a_hov { 1.0 } else { 0.0 }
+                } else {
+                    ctx.animate_bool_with_time(acct_id.with("hover"), a_hov, NAV_TRANSITION_SECS)
+                };
+                let a_fill = if a_prs {
+                    top_colors.tab_pressed
+                } else if a_hover_t > 0.001 {
+                    lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, a_hover_t)
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                if a_fill != egui::Color32::TRANSPARENT {
+                    ui.painter().rect_filled(acct_rect, tab_r, a_fill);
+                }
+                if acct_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        acct_rect,
+                        tab_r,
+                        egui::Stroke::new(1.8, top_colors.fg_primary),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let a_fg = lerp_rgba(
+                    top_colors.fg_quiet,
+                    top_colors.fg_primary,
+                    if a_prs { 1.0 } else { a_hover_t },
                 );
                 if account_icon_only {
-                    let acct_id = ui.id().with("top_account_icon");
-                    let acct_resp = ui.interact(acct_slot, acct_id, egui::Sense::click());
-                    control_rects.push(acct_slot);
-                    let a_hov = acct_resp.hovered();
-                    let a_prs = acct_resp.is_pointer_button_down_on();
-                    let a_fill = if a_prs {
-                        p.control_pressed()
-                    } else if a_hov {
-                        p.control_hover()
-                    } else {
-                        p.control_bg()
-                    };
-                    ui.painter().rect_filled(acct_slot, tab_r, a_fill);
-                    if acct_resp.has_focus() {
-                        ui.painter().rect_stroke(
-                            acct_slot.expand(1.0),
-                            tab_r,
-                            egui::Stroke::new(1.6, nav_accent),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
                     icons::paint(
                         ui.painter(),
-                        egui::Rect::from_center_size(acct_slot.center(), egui::vec2(15.0, 15.0)),
+                        egui::Rect::from_center_size(acct_rect.center(), egui::vec2(15.0, 15.0)),
                         icons::Icon::User,
-                        if a_hov || a_prs { p.text } else { p.muted },
+                        a_fg,
                     );
-                    let dot_col = if self.account.is_official_signed_in() {
-                        p.ok
-                    } else if self.account.mode == AccountMode::Offline {
-                        nav_accent
-                    } else {
-                        p.warn
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(acct_slot.right() - 5.0, acct_slot.bottom() - 5.0),
-                        2.5,
-                        dot_col,
-                    );
-                    acct_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, account_raw.clone())
-                    });
-                    if acct_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(account_raw)
-                        .clicked()
-                    {
-                        self.dialogs.account_center = true;
-                    }
                 } else {
-                    let mut acct_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(acct_slot)
-                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    let ir = egui::Rect::from_min_size(
+                        egui::pos2(acct_rect.left() + 8.0, theme::snap_to_pixel(cy - 7.0, ppp)),
+                        egui::vec2(14.0, 14.0),
                     );
-                    let acct_resp = account_center::draw_compact_account_pill(
-                        &mut acct_ui,
-                        p,
-                        &self.account,
+                    icons::paint(ui.painter(), ir, icons::Icon::User, a_fg);
+                    ui.painter().text(
+                        egui::pos2(ir.right() + 6.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        &account_shown,
+                        util_font,
+                        a_fg,
                     );
-                    control_rects.push(acct_resp.rect);
-                    if acct_resp.has_focus() {
-                        let r = egui::CornerRadius::same(p.radius.clamp(4.0, 12.0) as u8);
-                        ui.painter().rect_stroke(
-                            acct_resp.rect.expand(1.5),
-                            r,
-                            egui::Stroke::new(1.6, nav_accent),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    if acct_resp.clicked() {
-                        self.dialogs.account_center = true;
-                    }
+                }
+                acct_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, account_raw.clone())
+                });
+                let acct_tip = if account_icon_only || account_shown != account_raw {
+                    format!("{account_raw} · 打开账号中心")
+                } else {
+                    "打开账号中心".to_owned()
+                };
+                if acct_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(acct_tip)
+                    .clicked()
+                {
+                    self.dialogs.account_center = true;
                 }
 
-                // 工具区与原生窗口控制之间的克制分隔线
-                let sep_x = theme::snap_stroke_center(acct_slot.right() + sep_pad, ppp);
-                ui.painter().line_segment(
-                    [egui::pos2(sep_x, cy - 8.0), egui::pos2(sep_x, cy + 8.0)],
-                    egui::Stroke::new(1.0, p.border_subtle),
-                );
+                // 工具区与原生 Windows 窗口控制之间的克制细分隔线
+                if win_start_x - acct_rect.right() >= 4.0 {
+                    let sep_x = theme::snap_stroke_center((acct_rect.right() + win_start_x) * 0.5, ppp);
+                    ui.painter().line_segment(
+                        [egui::pos2(sep_x, cy - 8.0), egui::pos2(sep_x, cy + 8.0)],
+                        egui::Stroke::new(1.0, top_colors.divider),
+                    );
+                }
 
-                // 原生窗口控制按钮：最小化 / 最大化(还原) / 关闭
-                let win_start_x = acct_slot.right() + sep_total_w;
-                let win_top = theme::snap_to_pixel(cy - win_btn_h * 0.5, ppp);
+                // 原生 Windows 窗口控制按钮：贴顶贴右满高矩形命中区（最小化 / 最大化(还原) / 关闭，关闭悬停红）
                 let win_btns = [
                     (WindowControlKind::Minimize, "最小化", "最小化"),
                     (
@@ -1622,9 +1661,15 @@ impl StarTrailApp {
                     (WindowControlKind::Close, "关闭", "关闭启动器"),
                 ];
                 for (w_idx, (kind, label, tip)) in win_btns.into_iter().enumerate() {
-                    let btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(win_start_x + w_idx as f32 * (win_btn_w + win_gap), win_top),
-                        egui::vec2(win_btn_w, win_btn_h),
+                    let x0 = theme::snap_to_pixel(win_start_x + w_idx as f32 * win_btn_w, ppp);
+                    let x1 = if w_idx == 2 {
+                        bar_rect.right()
+                    } else {
+                        theme::snap_to_pixel(win_start_x + (w_idx + 1) as f32 * win_btn_w, ppp)
+                    };
+                    let btn_rect = egui::Rect::from_min_max(
+                        egui::pos2(x0, bar_rect.top()),
+                        egui::pos2(x1.max(x0 + 1.0), bar_rect.bottom()),
                     );
                     let btn_id = ui.id().with(("win_ctrl", w_idx));
                     let btn_resp = ui.interact(btn_rect, btn_id, egui::Sense::click());
@@ -1643,40 +1688,35 @@ impl StarTrailApp {
                     let is_close = matches!(kind, WindowControlKind::Close);
                     let fill = if is_close {
                         if pressed {
-                            egui::Color32::from_rgb(0xa3, 0x22, 0x16)
+                            WIN_CLOSE_PRESSED
                         } else if hover_t > 0.001 {
-                            lerp_rgba(
-                                egui::Color32::TRANSPARENT,
-                                egui::Color32::from_rgb(0xc4, 0x2b, 0x1c),
-                                hover_t,
-                            )
+                            lerp_rgba(egui::Color32::TRANSPARENT, WIN_CLOSE_HOVER, hover_t)
                         } else {
                             egui::Color32::TRANSPARENT
                         }
                     } else if pressed {
-                        p.control_pressed()
+                        top_colors.win_pressed
                     } else if hover_t > 0.001 {
-                        lerp_rgba(egui::Color32::TRANSPARENT, p.control_hover(), hover_t)
+                        lerp_rgba(egui::Color32::TRANSPARENT, top_colors.win_hover, hover_t)
                     } else {
                         egui::Color32::TRANSPARENT
                     };
-                    let fg = if is_close && (hovered || pressed) {
-                        egui::Color32::WHITE
-                    } else if hovered || pressed {
-                        p.text
-                    } else {
-                        p.muted
-                    };
+                    let fg = lerp_rgba(
+                        top_colors.fg_quiet,
+                        top_colors.fg_primary,
+                        if pressed { 1.0 } else { hover_t },
+                    );
 
                     if fill != egui::Color32::TRANSPARENT {
-                        ui.painter().rect_filled(btn_rect, tab_r, fill);
+                        ui.painter()
+                            .rect_filled(btn_rect, egui::CornerRadius::ZERO, fill);
                     }
-                    if btn_resp.has_focus() {
+                    if btn_resp.has_focus() && btn_rect.width() > 4.0 && btn_rect.height() > 4.0 {
                         ui.painter().rect_stroke(
-                            btn_rect.expand(1.0),
-                            tab_r,
-                            egui::Stroke::new(1.6, if is_close { p.danger } else { nav_accent }),
-                            egui::StrokeKind::Outside,
+                            btn_rect.shrink(1.0),
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(1.8, top_colors.fg_primary),
+                            egui::StrokeKind::Inside,
                         );
                     }
                     paint_window_control_icon(ui.painter(), btn_rect, kind, fg, ppp);
@@ -1707,6 +1747,13 @@ impl StarTrailApp {
                         }
                     }
                 }
+
+                // 底部 1px 克制收边，清晰衔接主体工作区
+                let bottom_y = theme::snap_stroke_center(bar_rect.bottom() - 0.5, ppp);
+                ui.painter().line_segment(
+                    [egui::pos2(bar_rect.left(), bottom_y), egui::pos2(bar_rect.right(), bottom_y)],
+                    egui::Stroke::new(1.0, top_colors.bottom_hairline),
+                );
             });
 
         (resp.response.rect, control_rects)
@@ -1847,6 +1894,112 @@ impl App for StarTrailApp {
     }
 }
 
+const TAB_HOVER_ALPHA: u8 = 20;
+const TAB_PRESSED_ALPHA: u8 = 30;
+const TAB_SELECTED_ALPHA: u8 = 36;
+const TAB_SELECTED_HOVER_ALPHA: u8 = 42;
+const TAB_SELECTED_PRESSED_ALPHA: u8 = 28;
+const WIN_CTRL_HOVER_ALPHA: u8 = 24;
+const WIN_CTRL_PRESSED_ALPHA: u8 = 38;
+const WIN_CLOSE_HOVER: egui::Color32 = egui::Color32::from_rgb(0xc4, 0x2b, 0x1c);
+const WIN_CLOSE_PRESSED: egui::Color32 = egui::Color32::from_rgb(0xa3, 0x22, 0x16);
+
+#[derive(Debug, Clone, Copy)]
+struct TopBarColors {
+    bg: egui::Color32,
+    bottom_hairline: egui::Color32,
+    divider: egui::Color32,
+    fg_primary: egui::Color32,
+    fg_quiet: egui::Color32,
+    fg_brand_latin: egui::Color32,
+    tab_hover: egui::Color32,
+    tab_pressed: egui::Color32,
+    tab_selected: egui::Color32,
+    tab_selected_hover: egui::Color32,
+    tab_selected_pressed: egui::Color32,
+    badge_bg: egui::Color32,
+    win_hover: egui::Color32,
+    win_pressed: egui::Color32,
+}
+
+impl TopBarColors {
+    fn from_palette(p: &Palette) -> Self {
+        let bg = derive_top_bar_bg(p);
+        Self {
+            bg,
+            bottom_hairline: theme::blend(bg, egui::Color32::BLACK, if p.is_dark { 0.34 } else { 0.16 }),
+            divider: egui::Color32::from_white_alpha(52),
+            fg_primary: egui::Color32::WHITE,
+            fg_quiet: theme::blend(bg, egui::Color32::WHITE, 0.86),
+            fg_brand_latin: theme::blend(bg, egui::Color32::WHITE, 0.90),
+            tab_hover: egui::Color32::from_white_alpha(TAB_HOVER_ALPHA),
+            tab_pressed: egui::Color32::from_white_alpha(TAB_PRESSED_ALPHA),
+            tab_selected: egui::Color32::from_white_alpha(TAB_SELECTED_ALPHA),
+            tab_selected_hover: egui::Color32::from_white_alpha(TAB_SELECTED_HOVER_ALPHA),
+            tab_selected_pressed: egui::Color32::from_white_alpha(TAB_SELECTED_PRESSED_ALPHA),
+            badge_bg: egui::Color32::from_black_alpha(76),
+            win_hover: egui::Color32::from_white_alpha(WIN_CTRL_HOVER_ALPHA),
+            win_pressed: egui::Color32::from_white_alpha(WIN_CTRL_PRESSED_ALPHA),
+        }
+    }
+}
+
+fn composite_white_alpha(bg: egui::Color32, alpha: u8) -> egui::Color32 {
+    let inv = 1.0 - (alpha as f32 / 255.0);
+    let mix = |ch: u8| -> u8 {
+        (alpha as f32 + ch as f32 * inv).round().clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgb(mix(bg.r()), mix(bg.g()), mix(bg.b()))
+}
+
+fn saturate_darken(c: egui::Color32, amount: f32) -> egui::Color32 {
+    let t = amount.clamp(0.0, 1.0);
+    let scale = 1.0 - t;
+    let gamma = 1.0 + 0.60 * t;
+    let map = |ch: u8| -> u8 {
+        let x = (ch as f32 / 255.0).clamp(0.0, 1.0);
+        let y = if x <= 0.0 { 0.0 } else { x.powf(gamma) * scale };
+        (y * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgb(map(c.r()), map(c.g()), map(c.b()))
+}
+
+fn derive_top_bar_bg(p: &Palette) -> egui::Color32 {
+    // 从主题主色派生克制高饱和顶栏底色；按需压深，确保白色文字/图标、静息白字与选中轻透白层在全预设/自定义色/深色模式下均 >= 4.5:1。
+    let target_white_contrast = if p.is_dark { 7.5 } else { 6.5 };
+    let meets_contrast = |candidate: egui::Color32| -> bool {
+        let quiet = theme::blend(candidate, egui::Color32::WHITE, 0.86);
+        let selected_hover = composite_white_alpha(candidate, TAB_SELECTED_HOVER_ALPHA);
+        theme::contrast_ratio(egui::Color32::WHITE, candidate) >= target_white_contrast
+            && theme::contrast_ratio(egui::Color32::WHITE, selected_hover) >= 4.5
+            && theme::contrast_ratio(quiet, candidate) >= 4.5
+    };
+
+    let mut base = if meets_contrast(p.accent) {
+        p.accent
+    } else {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5;
+            if meets_contrast(saturate_darken(p.accent, mid)) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        saturate_darken(p.accent, hi)
+    };
+
+    if theme::relative_luminance(base) < 0.008 {
+        let lifted = theme::blend(base, theme::rgb(0x1c, 0x22, 0x2e), 0.55);
+        if meets_contrast(lifted) {
+            base = lifted;
+        }
+    }
+    base
+}
+
 #[derive(Clone, Copy)]
 enum WindowControlKind {
     Minimize,
@@ -1884,18 +2037,27 @@ fn paint_window_control_icon(
     color: egui::Color32,
     ppp: f32,
 ) {
-    let cx = theme::snap_to_pixel(rect.center().x, ppp);
-    let cy = theme::snap_to_pixel(rect.center().y, ppp);
-    let stroke = egui::Stroke::new(1.3, color);
+    let safe_ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let cx = theme::snap_to_pixel(rect.center().x, safe_ppp);
+    let cy = theme::snap_to_pixel(rect.center().y, safe_ppp);
+    let phys_px = (1.15 * safe_ppp).round().max(1.0);
+    let sw = phys_px / safe_ppp;
+    let stroke = egui::Stroke::new(sw, color);
     match kind {
         WindowControlKind::Minimize => {
-            let y = theme::snap_stroke_center(cy + 0.5, ppp);
-            painter.line_segment([egui::pos2(cx - 5.0, y), egui::pos2(cx + 5.0, y)], stroke);
+            let y = if (phys_px as i32) % 2 == 1 {
+                theme::snap_stroke_center(cy, safe_ppp)
+            } else {
+                theme::snap_to_pixel(cy, safe_ppp)
+            };
+            let x0 = theme::snap_to_pixel(cx - 5.0, safe_ppp);
+            let x1 = theme::snap_to_pixel(cx + 5.0, safe_ppp);
+            painter.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
         }
         WindowControlKind::Maximize => {
             let box_rect = egui::Rect::from_min_max(
-                egui::pos2(theme::snap_to_pixel(cx - 4.5, ppp), theme::snap_to_pixel(cy - 4.5, ppp)),
-                egui::pos2(theme::snap_to_pixel(cx + 5.0, ppp), theme::snap_to_pixel(cy + 5.0, ppp)),
+                egui::pos2(theme::snap_to_pixel(cx - 5.0, safe_ppp), theme::snap_to_pixel(cy - 5.0, safe_ppp)),
+                egui::pos2(theme::snap_to_pixel(cx + 5.0, safe_ppp), theme::snap_to_pixel(cy + 5.0, safe_ppp)),
             );
             painter.rect_stroke(
                 box_rect,
@@ -1906,8 +2068,8 @@ fn paint_window_control_icon(
         }
         WindowControlKind::Restore => {
             let front = egui::Rect::from_min_max(
-                egui::pos2(theme::snap_to_pixel(cx - 4.5, ppp), theme::snap_to_pixel(cy - 2.5, ppp)),
-                egui::pos2(theme::snap_to_pixel(cx + 3.0, ppp), theme::snap_to_pixel(cy + 5.0, ppp)),
+                egui::pos2(theme::snap_to_pixel(cx - 5.0, safe_ppp), theme::snap_to_pixel(cy - 3.0, safe_ppp)),
+                egui::pos2(theme::snap_to_pixel(cx + 3.0, safe_ppp), theme::snap_to_pixel(cy + 5.0, safe_ppp)),
             );
             painter.rect_stroke(
                 front,
@@ -1915,18 +2077,25 @@ fn paint_window_control_icon(
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            let back_l = theme::snap_stroke_center(cx - 2.0, ppp);
-            let back_t = theme::snap_stroke_center(cy - 4.5, ppp);
-            let back_r = theme::snap_stroke_center(cx + 4.5, ppp);
-            let back_b = theme::snap_stroke_center(cy + 2.5, ppp);
-            painter.line_segment([egui::pos2(back_l, front.top()), egui::pos2(back_l, back_t)], stroke);
-            painter.line_segment([egui::pos2(back_l, back_t), egui::pos2(back_r, back_t)], stroke);
-            painter.line_segment([egui::pos2(back_r, back_t), egui::pos2(back_r, back_b)], stroke);
-            painter.line_segment([egui::pos2(back_r, back_b), egui::pos2(front.right(), back_b)], stroke);
+            let inset = sw * 0.5;
+            let back_l = theme::snap_to_pixel(cx - 3.0, safe_ppp) + inset;
+            let back_t = theme::snap_to_pixel(cy - 5.0, safe_ppp) + inset;
+            let back_r = theme::snap_to_pixel(cx + 5.0, safe_ppp) - inset;
+            let back_b = theme::snap_to_pixel(cy + 3.0, safe_ppp) - inset;
+            painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+                vec![
+                    egui::pos2(back_l, front.top()),
+                    egui::pos2(back_l, back_t),
+                    egui::pos2(back_r, back_t),
+                    egui::pos2(back_r, back_b),
+                    egui::pos2(front.right(), back_b),
+                ],
+                stroke,
+            )));
         }
         WindowControlKind::Close => {
-            let d = 4.5_f32;
-            let x_stroke = egui::Stroke::new(1.4, color);
+            let d = 4.6_f32;
+            let x_stroke = egui::Stroke::new(1.25, color);
             painter.line_segment(
                 [egui::pos2(cx - d, cy - d), egui::pos2(cx + d, cy + d)],
                 x_stroke,
@@ -2042,5 +2211,66 @@ mod shell_unit_tests {
                 assert!(theme::contrast_ratio(p.accent_soft_text, p.accent_soft) >= 4.5);
             }
         }
+    }
+
+    #[test]
+    fn top_bar_saturated_surface_guarantees_wcag_white_contrast_across_presets_and_custom_accents() {
+        let custom_accents: [Option<&str>; 12] = [
+            None,
+            Some("#ffffff"),
+            Some("#000000"),
+            Some("#111111"),
+            Some("#808080"),
+            Some("#ffff00"),
+            Some("#00ff00"),
+            Some("#5b9bff"),
+            Some("#2ed4bc"),
+            Some("#f5a242"),
+            Some("#ef476f"),
+            Some("#4ade80"),
+        ];
+        for preset in [
+            AppearancePreset::Starport,
+            AppearancePreset::Aomori,
+            AppearancePreset::Amber,
+            AppearancePreset::Twilight,
+        ] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                for accent in custom_accents {
+                    let appearance = AppearanceSettings {
+                        preset,
+                        accent: accent.map(str::to_owned),
+                        ..Default::default()
+                    };
+                    let p = theme::palette_for(mode, &appearance);
+                    let tc = TopBarColors::from_palette(&p);
+                    assert_eq!(tc.bg.a(), 255, "top bar surface must be opaque");
+                    assert!(
+                        theme::contrast_ratio(tc.fg_primary, tc.bg) >= 4.5,
+                        "white text on top bar contrast < 4.5 for {preset:?}/{mode:?}/{accent:?}"
+                    );
+                    assert!(
+                        theme::contrast_ratio(tc.fg_quiet, tc.bg) >= 4.5,
+                        "quiet white text contrast < 4.5 for {preset:?}/{mode:?}/{accent:?}"
+                    );
+                    assert!(
+                        theme::contrast_ratio(tc.fg_brand_latin, tc.bg) >= 4.5,
+                        "brand latin text contrast < 4.5 for {preset:?}/{mode:?}/{accent:?}"
+                    );
+                    let selected_bg = composite_white_alpha(tc.bg, TAB_SELECTED_ALPHA);
+                    let selected_hover_bg = composite_white_alpha(tc.bg, TAB_SELECTED_HOVER_ALPHA);
+                    assert!(
+                        theme::contrast_ratio(tc.fg_primary, selected_bg) >= 4.5,
+                        "white text on selected tab contrast < 4.5 for {preset:?}/{mode:?}/{accent:?}"
+                    );
+                    assert!(
+                        theme::contrast_ratio(tc.fg_primary, selected_hover_bg) >= 4.5,
+                        "white text on hovered selected tab contrast < 4.5 for {preset:?}/{mode:?}/{accent:?}"
+                    );
+                }
+            }
+        }
+        assert!(theme::contrast_ratio(egui::Color32::WHITE, WIN_CLOSE_HOVER) >= 4.5);
+        assert!(theme::contrast_ratio(egui::Color32::WHITE, WIN_CLOSE_PRESSED) >= 4.5);
     }
 }

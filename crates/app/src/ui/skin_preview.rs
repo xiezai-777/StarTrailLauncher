@@ -1,0 +1,2016 @@
+//! 原生轻量 3D Minecraft 兼容角色皮肤预览（纯 egui/epaint 网格 + 代码生成 64×64 像素图集）。
+//!
+//! 设计特点：
+//! - 严格遵循 Minecraft 经典人型 6 关节长方体比例：
+//!   头 `8×8×8`、躯干 `8×12×4`、左右臂各 `4×12×4`、左右腿各 `4×12×4`（总高 32 单位）。
+//! - 真 3D 透视投影、背面剔除、基于相机距离的画家算法深度排序与方向光照着色。
+//! - 原创「星轨探险家」64×64 标准 Minecraft UV 像素皮肤图集（代码原生生成，不依赖外部美术或网络，
+//!   按账号标识 `player_seed` 确定性派生围巾/目色/星徽点缀，明确呈现为默认本地预览而非拉取的在线皮肤）。
+//! - 每个 `(egui::Context, player_seed)` 仅上传并缓存一次 `TextureOptions::NEAREST` 纹理，
+//!   多上下文隔离、有界缓存避免内存泄漏；严格裁剪且坐标全有限。
+//! - 静止时柔和缓慢自转，支持鼠标拖拽自由旋转（俯仰钳制）、双击复位与键盘方向键微调；
+//!   开启 `reduced_motion` 时停止自主旋转与呼吸摆动，但保留手动拖拽与复位交互。
+
+use super::theme::{self, Palette};
+use egui::epaint::Vertex;
+use egui::{
+    Color32, ColorImage, CursorIcon, Id, ImageData, Key, Mesh, Pos2, Rect, Role, Sense, Shape,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, pos2, vec2,
+};
+use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
+use std::time::Duration;
+
+const ATLAS_SIZE: usize = 64;
+const MAX_CACHED_ATLASES: usize = 8;
+
+/// 默认三七分探险家站姿角度（微侧身 + 轻微俯视）。
+const DEFAULT_YAW: f32 = 0.36;
+const DEFAULT_PITCH: f32 = 0.14;
+const MIN_PITCH: f32 = -0.65;
+const MAX_PITCH: f32 = 0.75;
+
+const AUTO_ROTATE_RAD_PER_SEC: f32 = 0.42;
+const IDLE_SWAY_RAD_PER_SEC: f32 = 1.35;
+const MAX_FRAME_DT: f32 = 0.1;
+const REPAINT_INTERVAL_MS: u64 = 33;
+
+const DRAG_YAW_SENSITIVITY: f32 = 0.012;
+const DRAG_PITCH_SENSITIVITY: f32 = 0.009;
+const KEY_ROTATE_STEP: f32 = 0.14;
+
+/// 相机距离（单位：皮肤像素；模型总高 32，半径约 18，保证所有顶点始终严格位于相机前方）。
+const CAM_DIST: f32 = 76.0;
+const MODEL_HEIGHT_UNITS: f32 = 35.0;
+const MODEL_WIDTH_UNITS: f32 = 22.0;
+
+const ATLAS_CACHE_KEY: &str = "startrail-skin-preview-atlas-cache-v1";
+
+/// 交互式原生 3D 玩家皮肤预览组件状态。
+#[derive(Debug, Clone)]
+pub struct SkinPreview {
+    yaw: f32,
+    pitch: f32,
+    pose_phase: f32,
+    last_time: Option<f64>,
+}
+
+impl Default for SkinPreview {
+    fn default() -> Self {
+        Self {
+            yaw: DEFAULT_YAW,
+            pitch: DEFAULT_PITCH,
+            pose_phase: 0.0,
+            last_time: None,
+        }
+    }
+}
+
+impl SkinPreview {
+    /// 在当前布局宽度与指定 `height` 的分配矩形内绘制 3D 默认探险家皮肤预览。
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        height: f32,
+        reduced_motion: bool,
+        player_seed: &str,
+    ) {
+        self.sanitize_angles();
+
+        let avail_w = ui.available_width();
+        let width = if avail_w.is_finite() { avail_w.max(0.0) } else { 0.0 };
+        let alloc_h = if height.is_finite() { height.max(0.0) } else { 0.0 };
+        if width < 1.0 || alloc_h < 1.0 {
+            return;
+        }
+
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, alloc_h), Sense::click_and_drag());
+        if !rect.is_positive()
+            || !rect.min.x.is_finite()
+            || !rect.min.y.is_finite()
+            || !rect.max.x.is_finite()
+            || !rect.max.y.is_finite()
+        {
+            return;
+        }
+
+        let ctx = ui.ctx().clone();
+        let mut user_rotated = false;
+
+        if resp.double_clicked() {
+            self.reset_view();
+            user_rotated = true;
+        }
+
+        let dragging = resp.dragged();
+        if dragging {
+            let delta = resp.drag_delta();
+            if delta.x.is_finite() && delta.y.is_finite() && (delta.x != 0.0 || delta.y != 0.0) {
+                self.apply_drag(delta.x, delta.y);
+                user_rotated = true;
+            }
+        }
+
+        if resp.has_focus() {
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            let (left, right, up, down, home) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Home),
+                )
+            });
+            if left {
+                self.yaw = wrap_angle(self.yaw - KEY_ROTATE_STEP);
+                user_rotated = true;
+            }
+            if right {
+                self.yaw = wrap_angle(self.yaw + KEY_ROTATE_STEP);
+                user_rotated = true;
+            }
+            if up {
+                self.pitch = (self.pitch - KEY_ROTATE_STEP).clamp(MIN_PITCH, MAX_PITCH);
+                user_rotated = true;
+            }
+            if down {
+                self.pitch = (self.pitch + KEY_ROTATE_STEP).clamp(MIN_PITCH, MAX_PITCH);
+                user_rotated = true;
+            }
+            if home {
+                self.reset_view();
+                user_rotated = true;
+            }
+        }
+
+        // 时间步进：仅在非减少动效且未被用户拖拽时缓慢自转与呼吸微摆；
+        // 即使在减少动效下也同步 last_time，避免切换动效选项时跳帧。
+        let now = ctx.input(|i| i.time);
+        let dt = self.step_time(now);
+        if !reduced_motion && !dragging {
+            if dt > 0.0 {
+                self.yaw = wrap_angle(self.yaw + dt * AUTO_ROTATE_RAD_PER_SEC);
+                self.pose_phase = (self.pose_phase + dt * IDLE_SWAY_RAD_PER_SEC).rem_euclid(TAU);
+            }
+            ctx.request_repaint_after(Duration::from_millis(REPAINT_INTERVAL_MS));
+        } else if user_rotated || dragging {
+            ctx.request_repaint();
+        }
+
+        let clip = ui.clip_rect().intersect(rect);
+        if !clip.is_positive() {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(clip);
+
+        // 1) 每个 (egui::Context, player_seed) 缓存一次 64×64 最近邻皮肤纹理。
+        let seed_hash = fnv1a_64(player_seed);
+        let atlas_data = get_or_create_atlas(&ctx, seed_hash, player_seed);
+
+        // 2) 计算缩放与锚点：模型居中并占据合理高度，底部为地面柔影预留克制空间。
+        let scale = compute_scale(rect);
+        if !scale.is_finite() || scale <= 0.05 {
+            return;
+        }
+        let center = pos2(rect.center().x, rect.center().y - rect.height() * 0.02);
+
+        // 3) 极克制的主题环境微光（不绘制大灰框/卡片底板）。
+        if let Some(glow) = build_ambient_glow_mesh(rect, center, scale, p) {
+            painter.add(Shape::Mesh(Arc::new(glow)));
+        }
+
+        // 4) 脚底柔和环境投影（随俯仰角自然微调扁率）。
+        if let Some(shadow) = build_ground_shadow_mesh(rect, center, scale, self.pitch, p) {
+            painter.add(Shape::Mesh(Arc::new(shadow)));
+        }
+
+        // 5) 构建 6 个关节长方体，透视投影、背面剔除、深度排序并输出单次绘制纹理网格。
+        let pose = if reduced_motion {
+            PoseAngles::calm_static()
+        } else {
+            PoseAngles::idle_animated(self.pose_phase)
+        };
+        let quads = build_projected_quads(
+            &atlas_data.rgba,
+            pose,
+            self.yaw,
+            self.pitch,
+            center,
+            scale,
+            p,
+        );
+        if let Some(model_mesh) = build_skin_mesh(&atlas_data.texture, &quads, rect) {
+            painter.add(Shape::Mesh(Arc::new(model_mesh)));
+        }
+
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                p.control_radius(),
+                Stroke::new(1.5, p.accent),
+                StrokeKind::Inside,
+            );
+        }
+
+        resp.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                true,
+                "3D 默认探险家皮肤预览（拖拽旋转，双击复位）".to_owned(),
+            )
+        });
+        let cursor = if dragging {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        };
+        let _ = resp.on_hover_cursor(cursor);
+    }
+
+    fn sanitize_angles(&mut self) {
+        if !self.yaw.is_finite() {
+            self.yaw = DEFAULT_YAW;
+        } else {
+            self.yaw = wrap_angle(self.yaw);
+        }
+        if !self.pitch.is_finite() {
+            self.pitch = DEFAULT_PITCH;
+        } else {
+            self.pitch = self.pitch.clamp(MIN_PITCH, MAX_PITCH);
+        }
+        if !self.pose_phase.is_finite() {
+            self.pose_phase = 0.0;
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.yaw = DEFAULT_YAW;
+        self.pitch = DEFAULT_PITCH;
+    }
+
+    fn apply_drag(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.yaw = wrap_angle(self.yaw + dx * DRAG_YAW_SENSITIVITY);
+        }
+        if dy.is_finite() {
+            self.pitch = (self.pitch + dy * DRAG_PITCH_SENSITIVITY).clamp(MIN_PITCH, MAX_PITCH);
+        }
+    }
+
+    fn step_time(&mut self, now: f64) -> f32 {
+        if !now.is_finite() {
+            return 0.0;
+        }
+        let dt = match self.last_time {
+            Some(prev) if prev.is_finite() && now >= prev => {
+                ((now - prev) as f32).clamp(0.0, MAX_FRAME_DT)
+            }
+            _ => 0.0,
+        };
+        self.last_time = Some(now);
+        dt
+    }
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let wrapped = (angle + PI).rem_euclid(TAU) - PI;
+    if wrapped.is_finite() { wrapped } else { 0.0 }
+}
+
+fn compute_scale(rect: Rect) -> f32 {
+    let scale_y = (rect.height() * 0.80) / MODEL_HEIGHT_UNITS;
+    let scale_x = (rect.width() * 0.82) / MODEL_WIDTH_UNITS;
+    scale_y.min(scale_x).max(0.0)
+}
+
+// ============================================================================
+// 基础 3D 向量与投影几何
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl Vec3 {
+    const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
+    }
+
+    fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    fn dot(self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn cross(self, other: Self) -> Self {
+        Self::new(
+            self.y * other.z - self.z * other.y,
+            self.z * other.x - self.x * other.z,
+            self.x * other.y - self.y * other.x,
+        )
+    }
+
+    fn length_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    fn normalize(self) -> Self {
+        let len = self.length_sq().sqrt();
+        if len > 1e-6 && len.is_finite() {
+            self.scale(1.0 / len)
+        } else {
+            Self::new(0.0, 0.0, 1.0)
+        }
+    }
+
+    fn rotate_x(self, angle: f32) -> Self {
+        let (s, c) = angle.sin_cos();
+        Self::new(self.x, self.y * c - self.z * s, self.y * s + self.z * c)
+    }
+
+    fn rotate_y(self, angle: f32) -> Self {
+        let (s, c) = angle.sin_cos();
+        Self::new(self.x * c + self.z * s, self.y, -self.x * s + self.z * c)
+    }
+
+    fn rotate_z(self, angle: f32) -> Self {
+        let (s, c) = angle.sin_cos();
+        Self::new(self.x * c - self.y * s, self.x * s + self.y * c, self.z)
+    }
+}
+
+/// 将模型世界坐标变换到相机空间（先绕 Y 轴偏航，再绕 X 轴俯仰）。
+fn world_to_camera(v: Vec3, yaw: f32, pitch: f32) -> Vec3 {
+    v.rotate_y(yaw).rotate_x(pitch)
+}
+
+/// 将相机空间坐标做温和透视投影到屏幕逻辑像素坐标。
+fn project_camera_point(cam: Vec3, center: Pos2, scale: f32) -> Pos2 {
+    let denom = (CAM_DIST - cam.z).max(12.0);
+    let persp = CAM_DIST / denom;
+    pos2(center.x + cam.x * scale * persp, center.y - cam.y * scale * persp)
+}
+
+fn camera_distance_sq(cam: Vec3) -> f32 {
+    let dz = CAM_DIST - cam.z;
+    cam.x * cam.x + cam.y * cam.y + dz * dz
+}
+
+// ============================================================================
+// 6 关节 Minecraft 标准人型长方体定义与 UV 映射
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyPart {
+    Head,
+    Torso,
+    RightArm,
+    LeftArm,
+    RightLeg,
+    LeftLeg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceDir {
+    Front,
+    Back,
+    Right,
+    Left,
+    Top,
+    Bottom,
+}
+
+const ALL_FACES: [FaceDir; 6] = [
+    FaceDir::Front,
+    FaceDir::Back,
+    FaceDir::Right,
+    FaceDir::Left,
+    FaceDir::Top,
+    FaceDir::Bottom,
+];
+
+/// 标准 64×64 Minecraft 皮肤图集中的矩形 UV 区域（整数像素坐标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AtlasRect {
+    u: usize,
+    v: usize,
+    w: usize,
+    h: usize,
+}
+
+impl AtlasRect {
+    const fn new(u: usize, v: usize, w: usize, h: usize) -> Self {
+        Self { u, v, w, h }
+    }
+}
+
+/// 单个关节长方体在自身局部坐标系下的尺寸、关节点与 6 面贴图区域。
+#[derive(Clone, Copy, Debug)]
+struct CuboidSpec {
+    #[allow(dead_code)]
+    part: BodyPart,
+    pivot: Vec3,
+    min_local: Vec3,
+    max_local: Vec3,
+    rot_x: f32,
+    rot_y: f32,
+    rot_z: f32,
+    faces: [AtlasRect; 6],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoseAngles {
+    head_yaw: f32,
+    head_pitch: f32,
+    arm_swing: f32,
+    leg_swing: f32,
+    arm_flare: f32,
+}
+
+impl PoseAngles {
+    const fn calm_static() -> Self {
+        Self {
+            head_yaw: -0.05,
+            head_pitch: -0.01,
+            arm_swing: 0.04,
+            leg_swing: 0.03,
+            arm_flare: 0.045,
+        }
+    }
+
+    fn idle_animated(phase: f32) -> Self {
+        let sway = phase.sin();
+        Self {
+            head_yaw: -0.05 + 0.045 * (phase * 0.5).sin(),
+            head_pitch: -0.015 + 0.018 * phase.cos(),
+            arm_swing: 0.075 * sway,
+            leg_swing: 0.05 * sway,
+            arm_flare: 0.045 + 0.01 * phase.cos(),
+        }
+    }
+}
+
+/// 按严格 Minecraft 人型比例构造 6 个关节长方体。
+/// 顺序：`[Head, Torso, RightArm, LeftArm, RightLeg, LeftLeg]`。
+fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
+    [
+        // 头：8 × 8 × 8（颈部关节点 y = +8.06）
+        CuboidSpec {
+            part: BodyPart::Head,
+            pivot: Vec3::new(0.0, 8.06, 0.0),
+            min_local: Vec3::new(-4.0, 0.0, -4.0),
+            max_local: Vec3::new(4.0, 8.0, 4.0),
+            rot_x: pose.head_pitch,
+            rot_y: pose.head_yaw,
+            rot_z: 0.0,
+            faces: [
+                AtlasRect::new(8, 8, 8, 8),   // Front (+Z)
+                AtlasRect::new(24, 8, 8, 8),  // Back (-Z)
+                AtlasRect::new(0, 8, 8, 8),   // Right (-X)
+                AtlasRect::new(16, 8, 8, 8),  // Left (+X)
+                AtlasRect::new(8, 0, 8, 8),   // Top (+Y)
+                AtlasRect::new(16, 0, 8, 8),  // Bottom (-Y)
+            ],
+        },
+        // 躯干：8 × 12 × 4
+        CuboidSpec {
+            part: BodyPart::Torso,
+            pivot: Vec3::new(0.0, 2.0, 0.0),
+            min_local: Vec3::new(-4.0, -6.0, -2.0),
+            max_local: Vec3::new(4.0, 6.0, 2.0),
+            rot_x: 0.0,
+            rot_y: 0.0,
+            rot_z: 0.0,
+            faces: [
+                AtlasRect::new(20, 20, 8, 12), // Front
+                AtlasRect::new(32, 20, 8, 12), // Back
+                AtlasRect::new(16, 20, 4, 12), // Right
+                AtlasRect::new(28, 20, 4, 12), // Left
+                AtlasRect::new(20, 16, 8, 4),  // Top
+                AtlasRect::new(28, 16, 8, 4),  // Bottom
+            ],
+        },
+        // 右臂（角色右侧 / 观察者左侧）：4 × 12 × 4
+        CuboidSpec {
+            part: BodyPart::RightArm,
+            pivot: Vec3::new(-4.08, 7.6, 0.0),
+            min_local: Vec3::new(-4.0, -11.6, -2.0),
+            max_local: Vec3::new(0.0, 0.4, 2.0),
+            rot_x: pose.arm_swing,
+            rot_y: 0.0,
+            rot_z: -pose.arm_flare,
+            faces: [
+                AtlasRect::new(44, 20, 4, 12), // Front
+                AtlasRect::new(52, 20, 4, 12), // Back
+                AtlasRect::new(40, 20, 4, 12), // Right (outer)
+                AtlasRect::new(48, 20, 4, 12), // Left (inner)
+                AtlasRect::new(44, 16, 4, 4),  // Top
+                AtlasRect::new(48, 16, 4, 4),  // Bottom
+            ],
+        },
+        // 左臂（角色左侧 / 观察者右侧，采用标准 64×64 独立区域）：4 × 12 × 4
+        CuboidSpec {
+            part: BodyPart::LeftArm,
+            pivot: Vec3::new(4.08, 7.6, 0.0),
+            min_local: Vec3::new(0.0, -11.6, -2.0),
+            max_local: Vec3::new(4.0, 0.4, 2.0),
+            rot_x: -pose.arm_swing,
+            rot_y: 0.0,
+            rot_z: pose.arm_flare,
+            faces: [
+                AtlasRect::new(36, 52, 4, 12), // Front
+                AtlasRect::new(44, 52, 4, 12), // Back
+                AtlasRect::new(32, 52, 4, 12), // Right (inner)
+                AtlasRect::new(40, 52, 4, 12), // Left (outer)
+                AtlasRect::new(36, 48, 4, 4),  // Top
+                AtlasRect::new(40, 48, 4, 4),  // Bottom
+            ],
+        },
+        // 右腿：4 × 12 × 4
+        CuboidSpec {
+            part: BodyPart::RightLeg,
+            pivot: Vec3::new(-2.04, -4.04, 0.0),
+            min_local: Vec3::new(-2.0, -12.0, -2.0),
+            max_local: Vec3::new(2.0, 0.0, 2.0),
+            rot_x: -pose.leg_swing,
+            rot_y: 0.0,
+            rot_z: 0.0,
+            faces: [
+                AtlasRect::new(4, 20, 4, 12),  // Front
+                AtlasRect::new(12, 20, 4, 12), // Back
+                AtlasRect::new(0, 20, 4, 12),  // Right (outer)
+                AtlasRect::new(8, 20, 4, 12),  // Left (inner)
+                AtlasRect::new(4, 16, 4, 4),   // Top
+                AtlasRect::new(8, 16, 4, 4),   // Bottom
+            ],
+        },
+        // 左腿（采用标准 64×64 独立区域）：4 × 12 × 4
+        CuboidSpec {
+            part: BodyPart::LeftLeg,
+            pivot: Vec3::new(2.04, -4.04, 0.0),
+            min_local: Vec3::new(-2.0, -12.0, -2.0),
+            max_local: Vec3::new(2.0, 0.0, 2.0),
+            rot_x: pose.leg_swing,
+            rot_y: 0.0,
+            rot_z: 0.0,
+            faces: [
+                AtlasRect::new(20, 52, 4, 12), // Front
+                AtlasRect::new(28, 52, 4, 12), // Back
+                AtlasRect::new(16, 52, 4, 12), // Right (inner)
+                AtlasRect::new(24, 52, 4, 12), // Left (outer)
+                AtlasRect::new(20, 48, 4, 4),  // Top
+                AtlasRect::new(24, 48, 4, 4),  // Bottom
+            ],
+        },
+    ]
+}
+
+impl CuboidSpec {
+    fn local_to_world(&self, local: Vec3) -> Vec3 {
+        let rotated = local
+            .rotate_x(self.rot_x)
+            .rotate_z(self.rot_z)
+            .rotate_y(self.rot_y);
+        self.pivot.add(rotated)
+    }
+
+    /// 返回指定面在局部空间的 4 个角点：`[top_left, top_right, bottom_right, bottom_left]`（从外部正视）。
+    /// 保证 `(v3 - v0) × (v1 - v0)` 始终严格指向长方体外侧。
+    fn face_local_corners(&self, dir: FaceDir) -> [Vec3; 4] {
+        let (x0, y0, z0) = (self.min_local.x, self.min_local.y, self.min_local.z);
+        let (x1, y1, z1) = (self.max_local.x, self.max_local.y, self.max_local.z);
+        match dir {
+            FaceDir::Front => [
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x0, y0, z1),
+            ],
+            FaceDir::Back => [
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+            ],
+            FaceDir::Right => [
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x0, y0, z0),
+            ],
+            FaceDir::Left => [
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y0, z1),
+            ],
+            FaceDir::Top => [
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            FaceDir::Bottom => [
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y0, z0),
+            ],
+        }
+    }
+}
+
+// ============================================================================
+// 背面剔除、方向光照与逐像素四边形深度排序
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct ProjectedQuad {
+    #[allow(dead_code)]
+    part: BodyPart,
+    #[allow(dead_code)]
+    face: FaceDir,
+    corners: [Pos2; 4],
+    uv: Pos2,
+    shade: Color32,
+    depth_sq: f32,
+}
+
+/// 依据相机空间外法线计算方向光 + 柔和环境补光 + 克制主题边缘润色。
+fn face_shade_color(normal_cam: Vec3, p: &Palette) -> Color32 {
+    let key_light = Vec3::new(-0.34, 0.54, 0.77).normalize();
+    let fill_light = Vec3::new(0.55, -0.15, 0.45).normalize();
+
+    let ndotl = normal_cam.dot(key_light).max(0.0);
+    let fill = normal_cam.dot(fill_light).max(0.0);
+    let top_bias = if normal_cam.y > 0.25 {
+        0.03 * normal_cam.y
+    } else if normal_cam.y < -0.25 {
+        0.06 * normal_cam.y
+    } else {
+        0.0
+    };
+    let lit = (0.58 + 0.37 * ndotl + 0.08 * fill + top_bias).clamp(0.54, 1.0);
+
+    // 掠射角叠加极轻的主题主色微边光，使角色自然融入当前主题预设而不喧宾夺主。
+    let rim = (1.0 - normal_cam.z.max(0.0)).powf(2.2);
+    let rim_strength = if p.is_dark { 0.08 } else { 0.045 } * rim;
+    let tint = theme::blend(Color32::WHITE, p.accent, rim_strength);
+
+    let r = ((tint.r() as f32) * lit).round().clamp(0.0, 255.0) as u8;
+    let g = ((tint.g() as f32) * lit).round().clamp(0.0, 255.0) as u8;
+    let b = ((tint.b() as f32) * lit).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(r, g, b)
+}
+
+fn is_face_visible(cam_corners: &[Vec3; 4], screen_corners: &[Pos2; 4]) -> Option<Vec3> {
+    let e_u = cam_corners[1].sub(cam_corners[0]);
+    let e_v = cam_corners[3].sub(cam_corners[0]);
+    let normal = e_v.cross(e_u).normalize();
+    let center = cam_corners[0]
+        .add(cam_corners[1])
+        .add(cam_corners[2])
+        .add(cam_corners[3])
+        .scale(0.25);
+    let to_camera = Vec3::new(0.0, 0.0, CAM_DIST).sub(center);
+    if normal.dot(to_camera) <= 0.0 {
+        return None;
+    }
+
+    // 同步核对屏幕 2D 绕向，剔除透视退化细缝面。
+    let s0 = screen_corners[0];
+    let s1 = screen_corners[1];
+    let s3 = screen_corners[3];
+    let cross_2d = (s1.x - s0.x) * (s3.y - s0.y) - (s1.y - s0.y) * (s3.x - s0.x);
+    if !cross_2d.is_finite() || cross_2d <= 1e-4 {
+        return None;
+    }
+    Some(normal)
+}
+
+/// 投影 6 个关节长方体的全部可见面，按像素单元切分并共享精确顶点避免接缝，
+/// 最后按相机距离降序（由远及近）排序输出。
+fn build_projected_quads(
+    atlas_rgba: &[u8],
+    pose: PoseAngles,
+    yaw: f32,
+    pitch: f32,
+    center: Pos2,
+    scale: f32,
+    p: &Palette,
+) -> Vec<ProjectedQuad> {
+    let cuboids = build_humanoid_cuboids(pose);
+    let mut quads = Vec::with_capacity(832);
+    let mut grid_cam: Vec<Vec3> = Vec::with_capacity(13 * 9);
+    let mut grid_scr: Vec<Pos2> = Vec::with_capacity(13 * 9);
+
+    for cuboid in &cuboids {
+        for (face_idx, &dir) in ALL_FACES.iter().enumerate() {
+            let local = cuboid.face_local_corners(dir);
+            let cam = [
+                world_to_camera(cuboid.local_to_world(local[0]), yaw, pitch),
+                world_to_camera(cuboid.local_to_world(local[1]), yaw, pitch),
+                world_to_camera(cuboid.local_to_world(local[2]), yaw, pitch),
+                world_to_camera(cuboid.local_to_world(local[3]), yaw, pitch),
+            ];
+            let scr = [
+                project_camera_point(cam[0], center, scale),
+                project_camera_point(cam[1], center, scale),
+                project_camera_point(cam[2], center, scale),
+                project_camera_point(cam[3], center, scale),
+            ];
+            let Some(normal) = is_face_visible(&cam, &scr) else {
+                continue;
+            };
+
+            let shade = face_shade_color(normal, p);
+            let region = cuboid.faces[face_idx];
+            let cols = region.w;
+            let rows = region.h;
+            let du = cam[1].sub(cam[0]).scale(1.0 / cols as f32);
+            let dv = cam[3].sub(cam[0]).scale(1.0 / rows as f32);
+
+            // 预计算该面的 (rows+1) × (cols+1) 规则投影格点，相邻像素共享位级一致端点，杜绝裂纹与 T 型接缝。
+            let stride = cols + 1;
+            grid_cam.clear();
+            grid_scr.clear();
+            for r in 0..=rows {
+                let row_origin = cam[0].add(dv.scale(r as f32));
+                for c in 0..=cols {
+                    let pt_cam = row_origin.add(du.scale(c as f32));
+                    let pt_scr = project_camera_point(pt_cam, center, scale);
+                    grid_cam.push(pt_cam);
+                    grid_scr.push(pt_scr);
+                }
+            }
+
+            for r in 0..rows {
+                let ty = region.v + r;
+                let v_center = (ty as f32 + 0.5) / ATLAS_SIZE as f32;
+                for c in 0..cols {
+                    let tx = region.u + c;
+                    let alpha_idx = (ty * ATLAS_SIZE + tx) * 4 + 3;
+                    if atlas_rgba.get(alpha_idx).copied().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let u_center = (tx as f32 + 0.5) / ATLAS_SIZE as f32;
+
+                    let i00 = r * stride + c;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + stride;
+                    let i11 = i01 + 1;
+
+                    let c00 = grid_scr[i00];
+                    let c10 = grid_scr[i10];
+                    let c11 = grid_scr[i11];
+                    let c01 = grid_scr[i01];
+                    if !(c00.x.is_finite()
+                        && c00.y.is_finite()
+                        && c10.x.is_finite()
+                        && c10.y.is_finite()
+                        && c11.x.is_finite()
+                        && c11.y.is_finite()
+                        && c01.x.is_finite()
+                        && c01.y.is_finite())
+                    {
+                        continue;
+                    }
+
+                    let q_center_cam = grid_cam[i00]
+                        .add(grid_cam[i10])
+                        .add(grid_cam[i11])
+                        .add(grid_cam[i01])
+                        .scale(0.25);
+                    let depth_sq = camera_distance_sq(q_center_cam);
+                    if !depth_sq.is_finite() {
+                        continue;
+                    }
+
+                    quads.push(ProjectedQuad {
+                        part: cuboid.part,
+                        face: dir,
+                        corners: [c00, c10, c11, c01],
+                        uv: pos2(u_center, v_center),
+                        shade,
+                        depth_sq,
+                    });
+                }
+            }
+        }
+    }
+
+    // 画家算法：距离相机更远（depth_sq 更大）的先绘制，更近的后绘制覆盖在前。
+    quads.sort_unstable_by(|a, b| b.depth_sq.total_cmp(&a.depth_sq));
+    quads
+}
+
+/// 将排序后的投影像素四边形装配为单个绑定 64×64 皮肤纹理的原生 `egui::Mesh`。
+fn build_skin_mesh(
+    texture: &TextureHandle,
+    quads: &[ProjectedQuad],
+    bounds: Rect,
+) -> Option<Mesh> {
+    if quads.is_empty() {
+        return None;
+    }
+    let mut mesh = Mesh::default();
+    mesh.texture_id = texture.id();
+    mesh.vertices.reserve(quads.len() * 4);
+    mesh.indices.reserve(quads.len() * 6);
+
+    for q in quads {
+        // 严格防溢出：确保所有顶点均有限并落在分配矩形内。
+        let clamp_pt = |pt: Pos2| {
+            pos2(
+                pt.x.clamp(bounds.left(), bounds.right()),
+                pt.y.clamp(bounds.top(), bounds.bottom()),
+            )
+        };
+        let p0 = clamp_pt(q.corners[0]);
+        let p1 = clamp_pt(q.corners[1]);
+        let p2 = clamp_pt(q.corners[2]);
+        let p3 = clamp_pt(q.corners[3]);
+
+        let base = mesh.vertices.len() as u32;
+        for pt in [p0, p1, p2, p3] {
+            mesh.vertices.push(Vertex {
+                pos: pt,
+                uv: q.uv,
+                color: q.shade,
+            });
+        }
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+
+    (!mesh.indices.is_empty()).then_some(mesh)
+}
+
+// ============================================================================
+// 柔和地面环境影与克制主题微光（无大灰框/硬边框）
+// ============================================================================
+
+fn premul_rgba(rgb: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    Color32::from_rgba_premultiplied(
+        (rgb.r() as f32 * a).round() as u8,
+        (rgb.g() as f32 * a).round() as u8,
+        (rgb.b() as f32 * a).round() as u8,
+        (255.0 * a).round() as u8,
+    )
+}
+
+fn build_radial_ellipse_mesh(
+    bounds: Rect,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    center_color: Color32,
+    mid_color: Color32,
+    segments: usize,
+) -> Option<Mesh> {
+    if !bounds.is_positive()
+        || !center.x.is_finite()
+        || !center.y.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || rx < 1.0
+        || ry < 0.8
+        || segments < 6
+    {
+        return None;
+    }
+
+    let clamp_pt = |pt: Pos2| {
+        pos2(
+            pt.x.clamp(bounds.left(), bounds.right()),
+            pt.y.clamp(bounds.top(), bounds.bottom()),
+        )
+    };
+
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(clamp_pt(center), center_color);
+
+    for i in 0..segments {
+        let ang = TAU * (i as f32 / segments as f32);
+        let (sa, ca) = ang.sin_cos();
+        let mid_pt = clamp_pt(pos2(center.x + rx * 0.52 * ca, center.y + ry * 0.52 * sa));
+        mesh.colored_vertex(mid_pt, mid_color);
+    }
+    for i in 0..segments {
+        let ang = TAU * (i as f32 / segments as f32);
+        let (sa, ca) = ang.sin_cos();
+        let out_pt = clamp_pt(pos2(center.x + rx * ca, center.y + ry * sa));
+        mesh.colored_vertex(out_pt, Color32::TRANSPARENT);
+    }
+
+    let seg_u32 = segments as u32;
+    let mid_start = 1_u32;
+    let out_start = 1 + seg_u32;
+    for i in 0..seg_u32 {
+        let next = (i + 1) % seg_u32;
+        mesh.add_triangle(0, mid_start + i, mid_start + next);
+        mesh.add_triangle(mid_start + i, out_start + i, out_start + next);
+        mesh.add_triangle(mid_start + i, out_start + next, mid_start + next);
+    }
+    Some(mesh)
+}
+
+fn build_ambient_glow_mesh(rect: Rect, center: Pos2, scale: f32, p: &Palette) -> Option<Mesh> {
+    let glow_center = pos2(center.x, center.y - 1.5 * scale);
+    let max_rx = (rect.width() * 0.44).max(0.0);
+    let max_ry = (rect.height() * 0.42).max(0.0);
+    let rx = (11.5 * scale).min(max_rx);
+    let ry = (14.5 * scale).min(max_ry);
+    let hue = theme::blend(p.accent, p.trail, 0.35);
+    let peak = if p.is_dark { 0.095 } else { 0.06 };
+    build_radial_ellipse_mesh(
+        rect,
+        glow_center,
+        rx,
+        ry,
+        premul_rgba(hue, peak),
+        premul_rgba(hue, peak * 0.42),
+        20,
+    )
+}
+
+fn build_ground_shadow_mesh(
+    rect: Rect,
+    center: Pos2,
+    scale: f32,
+    pitch: f32,
+    p: &Palette,
+) -> Option<Mesh> {
+    let foot_cam = world_to_camera(Vec3::new(0.0, -16.2, 0.0), 0.0, pitch);
+    let foot_scr = project_camera_point(foot_cam, center, scale);
+    let shadow_center = pos2(
+        center.x,
+        (foot_scr.y + 0.3 * scale).clamp(rect.top() + 2.0, rect.bottom() - 2.0),
+    );
+    let max_rx = (rect.width() * 0.42).max(0.0);
+    let max_ry = ((rect.bottom() - shadow_center.y).min(shadow_center.y - rect.top())).max(0.0);
+    let rx = (8.4 * scale).min(max_rx);
+    let flatness = (0.24 + 0.20 * pitch.abs().sin()).clamp(0.20, 0.42);
+    let ry = (rx * flatness).min(max_ry);
+
+    let shadow_rgb = if p.is_dark {
+        Color32::from_rgb(0x04, 0x07, 0x0e)
+    } else {
+        theme::blend(p.text, p.accent, 0.14)
+    };
+    let peak = if p.is_dark { 0.34 } else { 0.16 };
+    build_radial_ellipse_mesh(
+        rect,
+        shadow_center,
+        rx,
+        ry,
+        premul_rgba(shadow_rgb, peak),
+        premul_rgba(shadow_rgb, peak * 0.48),
+        20,
+    )
+}
+
+// ============================================================================
+// 每 Context + 账号标识纹理缓存（有界容量，多上下文完全隔离）
+// ============================================================================
+
+#[derive(Clone)]
+struct CachedAtlas {
+    seed_hash: u64,
+    rgba: Arc<[u8]>,
+    texture: TextureHandle,
+}
+
+#[derive(Clone, Default)]
+struct AtlasCache {
+    entries: Vec<CachedAtlas>,
+}
+
+fn get_or_create_atlas(ctx: &egui::Context, seed_hash: u64, player_seed: &str) -> CachedAtlas {
+    let cache_id = Id::new(ATLAS_CACHE_KEY);
+    if let Some(hit) = ctx.memory(|m| {
+        m.data
+            .get_temp::<AtlasCache>(cache_id)
+            .and_then(|c| c.entries.into_iter().find(|e| e.seed_hash == seed_hash))
+    }) {
+        return hit;
+    }
+
+    let rgba_vec = generate_explorer_skin_atlas(player_seed);
+    let color_image = ColorImage::from_rgba_unmultiplied([ATLAS_SIZE, ATLAS_SIZE], &rgba_vec);
+    let tex_name = format!("startrail-skin-atlas-{seed_hash:016x}");
+    let texture = ctx.load_texture(
+        tex_name,
+        ImageData::Color(Arc::new(color_image)),
+        TextureOptions::NEAREST,
+    );
+    let entry = CachedAtlas {
+        seed_hash,
+        rgba: Arc::from(rgba_vec.into_boxed_slice()),
+        texture,
+    };
+
+    ctx.memory_mut(|m| {
+        let mut cache = m.data.get_temp::<AtlasCache>(cache_id).unwrap_or_default();
+        cache.entries.retain(|e| e.seed_hash != seed_hash);
+        if cache.entries.len() >= MAX_CACHED_ATLASES {
+            cache.entries.remove(0);
+        }
+        cache.entries.push(entry.clone());
+        m.data.insert_temp(cache_id, cache);
+    });
+
+    entry
+}
+
+// ============================================================================
+// 原创「星轨探险家」64×64 像素皮肤图集生成器（零外部资源、确定性种子变化）
+// ============================================================================
+
+fn fnv1a_64(input: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in input.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Copy)]
+struct ExplorerPalette {
+    // 围巾、星徽与护腕点缀（按 player_seed 变化）
+    accent_hi: [u8; 3],
+    accent: [u8; 3],
+    accent_lo: [u8; 3],
+    eye_iris: [u8; 3],
+    // 头发层次
+    hair_hi: [u8; 3],
+    hair: [u8; 3],
+    hair_lo: [u8; 3],
+    // 皮肤层次
+    skin_hi: [u8; 3],
+    skin: [u8; 3],
+    skin_lo: [u8; 3],
+    cheek: [u8; 3],
+    mouth: [u8; 3],
+    // 探险外套、内搭、腰带、长裤、长靴与背包
+    coat_hi: [u8; 3],
+    coat: [u8; 3],
+    coat_lo: [u8; 3],
+    shirt_hi: [u8; 3],
+    shirt: [u8; 3],
+    star_glow: [u8; 3],
+    leather_hi: [u8; 3],
+    leather: [u8; 3],
+    leather_lo: [u8; 3],
+    brass: [u8; 3],
+    pants_hi: [u8; 3],
+    pants: [u8; 3],
+    pants_lo: [u8; 3],
+    boot_sole: [u8; 3],
+}
+
+fn explorer_palette_for_seed(player_seed: &str) -> ExplorerPalette {
+    let hash = fnv1a_64(player_seed);
+    let accent_idx = (hash % 8) as usize;
+    let hair_idx = ((hash >> 8) % 4) as usize;
+
+    // 8 套精心调制的星轨探险家围巾/眼眸点缀色板
+    let (accent_hi, accent, accent_lo, eye_iris, coat_hi, coat, coat_lo) = match accent_idx {
+        0 => (
+            // 星港钴蓝
+            [0x8e, 0xc2, 0xff], [0x58, 0x96, 0xeb], [0x33, 0x62, 0xb0],
+            [0x3a, 0x7a, 0xd4], [0x47, 0x58, 0x76], [0x34, 0x42, 0x5c], [0x24, 0x2f, 0x45],
+        ),
+        1 => (
+            // 青森极光青
+            [0x7d, 0xeb, 0xd8], [0x39, 0xc6, 0xb0], [0x1f, 0x82, 0x74],
+            [0x24, 0x99, 0x89], [0x3f, 0x59, 0x61], [0x2e, 0x44, 0x4c], [0x20, 0x31, 0x38],
+        ),
+        2 => (
+            // 琥珀地平线
+            [0xfb, 0xc6, 0x7c], [0xec, 0x9a, 0x42], [0xb0, 0x62, 0x1e],
+            [0xc8, 0x76, 0x26], [0x54, 0x4b, 0x48], [0x3f, 0x37, 0x35], [0x2c, 0x26, 0x25],
+        ),
+        3 => (
+            // 暮紫星云
+            [0xc9, 0xad, 0xff], [0x9f, 0x78, 0xf2], [0x68, 0x46, 0xb8],
+            [0x7f, 0x57, 0xd6], [0x4b, 0x46, 0x69], [0x38, 0x34, 0x52], [0x27, 0x24, 0x3d],
+        ),
+        4 => (
+            // 珊瑚彗星
+            [0xfc, 0xa2, 0xb0], [0xe6, 0x67, 0x7c], [0xa8, 0x3a, 0x4e],
+            [0xc9, 0x4e, 0x64], [0x46, 0x50, 0x6b], [0x33, 0x3c, 0x54], [0x23, 0x2a, 0x3d],
+        ),
+        5 => (
+            // 松翠林影
+            [0x86, 0xe8, 0xa8], [0x44, 0xc7, 0x78], [0x26, 0x85, 0x4d],
+            [0x2f, 0x9e, 0x5e], [0x43, 0x57, 0x59], [0x31, 0x43, 0x46], [0x22, 0x30, 0x33],
+        ),
+        6 => (
+            // 冰川晴空
+            [0x8d, 0xdf, 0xfc], [0x4c, 0xbe, 0xeb], [0x28, 0x7f, 0xad],
+            [0x2f, 0x96, 0xc7], [0x44, 0x56, 0x6e], [0x32, 0x42, 0x57], [0x23, 0x2f, 0x40],
+        ),
+        _ => (
+            // 暮霞玫金
+            [0xf7, 0xb5, 0xc9], [0xde, 0x7c, 0x9e], [0x9e, 0x48, 0x68],
+            [0xb8, 0x5c, 0x7f], [0x4c, 0x4a, 0x66], [0x38, 0x37, 0x4f], [0x27, 0x26, 0x3a],
+        ),
+    };
+
+    let (hair_hi, hair, hair_lo) = match hair_idx {
+        0 => ([0x73, 0x4f, 0x3b], [0x54, 0x37, 0x28], [0x3b, 0x25, 0x1b]), // 暖栗棕
+        1 => ([0x59, 0x4a, 0x44], [0x3f, 0x34, 0x30], [0x2b, 0x23, 0x21]), // 深焙褐
+        2 => ([0x8a, 0x5c, 0x3e], [0x69, 0x42, 0x2b], [0x4a, 0x2d, 0x1d]), // 暖橡木
+        _ => ([0x4c, 0x53, 0x66], [0x35, 0x3b, 0x4a], [0x23, 0x28, 0x34]), // 星夜蓝灰
+    };
+
+    ExplorerPalette {
+        accent_hi,
+        accent,
+        accent_lo,
+        eye_iris,
+        hair_hi,
+        hair,
+        hair_lo,
+        skin_hi: [0xf4, 0xd4, 0xb6],
+        skin: [0xe6, 0xbd, 0x9a],
+        skin_lo: [0xc9, 0x9a, 0x76],
+        cheek: [0xe2, 0xa4, 0x92],
+        mouth: [0xb4, 0x7c, 0x64],
+        coat_hi,
+        coat,
+        coat_lo,
+        shirt_hi: [0xe9, 0xee, 0xf6],
+        shirt: [0xcf, 0xd8, 0xe6],
+        star_glow: [0xf6, 0xf9, 0xff],
+        leather_hi: [0x88, 0x61, 0x45],
+        leather: [0x68, 0x48, 0x32],
+        leather_lo: [0x48, 0x31, 0x22],
+        brass: [0xe8, 0xc3, 0x6c],
+        pants_hi: [0x55, 0x63, 0x7c],
+        pants: [0x41, 0x4d, 0x63],
+        pants_lo: [0x2f, 0x38, 0x4a],
+        boot_sole: [0x2a, 0x21, 0x1c],
+    }
+}
+
+struct AtlasCanvas {
+    rgba: Vec<u8>,
+}
+
+impl AtlasCanvas {
+    fn new() -> Self {
+        Self {
+            rgba: vec![0u8; ATLAS_SIZE * ATLAS_SIZE * 4],
+        }
+    }
+
+    fn set(&mut self, x: usize, y: usize, rgb: [u8; 3]) {
+        if x < ATLAS_SIZE && y < ATLAS_SIZE {
+            let i = (y * ATLAS_SIZE + x) * 4;
+            self.rgba[i] = rgb[0];
+            self.rgba[i + 1] = rgb[1];
+            self.rgba[i + 2] = rgb[2];
+            self.rgba[i + 3] = 255;
+        }
+    }
+
+    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: [u8; 3]) {
+        for dy in 0..h {
+            for dx in 0..w {
+                self.set(x + dx, y + dy, rgb);
+            }
+        }
+    }
+}
+
+/// 生成标准 64×64 Minecraft 兼容「星轨探险家」原创像素皮肤（返回 `64 * 64 * 4` RGBA 字节）。
+fn generate_explorer_skin_atlas(player_seed: &str) -> Vec<u8> {
+    let pal = explorer_palette_for_seed(player_seed);
+    let mut c = AtlasCanvas::new();
+
+    paint_head_atlas(&mut c, &pal);
+    paint_torso_atlas(&mut c, &pal);
+    paint_arm_atlas(&mut c, &pal, 40, 16, false); // Right Arm
+    paint_arm_atlas(&mut c, &pal, 32, 48, true);  // Left Arm (带腕部星轨罗盘)
+    paint_leg_atlas(&mut c, &pal, 0, 16, false);  // Right Leg
+    paint_leg_atlas(&mut c, &pal, 16, 48, true);  // Left Leg
+
+    c.rgba
+}
+
+fn paint_head_atlas(c: &mut AtlasCanvas, p: &ExplorerPalette) {
+    // 1) 顶部头发 (8, 0) 8×8：自然分层发丝与柔和顶光
+    c.fill(8, 0, 8, 8, p.hair);
+    for x in 8..16 {
+        c.set(x, 0, p.hair_lo);
+        c.set(x, 7, p.hair_lo);
+    }
+    for &(dx, dy) in &[
+        (1, 1), (2, 1), (4, 1), (5, 2), (2, 3), (3, 3), (5, 4), (1, 5), (4, 5), (2, 6), (5, 6),
+    ] {
+        c.set(8 + dx, dy, p.hair_hi);
+    }
+    for &(dx, dy) in &[(0, 2), (7, 2), (3, 4), (6, 5), (0, 6), (7, 6)] {
+        c.set(8 + dx, dy, p.hair_lo);
+    }
+
+    // 2) 底面下颌 (16, 0) 8×8
+    c.fill(16, 0, 8, 8, p.skin_lo);
+    c.fill(17, 1, 6, 5, p.skin);
+
+    // 3) 正面脸庞 (8, 8) 8×8：自然刘海 + 环绕式星轨探险额带 + 传神像素双眸 + 温和微笑
+    c.fill(8, 8, 8, 8, p.skin);
+    // Row 0: 顶部刘海
+    for dx in 0..8 {
+        c.set(8 + dx, 8, if dx % 3 == 1 { p.hair_hi } else { p.hair });
+    }
+    // Row 1: 360° 连续环绕的探险额带与中央星辉饰扣
+    c.set(8, 9, p.accent_lo);
+    c.set(9, 9, p.accent);
+    c.set(10, 9, p.accent);
+    c.set(11, 9, p.star_glow);
+    c.set(12, 9, p.accent_hi);
+    c.set(13, 9, p.accent);
+    c.set(14, 9, p.accent);
+    c.set(15, 9, p.accent_lo);
+    // Row 2: 鬓角与额头高光
+    c.set(8, 10, p.hair);
+    c.set(9, 10, p.hair_lo);
+    c.set(10, 10, p.skin_hi);
+    c.set(11, 10, p.skin_hi);
+    c.set(12, 10, p.skin);
+    c.set(13, 10, p.skin);
+    c.set(14, 10, p.skin_lo);
+    c.set(15, 10, p.hair);
+    // Row 3: 经典 Minecraft 风格像素眼睛
+    c.set(8, 11, p.hair_lo);
+    c.set(9, 11, [0xf7, 0xf9, 0xfc]);  // 左眼眼白
+    c.set(10, 11, p.eye_iris);          // 左眼虹膜
+    c.set(11, 11, p.skin_hi);           // 鼻梁高光
+    c.set(12, 11, p.skin);
+    c.set(13, 11, p.eye_iris);          // 右眼虹膜
+    c.set(14, 11, [0xf7, 0xf9, 0xfc]);  // 右眼眼白
+    c.set(15, 11, p.hair_lo);
+    // Row 4: 脸颊微红与鼻尖
+    c.set(8, 12, p.skin_lo);
+    c.set(9, 12, p.cheek);
+    c.set(10, 12, p.skin);
+    c.set(11, 12, p.skin_hi);
+    c.set(12, 12, p.skin_hi);
+    c.set(13, 12, p.skin);
+    c.set(14, 12, p.cheek);
+    c.set(15, 12, p.skin_lo);
+    // Row 5: 友善克制像素嘴角
+    c.set(8, 13, p.skin_lo);
+    c.set(11, 13, p.mouth);
+    c.set(12, 13, p.mouth);
+    c.set(15, 13, p.skin_lo);
+    // Row 6-7: 下颌轮廓阴影
+    c.set(8, 14, p.skin_lo);
+    c.set(15, 14, p.skin_lo);
+    for dx in 0..8 {
+        c.set(8 + dx, 15, if dx == 0 || dx == 7 { p.skin_lo } else { p.skin });
+    }
+    c.set(11, 15, p.skin_lo);
+    c.set(12, 15, p.skin_lo);
+
+    // 4) 右侧面 (0, 8) 8×8：col 7 接正面左缘，col 0 接背面右缘
+    c.fill(0, 8, 8, 8, p.skin);
+    c.fill(0, 8, 8, 3, p.hair);
+    c.fill(0, 11, 4, 3, p.hair);
+    c.fill(0, 14, 3, 1, p.hair_lo);
+    for dx in 0..8 {
+        c.set(dx, 9, p.accent_lo);
+    }
+    c.set(6, 9, p.brass); // 侧边护目带黄铜扣
+    c.set(2, 8, p.hair_hi);
+    c.set(5, 8, p.hair_hi);
+    c.set(1, 12, p.hair_lo);
+    c.set(4, 12, p.skin_lo); // 耳部轮廓
+    c.set(5, 12, p.skin_hi);
+    for dx in 0..8 {
+        c.set(dx, 15, p.skin_lo);
+    }
+
+    // 5) 左侧面 (16, 8) 8×8：col 0 接正面右缘，col 7 接背面左缘
+    c.fill(16, 8, 8, 8, p.skin);
+    c.fill(16, 8, 8, 3, p.hair);
+    c.fill(20, 11, 4, 3, p.hair);
+    c.fill(21, 14, 3, 1, p.hair_lo);
+    for dx in 0..8 {
+        c.set(16 + dx, 9, p.accent_lo);
+    }
+    c.set(17, 9, p.brass); // 侧边护目带黄铜扣
+    c.set(18, 8, p.hair_hi);
+    c.set(21, 8, p.hair_hi);
+    c.set(22, 12, p.hair_lo);
+    c.set(18, 12, p.skin_hi); // 耳部轮廓
+    c.set(19, 12, p.skin_lo);
+    for dx in 0..8 {
+        c.set(16 + dx, 15, p.skin_lo);
+    }
+
+    // 6) 背面头发 (24, 8) 8×8
+    c.fill(24, 8, 8, 6, p.hair);
+    c.fill(24, 14, 8, 2, p.skin_lo);
+    for dx in 0..8 {
+        c.set(24 + dx, 9, p.accent_lo);
+    }
+    c.set(27, 9, p.brass);
+    c.set(28, 9, p.brass);
+    for &(dx, dy) in &[(1, 0), (3, 0), (6, 0), (2, 2), (5, 2), (1, 4), (4, 4), (6, 3)] {
+        c.set(24 + dx, 8 + dy, p.hair_hi);
+    }
+    for dx in 0..8 {
+        if dx % 2 == 0 {
+            c.set(24 + dx, 13, p.hair_lo);
+        }
+    }
+    c.set(24, 14, p.hair_lo);
+    c.set(31, 14, p.hair_lo);
+}
+
+fn paint_torso_atlas(c: &mut AtlasCanvas, p: &ExplorerPalette) {
+    // 顶面 (20, 16) 8×4 与底面 (28, 16) 8×4
+    c.fill(20, 16, 8, 4, p.coat_hi);
+    c.fill(22, 17, 4, 2, p.accent);
+    c.fill(28, 16, 8, 4, p.coat_lo);
+
+    // 正面 (20, 20) 8×12：主题色探险围巾 + 星轨外套 + 胸前四芒星徽 + 皮带黄铜扣
+    c.fill(20, 20, 8, 12, p.coat);
+    // 左右边缘衣褶阴影
+    for dy in 2..12 {
+        c.set(20, 20 + dy, p.coat_lo);
+        c.set(27, 20 + dy, p.coat_lo);
+    }
+    // 浅色内搭中轴
+    c.fill(23, 22, 2, 7, p.shirt);
+    c.set(23, 22, p.shirt_hi);
+    c.set(24, 22, p.shirt_hi);
+    // 外套翻领高光
+    for dy in 2..9 {
+        c.set(22, 20 + dy, p.coat_hi);
+        c.set(25, 20 + dy, p.coat_hi);
+    }
+    // 顶部星轨围巾（行 0-1）及垂落围巾尾（行 2-3）
+    for dx in 0..8 {
+        c.set(20 + dx, 20, p.accent_hi);
+        c.set(20 + dx, 21, p.accent);
+    }
+    c.set(20, 21, p.accent_lo);
+    c.set(27, 21, p.accent_lo);
+    c.set(21, 22, p.accent);
+    c.set(21, 23, p.accent_lo);
+    // 胸口原创星轨四芒星徽（完整菱形四芒星）
+    c.set(25, 23, p.star_glow);
+    c.set(24, 24, p.star_glow);
+    c.set(25, 24, p.accent_hi);
+    c.set(26, 24, p.star_glow);
+    c.set(25, 25, p.star_glow);
+    // 第 9 行：探险皮带 + 中央黄铜扣
+    for dx in 0..8 {
+        c.set(20 + dx, 29, p.leather);
+    }
+    c.set(20, 29, p.leather_lo);
+    c.set(27, 29, p.leather_lo);
+    c.set(23, 29, p.brass);
+    c.set(24, 29, p.brass);
+    // 第 10-11 行：外套下摆与高光边
+    for dx in 0..8 {
+        c.set(20 + dx, 30, if dx == 3 || dx == 4 { p.coat_lo } else { p.coat_hi });
+        c.set(20 + dx, 31, p.coat_lo);
+    }
+    c.set(21, 31, p.accent_lo);
+    c.set(26, 31, p.accent_lo);
+
+    // 背面 (32, 20) 8×12：围巾肩折 + 精致星图探险背包 + 星晶扣
+    c.fill(32, 20, 8, 12, p.coat);
+    for dx in 0..8 {
+        c.set(32 + dx, 20, p.accent);
+        c.set(32 + dx, 21, p.accent_lo);
+    }
+    // 背包主体（6×7，位于行 2..9，列 1..7）
+    c.fill(33, 22, 6, 7, p.leather);
+    for dx in 0..6 {
+        c.set(33 + dx, 22, p.leather_hi);
+        c.set(33 + dx, 28, p.leather_lo);
+    }
+    for dy in 0..7 {
+        c.set(33, 22 + dy, p.leather_lo);
+        c.set(38, 22 + dy, p.leather_lo);
+    }
+    // 背包上盖折痕与星轨发光水晶扣
+    for dx in 1..5 {
+        c.set(33 + dx, 24, p.leather_lo);
+    }
+    c.set(35, 24, p.brass);
+    c.set(36, 24, p.brass);
+    c.set(35, 25, p.accent_hi);
+    c.set(36, 25, p.accent);
+    c.set(35, 26, p.star_glow);
+    // 背面腰带与衣摆
+    for dx in 0..8 {
+        c.set(32 + dx, 29, p.leather_lo);
+        c.set(32 + dx, 31, p.coat_lo);
+    }
+
+    // 躯干左右两侧 (16, 20) 4×12 与 (28, 20) 4×12
+    for base_u in [16usize, 28usize] {
+        c.fill(base_u, 20, 4, 12, p.coat);
+        for dx in 0..4 {
+            c.set(base_u + dx, 20, p.accent);
+            c.set(base_u + dx, 21, p.accent_lo);
+            c.set(base_u + dx, 29, p.leather);
+            c.set(base_u + dx, 31, p.coat_lo);
+        }
+        for dy in 2..9 {
+            c.set(base_u, 20 + dy, p.coat_lo);
+            c.set(base_u + 3, 20 + dy, p.coat_lo);
+        }
+    }
+}
+
+fn paint_arm_atlas(
+    c: &mut AtlasCanvas,
+    p: &ExplorerPalette,
+    base_u: usize,
+    base_v: usize,
+    is_left_arm: bool,
+) {
+    // 顶面肩头 (base_u+4, base_v) 4×4，底面手心 (base_u+8, base_v) 4×4
+    c.fill(base_u + 4, base_v, 4, 4, p.coat_hi);
+    c.fill(base_u + 8, base_v, 4, 4, p.skin_lo);
+
+    // 四个竖面：Right(0), Front(4), Left(8), Back(12)，各 4×12
+    for face_offset in [0usize, 4, 8, 12] {
+        let u = base_u + face_offset;
+        let v = base_v + 4;
+        // 肩章与长袖（行 0..8）
+        c.fill(u, v, 4, 8, p.coat);
+        for dx in 0..4 {
+            c.set(u + dx, v, p.coat_hi);
+            c.set(u + dx, v + 2, p.accent);      // 肩袖星轨饰条
+            c.set(u + dx, v + 5, p.coat_lo);     // 肘部褶皱
+            c.set(u + dx, v + 7, p.leather);     // 皮革护腕
+        }
+        // 外侧袖口边缘高光
+        c.set(u, v + 1, p.coat_lo);
+        c.set(u + 3, v + 1, p.coat_hi);
+        // 腕部点缀（左臂外/正面嵌一枚微缩黄铜星盘）
+        if is_left_arm && (face_offset == 4 || face_offset == 8) {
+            c.set(u + 1, v + 7, p.brass);
+            c.set(u + 2, v + 7, p.accent_hi);
+        } else {
+            c.set(u + 1, v + 7, p.leather_hi);
+        }
+        // 行 8：半指手套袖口
+        for dx in 0..4 {
+            c.set(u + dx, v + 8, p.leather_lo);
+        }
+        // 行 9..12：温暖像素手部
+        c.fill(u, v + 9, 4, 3, p.skin);
+        c.set(u, v + 9, p.skin_lo);
+        c.set(u + 3, v + 9, p.skin_hi);
+        for dx in 0..4 {
+            c.set(u + dx, v + 11, p.skin_lo);
+        }
+    }
+}
+
+fn paint_leg_atlas(
+    c: &mut AtlasCanvas,
+    p: &ExplorerPalette,
+    base_u: usize,
+    base_v: usize,
+    is_left_leg: bool,
+) {
+    // 顶面腰际 (base_u+4, base_v) 4×4，底面靴底 (base_u+8, base_v) 4×4
+    c.fill(base_u + 4, base_v, 4, 4, p.pants_lo);
+    c.fill(base_u + 8, base_v, 4, 4, p.boot_sole);
+
+    // 四个竖面：Right(0), Front(4), Left(8), Back(12)，各 4×12
+    for face_offset in [0usize, 4, 8, 12] {
+        let u = base_u + face_offset;
+        let v = base_v + 4;
+        // 探险长裤（行 0..8）
+        c.fill(u, v, 4, 8, p.pants);
+        for dy in 0..8 {
+            c.set(u, v + dy, p.pants_lo);
+            c.set(u + 3, v + dy, if dy % 2 == 0 { p.pants_hi } else { p.pants });
+        }
+        // 膝部护垫细节（正面）
+        if face_offset == 4 {
+            c.set(u + 1, v + 4, p.pants_hi);
+            c.set(u + 2, v + 4, p.pants_hi);
+            c.set(u + 1, v + 5, p.pants_lo);
+            c.set(u + 2, v + 5, p.pants_lo);
+        }
+        // 外侧腿袋微饰
+        let outer_side = if is_left_leg { 8 } else { 0 };
+        if face_offset == outer_side {
+            c.set(u + 1, v + 2, p.leather);
+            c.set(u + 2, v + 2, p.leather);
+            c.set(u + 1, v + 3, p.leather_lo);
+            c.set(u + 2, v + 3, p.leather_lo);
+        }
+        // 行 8：靴口折边（带细微主题点缀）
+        for dx in 0..4 {
+            c.set(u + dx, v + 8, p.leather_hi);
+        }
+        if face_offset == 4 {
+            c.set(u + 1, v + 8, p.accent);
+            c.set(u + 2, v + 8, p.accent);
+        }
+        // 行 9..11：系带探险皮靴
+        c.fill(u, v + 9, 4, 2, p.leather);
+        c.set(u, v + 9, p.leather_lo);
+        c.set(u + 3, v + 10, p.leather_lo);
+        if face_offset == 4 {
+            c.set(u + 1, v + 9, p.brass);
+            c.set(u + 2, v + 10, p.leather_hi);
+        }
+        // 行 11：厚实深色靴底
+        for dx in 0..4 {
+            c.set(u + dx, v + 11, p.boot_sole);
+        }
+    }
+}
+
+// ============================================================================
+// 单元测试
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme;
+    use egui::{Context, Event, Modifiers, PointerButton, RawInput};
+    use startrail_core::model::{AppearancePreset, AppearanceSettings, ThemeMode};
+
+    fn run_preview_frame(
+        ctx: &Context,
+        preview: &mut SkinPreview,
+        p: &Palette,
+        size: [f32; 2],
+        height: f32,
+        reduced_motion: bool,
+        seed: &str,
+        time: f64,
+        events: Vec<Event>,
+    ) -> (egui::FullOutput, usize) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            time: Some(time),
+            max_texture_side: Some(4096),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(screen)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            preview.draw(&mut child, p, height, reduced_motion, seed);
+        });
+        let mut atlas_uploads = 0usize;
+        for (_id, deltas) in &out.textures_delta.set {
+            for d in deltas {
+                let ImageData::Color(img) = &d.image;
+                if img.resolution() == [ATLAS_SIZE, ATLAS_SIZE] {
+                    atlas_uploads += 1;
+                }
+            }
+        }
+        out.textures_delta.clear();
+        (out, atlas_uploads)
+    }
+
+    #[test]
+    fn humanoid_has_six_articulated_cuboids_with_minecraft_proportions() {
+        let cuboids = build_humanoid_cuboids(PoseAngles::calm_static());
+        assert_eq!(cuboids.len(), 6);
+
+        let dims = |c: &CuboidSpec| {
+            let d = c.max_local.sub(c.min_local);
+            (d.x.round() as i32, d.y.round() as i32, d.z.round() as i32)
+        };
+        assert_eq!(cuboids[0].part, BodyPart::Head);
+        assert_eq!(dims(&cuboids[0]), (8, 8, 8));
+        assert_eq!(cuboids[1].part, BodyPart::Torso);
+        assert_eq!(dims(&cuboids[1]), (8, 12, 4));
+        assert_eq!(cuboids[2].part, BodyPart::RightArm);
+        assert_eq!(dims(&cuboids[2]), (4, 12, 4));
+        assert_eq!(cuboids[3].part, BodyPart::LeftArm);
+        assert_eq!(dims(&cuboids[3]), (4, 12, 4));
+        assert_eq!(cuboids[4].part, BodyPart::RightLeg);
+        assert_eq!(dims(&cuboids[4]), (4, 12, 4));
+        assert_eq!(cuboids[5].part, BodyPart::LeftLeg);
+        assert_eq!(dims(&cuboids[5]), (4, 12, 4));
+
+        // 核验每个面的外法线严格朝外。
+        for c in &cuboids {
+            let center = c.min_local.add(c.max_local).scale(0.5);
+            for &dir in &ALL_FACES {
+                let corners = c.face_local_corners(dir);
+                let face_center = corners[0]
+                    .add(corners[1])
+                    .add(corners[2])
+                    .add(corners[3])
+                    .scale(0.25);
+                let normal = corners[3]
+                    .sub(corners[0])
+                    .cross(corners[1].sub(corners[0]));
+                assert!(
+                    normal.dot(face_center.sub(center)) > 0.0,
+                    "{:?} {:?} 法线未朝向长方体外侧",
+                    c.part,
+                    dir
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projection_geometry_and_backface_culling_match_camera_orientation() {
+        let p = theme::for_mode(ThemeMode::Dark);
+        let atlas = generate_explorer_skin_atlas("StarTrailExplorer");
+        let center = pos2(140.0, 100.0);
+        let scale = 4.0;
+
+        // 正视 (yaw = 0, pitch = 0)：正面可见、背面剔除；头在躯干上、躯干在腿上；左右臂分列两侧。
+        let front_quads = build_projected_quads(&atlas, PoseAngles::calm_static(), 0.0, 0.0, center, scale, &p);
+        assert!(front_quads.iter().any(|q| q.part == BodyPart::Head && q.face == FaceDir::Front));
+        assert!(!front_quads.iter().any(|q| q.part == BodyPart::Torso && q.face == FaceDir::Back));
+
+        let avg_y = |part: BodyPart| -> f32 {
+            let ys: Vec<f32> = front_quads
+                .iter()
+                .filter(|q| q.part == part)
+                .map(|q| (q.corners[0].y + q.corners[2].y) * 0.5)
+                .collect();
+            assert!(!ys.is_empty());
+            ys.iter().sum::<f32>() / ys.len() as f32
+        };
+        let avg_x = |quads: &[ProjectedQuad], part: BodyPart| -> f32 {
+            let xs: Vec<f32> = quads
+                .iter()
+                .filter(|q| q.part == part)
+                .map(|q| (q.corners[0].x + q.corners[2].x) * 0.5)
+                .collect();
+            assert!(!xs.is_empty());
+            xs.iter().sum::<f32>() / xs.len() as f32
+        };
+        assert!(avg_y(BodyPart::Head) < avg_y(BodyPart::Torso));
+        assert!(avg_y(BodyPart::Torso) < avg_y(BodyPart::RightLeg));
+        assert!(avg_x(&front_quads, BodyPart::RightArm) < center.x);
+        assert!(avg_x(&front_quads, BodyPart::LeftArm) > center.x);
+
+        // 转身 180° (yaw = PI)：背面可见、正面剔除，且左右臂在屏幕左右互换。
+        let back_quads = build_projected_quads(&atlas, PoseAngles::calm_static(), PI, 0.0, center, scale, &p);
+        assert!(back_quads.iter().any(|q| q.part == BodyPart::Torso && q.face == FaceDir::Back));
+        assert!(!back_quads.iter().any(|q| q.part == BodyPart::Torso && q.face == FaceDir::Front));
+        assert!(avg_x(&back_quads, BodyPart::RightArm) > center.x);
+        assert!(avg_x(&back_quads, BodyPart::LeftArm) < center.x);
+
+        // 俯视与仰视切换顶面/底面可见性。
+        let top_quads = build_projected_quads(&atlas, PoseAngles::calm_static(), 0.0, 0.55, center, scale, &p);
+        assert!(top_quads.iter().any(|q| q.part == BodyPart::Head && q.face == FaceDir::Top));
+        assert!(!top_quads.iter().any(|q| q.part == BodyPart::Head && q.face == FaceDir::Bottom));
+
+        let bot_quads = build_projected_quads(&atlas, PoseAngles::calm_static(), 0.0, -0.55, center, scale, &p);
+        assert!(bot_quads.iter().any(|q| q.part == BodyPart::Head && q.face == FaceDir::Bottom));
+        assert!(!bot_quads.iter().any(|q| q.part == BodyPart::Head && q.face == FaceDir::Top));
+
+        // 透视近大远小校验：同一横向偏移，更靠近相机的点在屏幕偏移更大。
+        let near_pt = project_camera_point(Vec3::new(4.0, 0.0, 4.0), center, scale);
+        let far_pt = project_camera_point(Vec3::new(4.0, 0.0, -4.0), center, scale);
+        assert!(near_pt.x - center.x > far_pt.x - center.x);
+    }
+
+    #[test]
+    fn depth_ordering_draws_back_to_front_for_all_angles() {
+        let p = theme::for_mode(ThemeMode::Dark);
+        let atlas = generate_explorer_skin_atlas("DepthCheck");
+        let center = pos2(140.0, 100.0);
+        let scale = 4.0;
+
+        for (yaw, pitch) in [
+            (0.0, 0.0),
+            (0.6, 0.25),
+            (-0.7, -0.3),
+            (std::f32::consts::FRAC_PI_2, 0.1),
+            (-std::f32::consts::FRAC_PI_2, 0.1),
+            (PI, 0.2),
+        ] {
+            let quads = build_projected_quads(&atlas, PoseAngles::idle_animated(0.8), yaw, pitch, center, scale, &p);
+            assert!(!quads.is_empty());
+            for pair in quads.windows(2) {
+                assert!(
+                    pair[0].depth_sq >= pair[1].depth_sq,
+                    "深度排序必须由远及近 (yaw={yaw}, pitch={pitch}): {} < {}",
+                    pair[0].depth_sq,
+                    pair[1].depth_sq
+                );
+            }
+        }
+
+        // 正右侧视 (yaw = +PI/2)：右臂最靠近相机，应在躯干之后绘制；左臂最远，应最先绘制。
+        let right_side = build_projected_quads(
+            &atlas,
+            PoseAngles::calm_static(),
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+            center,
+            scale,
+            &p,
+        );
+        let mean_idx = |part: BodyPart| -> f32 {
+            let idxs: Vec<usize> = right_side
+                .iter()
+                .enumerate()
+                .filter_map(|(i, q)| (q.part == part).then_some(i))
+                .collect();
+            assert!(!idxs.is_empty());
+            idxs.iter().sum::<usize>() as f32 / idxs.len() as f32
+        };
+        assert!(mean_idx(BodyPart::LeftArm) < mean_idx(BodyPart::Torso));
+        assert!(mean_idx(BodyPart::Torso) < mean_idx(BodyPart::RightArm));
+    }
+
+    #[test]
+    fn yaw_pitch_clamping_reduced_motion_and_manual_drag_work() {
+        let p = theme::for_mode(ThemeMode::Dark);
+        let ctx = Context::default();
+        let mut preview = SkinPreview::default();
+
+        // 1) 正常动效模式：时间推进时缓慢自转，大时间跨度被钳制在 MAX_FRAME_DT 内。
+        let initial_yaw = preview.yaw;
+        let _ = run_preview_frame(&ctx, &mut preview, &p, [260.0, 180.0], 180.0, false, "Alex", 0.0, vec![]);
+        let _ = run_preview_frame(&ctx, &mut preview, &p, [260.0, 180.0], 180.0, false, "Alex", 0.05, vec![]);
+        let after_step = preview.yaw;
+        assert!(after_step > initial_yaw, "开启正常动效时应缓慢自转");
+        let _ = run_preview_frame(&ctx, &mut preview, &p, [260.0, 180.0], 180.0, false, "Alex", 100.0, vec![]);
+        let jump_delta = (preview.yaw - after_step).abs();
+        assert!(
+            jump_delta <= MAX_FRAME_DT * AUTO_ROTATE_RAD_PER_SEC + 1e-4,
+            "单帧时间差应被合理钳制，避免跳变: {jump_delta}"
+        );
+
+        // 2) 减少动效模式：时间推进时绝不自转，也不推进摆动相位。
+        let frozen_yaw = preview.yaw;
+        let frozen_phase = preview.pose_phase;
+        let _ = run_preview_frame(&ctx, &mut preview, &p, [260.0, 180.0], 180.0, true, "Alex", 101.0, vec![]);
+        let _ = run_preview_frame(&ctx, &mut preview, &p, [260.0, 180.0], 180.0, true, "Alex", 105.0, vec![]);
+        assert_eq!(preview.yaw, frozen_yaw);
+        assert_eq!(preview.pose_phase, frozen_phase);
+
+        // 3) 即使在减少动效模式下，鼠标拖拽依然实时旋转 yaw/pitch 且严格钳制俯仰角。
+        let start = pos2(130.0, 90.0);
+        let mid = pos2(160.0, 105.0);
+        let dragged = pos2(190.0, 120.0);
+        let _ = run_preview_frame(
+            &ctx,
+            &mut preview,
+            &p,
+            [260.0, 180.0],
+            180.0,
+            true,
+            "Alex",
+            105.05,
+            vec![Event::PointerMoved(start)],
+        );
+        let _ = run_preview_frame(
+            &ctx,
+            &mut preview,
+            &p,
+            [260.0, 180.0],
+            180.0,
+            true,
+            "Alex",
+            105.10,
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_preview_frame(
+            &ctx,
+            &mut preview,
+            &p,
+            [260.0, 180.0],
+            180.0,
+            true,
+            "Alex",
+            105.14,
+            vec![Event::PointerMoved(mid)],
+        );
+        let _ = run_preview_frame(
+            &ctx,
+            &mut preview,
+            &p,
+            [260.0, 180.0],
+            180.0,
+            true,
+            "Alex",
+            105.18,
+            vec![Event::PointerMoved(dragged)],
+        );
+        let _ = run_preview_frame(
+            &ctx,
+            &mut preview,
+            &p,
+            [260.0, 180.0],
+            180.0,
+            true,
+            "Alex",
+            105.22,
+            vec![Event::PointerButton {
+                pos: dragged,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            (preview.yaw - frozen_yaw).abs() > 0.3,
+            "减少动效模式下拖拽仍应旋转 yaw"
+        );
+        assert!(preview.pitch > DEFAULT_PITCH);
+
+        // 重置视角恢复默认姿态。
+        preview.reset_view();
+        assert_eq!(preview.yaw, DEFAULT_YAW);
+        assert_eq!(preview.pitch, DEFAULT_PITCH);
+
+        // 极端拖拽钳制与非有限恢复。
+        preview.apply_drag(10_000.0, 10_000.0);
+        assert!((preview.pitch - MAX_PITCH).abs() < 1e-6);
+        assert!(preview.yaw.is_finite() && preview.yaw >= -PI && preview.yaw <= PI);
+        preview.apply_drag(-10_000.0, -10_000.0);
+        assert!((preview.pitch - MIN_PITCH).abs() < 1e-6);
+        preview.yaw = f32::NAN;
+        preview.pitch = f32::INFINITY;
+        preview.sanitize_angles();
+        assert_eq!(preview.yaw, DEFAULT_YAW);
+        assert_eq!(preview.pitch, DEFAULT_PITCH);
+    }
+
+    #[test]
+    fn pixel_atlas_is_64x64_deterministic_opaque_on_all_faces_and_seed_varied() {
+        let a1 = generate_explorer_skin_atlas("PlayerAlpha");
+        let a2 = generate_explorer_skin_atlas("PlayerAlpha");
+        let empty = generate_explorer_skin_atlas("");
+        assert_eq!(a1.len(), ATLAS_SIZE * ATLAS_SIZE * 4);
+        assert_eq!(a1, a2, "相同 player_seed 必须稳定生成完全一致的图集");
+        assert_eq!(empty.len(), ATLAS_SIZE * ATLAS_SIZE * 4);
+
+        // 所有 6 个长方体的全部 36 个 UV 区域必须落在 64×64 内、完全不透明且具有像素细节而非纯色块。
+        let cuboids = build_humanoid_cuboids(PoseAngles::calm_static());
+        let mut unique_colors = std::collections::BTreeSet::new();
+        for c in &cuboids {
+            for r in &c.faces {
+                assert!(r.u + r.w <= ATLAS_SIZE && r.v + r.h <= ATLAS_SIZE);
+                for dy in 0..r.h {
+                    for dx in 0..r.w {
+                        let idx = ((r.v + dy) * ATLAS_SIZE + (r.u + dx)) * 4;
+                        assert_eq!(a1[idx + 3], 255, "皮肤有效 UV 区域必须不透明");
+                        unique_colors.insert((a1[idx], a1[idx + 1], a1[idx + 2]));
+                    }
+                }
+            }
+        }
+        assert!(unique_colors.len() >= 18, "图集应具备丰富像素艺术色彩层次，实际仅 {}", unique_colors.len());
+
+        // 不同玩家种子应产生稳定的点缀变化。
+        let distinct: std::collections::BTreeSet<Vec<u8>> = [
+            "Steve", "Alex", "StarTrail", "Aomori", "Amber", "Twilight", "Explorer01", "Explorer99",
+        ]
+        .into_iter()
+        .map(generate_explorer_skin_atlas)
+        .collect();
+        assert!(distinct.len() >= 4, "不同种子应呈现多种探险家点缀配色");
+    }
+
+    #[test]
+    fn native_egui_shapes_are_finite_clipped_textured_cached_and_multi_context_safe() {
+        let mut preview = SkinPreview::default();
+        let ctx_a = Context::default();
+        let ctx_b = Context::default();
+
+        // 1) 同 Context 同 seed 仅上传一次 64×64 纹理；切换 seed 后缓存新纹理，切回复用。
+        let p_dark = theme::for_mode(ThemeMode::Dark);
+        let (out1, up1) = run_preview_frame(&ctx_a, &mut preview, &p_dark, [260.0, 176.0], 176.0, true, "SeedOne", 0.0, vec![]);
+        assert_eq!(up1, 1, "首次绘制应上传 1 张 64×64 皮肤图集");
+        let (out2, up2) = run_preview_frame(&ctx_a, &mut preview, &p_dark, [260.0, 176.0], 176.0, true, "SeedOne", 0.1, vec![]);
+        assert_eq!(up2, 0, "同 Context 同账号应复用已缓存纹理");
+        let (_out3, up3) = run_preview_frame(&ctx_a, &mut preview, &p_dark, [260.0, 176.0], 176.0, true, "SeedTwo", 0.2, vec![]);
+        assert_eq!(up3, 1, "切换不同账号应生成并缓存新纹理");
+        let (_out4, up4) = run_preview_frame(&ctx_a, &mut preview, &p_dark, [260.0, 176.0], 176.0, true, "SeedOne", 0.3, vec![]);
+        assert_eq!(up4, 0, "切回已缓存账号应直接命中缓存");
+
+        // 2) 同一 SkinPreview 实例切换至第二个 egui::Context 时，必须在新上下文独立上传并有效绘制。
+        let (out_b, up_b) = run_preview_frame(&ctx_b, &mut preview, &p_dark, [260.0, 176.0], 176.0, true, "SeedOne", 0.0, vec![]);
+        assert_eq!(up_b, 1, "新 egui::Context 必须拥有独立纹理上传");
+
+        // 3) 校验真实 tessellation 输出：包含绑定对应 Context 皮肤纹理的合法 Mesh，全部顶点与 UV 有限且严格在矩形内。
+        let tex_a = get_or_create_atlas(&ctx_a, fnv1a_64("SeedOne"), "SeedOne").texture.id();
+        let tex_b = get_or_create_atlas(&ctx_b, fnv1a_64("SeedOne"), "SeedOne").texture.id();
+        for (ctx, out, expected_tex, label) in [
+            (&ctx_a, out1, tex_a, "ctx_a-1"),
+            (&ctx_a, out2, tex_a, "ctx_a-2"),
+            (&ctx_b, out_b, tex_b, "ctx_b"),
+        ] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(260.0, 176.0));
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut textured_tris = 0usize;
+            for cp in prims {
+                if let egui::epaint::Primitive::Mesh(mesh) = cp.primitive {
+                    assert!(mesh.is_valid(), "{label}: 非法 mesh");
+                    if mesh.texture_id == expected_tex {
+                        textured_tris += mesh.indices.len() / 3;
+                    }
+                    for v in &mesh.vertices {
+                        assert!(v.pos.x.is_finite() && v.pos.y.is_finite(), "{label}: 非有限顶点 {:?}", v.pos);
+                        assert!(v.uv.x.is_finite() && v.uv.y.is_finite(), "{label}: 非有限 UV {:?}", v.uv);
+                        assert!(
+                            v.uv.x >= 0.0 && v.uv.x <= 1.0 && v.uv.y >= 0.0 && v.uv.y <= 1.0,
+                            "{label}: UV 越界 {:?}",
+                            v.uv
+                        );
+                        assert!(
+                            v.pos.x >= bounds.left() - 0.5
+                                && v.pos.x <= bounds.right() + 0.5
+                                && v.pos.y >= bounds.top() - 0.5
+                                && v.pos.y <= bounds.bottom() + 0.5,
+                            "{label}: 顶点溢出分配区域 {:?} vs {bounds:?}",
+                            v.pos
+                        );
+                    }
+                }
+            }
+            assert!(
+                textured_tris >= 400,
+                "{label}: 应输出真实 3D 纹理网格而非扁平剪影（当前纹理三角形数 {textured_tris}）"
+            );
+        }
+
+        // 4) 全主题预设、深浅模式与极端/退化尺寸均安全无 panic 且无非有限坐标。
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for preset in AppearancePreset::ALL {
+                let pal = theme::palette_for(mode, &AppearanceSettings::with_preset(preset));
+                for (w, h) in [(260.0_f32, 180.0_f32), (140.0, 120.0), (24.0, 24.0), (0.0, 0.0), (200.0, -5.0), (200.0, f32::NAN)] {
+                    let (out, _) = run_preview_frame(&ctx_a, &mut preview, &pal, [w.max(1.0), h.max(1.0)], h, true, "ThemeTest", 1.0, vec![]);
+                    let prims = ctx_a.tessellate(out.shapes, out.pixels_per_point);
+                    for cp in prims {
+                        if let egui::epaint::Primitive::Mesh(mesh) = cp.primitive {
+                            assert!(mesh.is_valid());
+                            for v in &mesh.vertices {
+                                assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                                assert!(v.uv.x.is_finite() && v.uv.y.is_finite());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

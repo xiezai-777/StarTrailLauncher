@@ -733,15 +733,15 @@ fn r9_top_navigation_clicks_and_window_controls_emit_native_commands() {
 }
 
 #[test]
-fn r10_home_customization_real_clicks_persist_and_restore_sections() {
+fn r11_home_customization_real_clicks_persist_and_restore_sections() {
     let c = ctx();
     let size = VIEWPORTS[1];
-    let (root, store, mut app) = fixture("r10-custom-click", 2, false, ThemeMode::Light, &c);
+    let (root, store, mut app) = fixture("r11-custom-click", 2, false, ThemeMode::Light, &c);
     app.page = Page::Home;
     let mut t = 1.0;
     let mut render = |app: &mut StarTrailApp, events: Vec<Event>| {
         t += 0.1;
-        capture_with_scale_at_time(&c, size, 1.0, app, "r10-custom-click", events, t)
+        capture_with_scale_at_time(&c, size, 1.0, app, "r11-custom-click", events, t)
     };
     let click = |pos: Pos2| vec![Event::PointerMoved(pos), Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}, Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
     let first = render(&mut app, vec![]);
@@ -750,7 +750,7 @@ fn r10_home_customization_real_clicks_persist_and_restore_sections() {
     let _ = render(&mut app, vec![]);
     let opened = render(&mut app, vec![]);
     assert!(opened.text.contains("已与本地配置同步"), "点击应打开真实自定义弹出层: {}", opened.text);
-    let toggle = opened.text_entries.iter().filter(|(s,_)| s == "快捷入口").max_by(|a,b| a.1.center().x.total_cmp(&b.1.center().x)).unwrap().1.center();
+    let toggle = opened.text_entries.iter().filter(|(s,_)| s == "游戏资讯").max_by(|a,b| a.1.center().x.total_cmp(&b.1.center().x)).unwrap().1.center();
     let _ = render(&mut app, click(toggle));
     let draft = render(&mut app, vec![]);
     assert!(draft.text.contains("有未应用的更改"));
@@ -759,10 +759,10 @@ fn r10_home_customization_real_clicks_persist_and_restore_sections() {
     drain(&c, &mut app);
     let _ = render(&mut app, vec![]); // 等上一轮弹层结束布局。
     let applied = render(&mut app, vec![]);
-    assert!(!app.settings.home_sections.shortcuts);
-    assert!(!store.settings().home_sections.shortcuts);
-    assert!(!applied.text_entries.iter().any(|(s,_)| s == "快捷入口"));
-    assert!(applied.text.contains("最近实例"));
+    assert!(!app.settings.home_sections.game_news);
+    assert!(!store.settings().home_sections.game_news);
+    assert!(!applied.text_entries.iter().any(|(s,_)| s == "游戏资讯"));
+    assert!(applied.text.contains("最近游玩"));
     let btn = applied.text_entries.iter().find(|(s,_)| s == "自定义主页").unwrap().1.center();
     let _ = render(&mut app, vec![Event::PointerMoved(btn)]);
     let _ = render(&mut app, click(btn));
@@ -773,8 +773,64 @@ fn r10_home_customization_real_clicks_persist_and_restore_sections() {
     drain(&c, &mut app);
     let restored = render(&mut app, vec![]);
     assert_eq!(store.settings().home_sections, startrail_core::model::HomeSections::default());
-    assert!(restored.text_entries.iter().any(|(s,_)| s == "快捷入口"));
+    assert!(restored.text_entries.iter().any(|(s,_)| s == "游戏资讯"));
     restored.assert_geometry();
     restored.assert_layout();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 首屏布局锁定，空闲不画任务、无重复快捷入口和技术表格；真实官方版本信息与公告入口存在。
+#[test]
+fn r11_home_idle_is_game_focused_without_dashboard() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("r11-game-home", 2, false, ThemeMode::Light, &c);
+    app.page = Page::Home;
+    for size in [VIEWPORTS[0], VIEWPORTS[1]] {
+        let _ = capture(&c, size, &mut app, "r11-game-home-warmup");
+        let frame = capture(&c, size, &mut app, "r11-game-home");
+        assert_frame(&frame, Page::Home);
+        assert!(!frame.text_entries.iter().any(|(s,_)| s == "快捷入口"), "首页不得重复快捷导航");
+        assert!(!frame.text_entries.iter().any(|(s,_)| s == "任务动态"), "空闲首页必须隐藏任务动态");
+        assert!(!frame.text_entries.iter().any(|(s,r)| (s == "分配内存" || s == "游戏目录") && r.center().x < frame.screen.width()*0.4), "左侧不得常驻技术规格表格");
+        assert!(frame.text.contains("游戏资讯") || frame.text.contains("Minecraft 资讯"), "游戏资讯模块缺失");
+        assert!(frame.text.contains("启动器公告") || frame.text.contains("星轨公告"), "实际公告模块缺失");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn r11_home_custom_text_real_edit_and_save() {
+    let c = ctx();
+    let size = VIEWPORTS[1];
+    let (root, store, mut app) = fixture("r11-custom-text-click", 0, false, ThemeMode::Light, &c);
+    app.page = Page::Home;
+    let sections = startrail_core::model::HomeSections { shortcuts: false, recent_instances: false, tasks: false, game_news: false, announcements: false, custom_content: true };
+    app.settings = store.update_settings(SettingsPatch { home_sections: Some(sections), ..Default::default() }).unwrap();
+    app.toasts.clear();
+    let mut t = 1.0;
+    let mut render = |app: &mut StarTrailApp, events: Vec<Event>| {
+        t += 0.1;
+        capture_with_scale_at_time(&c, size, 1.0, app, "r11-custom-text-click", events, t)
+    };
+    let click = |pos: Pos2| vec![Event::PointerMoved(pos), Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}, Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+    let _ = render(&mut app, vec![]);
+    let first = render(&mut app, vec![]);
+    let edit = first.text_entries.iter().find(|(s,r)| s == "编辑" && r.center().x > 300.0).expect("右侧实际编辑按钮").1.center();
+    let _ = render(&mut app, click(edit));
+    let editor = render(&mut app, vec![]);
+    let input = editor.text_entries.iter().find(|(s,_)| s.contains("记录服务器地址")).expect("实际文本编辑器").1.center();
+    let _ = render(&mut app, click(input));
+    let note = "星轨冒险：探索新的世界";
+    let _ = render(&mut app, vec![Event::Text(note.into())]);
+    let edited = render(&mut app, vec![]);
+    assert!(edited.text.contains(note), "实际输入未显示: {}", edited.text);
+    let save = edited.text_entries.iter().find(|(s,_)| s == "保存").expect("真实保存按钮").1.center();
+    let _ = render(&mut app, click(save));
+    drain(&c, &mut app);
+    let final_frame = render(&mut app, vec![]);
+    assert_eq!(Store::open(&root).unwrap().settings().home_custom_text, note);
+    assert!(final_frame.text.contains(note));
+    final_frame.assert_geometry();
+    final_frame.assert_layout();
     std::fs::remove_dir_all(&root).unwrap();
 }

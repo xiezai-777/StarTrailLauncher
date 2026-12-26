@@ -511,14 +511,18 @@ impl AccountSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HomeSections {
+    /// R10 旧字段保留反序列化兼容；R11 主页不再显示重复快捷入口。
     pub shortcuts: bool,
     pub recent_instances: bool,
     pub tasks: bool,
+    pub game_news: bool,
+    pub announcements: bool,
+    pub custom_content: bool,
 }
 
 impl Default for HomeSections {
     fn default() -> Self {
-        Self { shortcuts: true, recent_instances: true, tasks: true }
+        Self { shortcuts: false, recent_instances: true, tasks: true, game_news: true, announcements: true, custom_content: false }
     }
 }
 
@@ -542,6 +546,9 @@ pub struct Settings {
     pub appearance: AppearanceSettings,
     #[serde(default)]
     pub home_sections: HomeSections,
+    /// 本地纯文本主页内容，不解释 HTML、链接或脚本。
+    #[serde(default)]
+    pub home_custom_text: String,
     /// 账号模式；旧版配置缺省为 Microsoft（正版在线）。
     #[serde(default)]
     pub account_mode: AccountMode,
@@ -567,6 +574,7 @@ impl Settings {
             cf_key_encrypted: false,
             appearance: AppearanceSettings::default(),
             home_sections: HomeSections::default(),
+            home_custom_text: String::new(),
             account_mode: AccountMode::Microsoft,
             selected_offline_id: None,
         }
@@ -594,6 +602,7 @@ pub struct SettingsPatch {
     pub demo_mode: Option<bool>,
     pub appearance: Option<AppearanceSettings>,
     pub home_sections: Option<HomeSections>,
+    pub home_custom_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

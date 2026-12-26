@@ -577,7 +577,12 @@ impl LaunchProvider for LauncherService {
         drop(st);
 
         // pipe 在持锁期间已取出，避免 pump 与 spawn 竞态。
+        let launched_at = record.started_at;
         process::attach_pumps_with_readers(record, Arc::clone(&self.state), stdout, stderr);
+        // 游戏已实际启动；记录失败仅提示，不把已启动的进程误报为失败。
+        if store.record_instance_launch(&instance_id, launched_at).is_err() {
+            process::lock(&self.state).append_log(&instance_id, "warn", "launcher", "最近游玩记录未能保存", &secrets);
+        }
 
         Ok(LaunchResult {
             ok: true,

@@ -1,6 +1,6 @@
 //! 公开核心 API 的离线身份集成自检：不使用内部测试夹具、不访问网络或个人账号。
 
-use startrail_core::config::Store;
+use startrail_core::config::{InstanceCreate, Store};
 use startrail_core::contracts::{JavaProvider, LaunchProvider, ManifestProvider};
 use startrail_core::error::{CoreError, Result};
 use startrail_core::launch::{
@@ -153,9 +153,11 @@ fn public_offline_identity_and_launch_contract() {
         spawner.clone(),
     );
 
-    let inst = Instance { id: "pub_inst_1".into(), version_id: "1.20.1".into(), ..Default::default() };
+    let inst = store.create_instance(InstanceCreate { name: "Public Test".into(), version_id: "1.20.1".into(), ..Default::default() }).unwrap();
+    assert_eq!(inst.last_played, None);
     let res = svc.launch(&store, &inst, None).unwrap();
     assert!(res.ok);
+    assert!(store.instance(&inst.id).unwrap().last_played.is_some(), "真实进程启动成功后记录最近游玩");
     assert_eq!(spawner.calls.load(Ordering::Relaxed), 1);
     assert_eq!(auth_calls.load(Ordering::Relaxed), 0);
     let args: Vec<String> = spawner.args.lock().unwrap()[0]
