@@ -1319,6 +1319,40 @@ mod tests {
     }
 
     #[test]
+    fn r13_actual_font_glyph_coverage_across_weights_themes_and_dpi() {
+        let ctx=egui::Context::default();
+        let report=install_system_font_with_report(&ctx);
+        for mode in [ThemeMode::Light,ThemeMode::Dark] {
+            apply_visuals(&ctx,mode,&AppearanceSettings::default());
+            let p=for_mode(mode);
+            for dpi in [1.0_f32,1.25,1.5,1.75,2.0] {
+                let mut input=egui::RawInput {
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.0,300.0))),
+                    ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(dpi);
+                let mut output=ctx.run_ui(input,|ui| {
+                    for token in [TextToken::Body,TextToken::CardTitle,TextToken::HeroTitle] {
+                        let font=token.font_id(ui.ctx());
+                        ui.label(token.rich_text(ui.ctx(),"星轨启动器 · Minecraft 1.21.4").color(p.text));
+                        ui.fonts_mut(|f| {
+                            assert!(f.has_glyphs(&font,"StarTrail Minecraft 1.21.4"));
+                            if report.has_preferred_cjk() {
+                                assert!(f.has_glyphs(&font,"星轨启动器最近游玩游戏资讯"));
+                            }
+                            assert!(f.glyph_width(&font,'M').is_finite());
+                        });
+                    }
+                });
+                assert!((output.pixels_per_point-dpi).abs()<0.01);
+                assert!(ctx.style_of(ctx.theme()).visuals.text_options.font_hinting);
+                assert!(ctx.style_of(ctx.theme()).visuals.text_options.subpixel_binning);
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn mixed_cjk_latin_layout_baseline_and_dpi_scaling() {
         let ctx = egui::Context::default();
         let report = install_system_font_with_report(&ctx);

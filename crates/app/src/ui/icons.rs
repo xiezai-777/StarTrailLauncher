@@ -558,30 +558,65 @@ impl Canvas {
     }
 }
 
-/// 原创「星轨 StarTrail」双弧四芒星徽标：
-/// 凌厉流畅的圆端外主轨 + 纤细内伴轨 + 起点微星 + 领航流线四芒星。
+/// 原创「星轨 StarTrail」体素方晶、单环斜倾星轨与领航四芒星徽标：
+/// 以无外描边、无渐变的纯净三面体素方块为核心，环绕一条连续斜倾椭圆轨道并由右上领航星收束，
+/// 在 16px / 24px 尺寸下均保持鲜明紧凑的体素启动器身份识别。
 fn draw_brand(c: &Canvas) {
-    let cx = 12.8_f32;
-    let cy = 12.6_f32;
-    let r_outer = 8.2_f32;
-    let a0 = -0.46_f32;
-    let a1 = 3.65_f32;
-    if c.filled {
-        c.circle_fill((cx, cy), 5.0, c.duotone_fill(0.14));
+    // 1) 等轴测三面体素方晶（以整块六边形底面打底再叠左/顶面，消除抗锯齿接缝，无额外描边与渐变）
+    let cube_cx = 11.2_f32;
+    let cube_cy = 11.7_f32;
+    let dx = 4.25_f32;
+    let dy = 2.45_f32;
+    let r = 4.9_f32;
+
+    let center = (cube_cx, cube_cy);
+    let top_v = (cube_cx, cube_cy - r);
+    let tr_v = (cube_cx + dx, cube_cy - dy);
+    let br_v = (cube_cx + dx, cube_cy + dy);
+    let bot_v = (cube_cx, cube_cy + r);
+    let bl_v = (cube_cx - dx, cube_cy + dy);
+    let tl_v = (cube_cx - dx, cube_cy - dy);
+
+    let (a_base, a_left_over, a_top_over) = if c.filled {
+        (0.36, 0.46, 0.94)
+    } else {
+        (0.28, 0.42, 0.86)
+    };
+    let hex = [top_v, tr_v, br_v, bot_v, bl_v, tl_v];
+    let left_face = [tl_v, center, bot_v, bl_v];
+    let top_face = [top_v, tr_v, center, tl_v];
+
+    c.fill_convex(&hex, c.duotone_fill(a_base));
+    c.fill_convex(&left_face, c.duotone_fill(a_left_over));
+    c.fill_convex(&top_face, c.duotone_fill(a_top_over));
+
+    // 2) 单条连续斜倾椭圆星轨（非正圆，自方晶左侧负空间自然旋出，托绕前下方跃升至右上领航星）
+    let (ox, oy) = (11.6_f32, 12.7_f32);
+    let rx = 9.7_f32;
+    let ry = 5.4_f32;
+    let tilt = -0.52_f32;
+    let (sin_tilt, cos_tilt) = tilt.sin_cos();
+    let t_start = 4.08_f32;
+    let t_end = -0.35_f32;
+    const ORBIT_STEPS: usize = 40;
+    let mut orbit = Vec::with_capacity(ORBIT_STEPS + 1);
+    for i in 0..=ORBIT_STEPS {
+        let frac = i as f32 / ORBIT_STEPS as f32;
+        let theta = t_start + (t_end - t_start) * frac;
+        let lx = rx * theta.cos();
+        let ly = ry * theta.sin();
+        orbit.push((
+            ox + lx * cos_tilt - ly * sin_tilt,
+            oy + lx * sin_tilt + ly * cos_tilt,
+        ));
     }
-    c.arc((cx, cy), r_outer, a0, a1, 36, c.sw * 1.12);
-    let inner = c.with_color(c.color.gamma_multiply(if c.filled { 0.62 } else { 0.48 }));
-    inner.arc((cx, cy), 5.1, 0.44, 3.04, 24, (c.sw * 0.78).max(1.0));
-    // 轨迹起点星尘
-    c.circle_fill(
-        (cx + r_outer * a0.cos(), cy + r_outer * a0.sin()),
-        1.1,
-        c.color.gamma_multiply(0.88),
-    );
-    // 弧末端领航四芒星
-    let sx = cx + r_outer * a1.cos();
-    let sy = cy + r_outer * a1.sin();
-    c.sparkle4((sx, sy), 3.6, 0.72, 0.0, c.color);
+    let orbit_sw = if c.filled { c.sw * 1.04 } else { c.sw };
+    c.stroke_open(&orbit, orbit_sw);
+
+    // 3) 轨道前端简约领航四芒星
+    if let Some(&star_pos) = orbit.last() {
+        c.sparkle4(star_pos, 3.30, 0.92, 0.0, c.color);
+    }
 }
 
 /// 现代 45° 斜倾新月（精确双圆弧交点解析解，描边态零尖角溢出，选中态双色条带填充）。

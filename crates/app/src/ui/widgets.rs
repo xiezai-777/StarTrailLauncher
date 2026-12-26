@@ -324,24 +324,9 @@ pub fn launch_cta(
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
     let pressed = effective_enabled && resp.is_pointer_button_down_on();
 
-    let fill = if !effective_enabled {
-        p.control_disabled_bg()
-    } else if pressed {
-        if danger_mode { p.danger_pressed() } else { p.accent_pressed() }
-    } else if resp.hovered() {
-        if danger_mode { p.danger_hover() } else { p.accent_hover }
-    } else if danger_mode {
-        p.danger
-    } else {
-        p.accent
-    };
-    let fg = if !effective_enabled {
-        p.faint
-    } else if danger_mode || pressed || resp.hovered() {
-        theme::readable_text_on(fill)
-    } else {
-        p.accent_text
-    };
+    let (fill,_,fg)=animated_button_visuals(ui,&resp,p,
+        if danger_mode {ButtonVariant::Danger} else {ButtonVariant::Primary},
+        false,effective_enabled,effective_enabled && resp.hovered(),pressed);
     let sub_fg = if !effective_enabled {
         p.faint
     } else {
@@ -543,6 +528,55 @@ fn button_visuals(
     }
 }
 
+/// Blend premultiplied color channels, including transparency. Unlike the
+/// theme's opaque blend, this lets outline-free buttons fade without flashing
+/// a black rectangle at the beginning or end of a hover.
+fn motion_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.to_array();
+    let [br, bg, bb, ba] = b.to_array();
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
+
+fn motion_button_state(
+    a: (Color32, Stroke, Color32), b: (Color32, Stroke, Color32), t: f32,
+) -> (Color32, Stroke, Color32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        motion_color(a.0,b.0,t),
+        Stroke::new(a.1.width+(b.1.width-a.1.width)*t,motion_color(a.1.color,b.1.color,t)),
+        motion_color(a.2,b.2,t),
+    )
+}
+
+/// Shared native button motion. The layout/hit rectangle is never animated;
+/// only paint colors and the outline transition. Disabled and reduced-motion
+/// paths are immediate and preserve the original exact visual semantics.
+fn animated_button_visuals(
+    ui: &Ui, resp: &egui::Response, p: &Palette, variant: ButtonVariant,
+    selected: bool, enabled: bool, hovered: bool, pressed: bool,
+) -> (Color32, Stroke, Color32) {
+    let final_state = button_visuals(p,variant,selected,enabled,hovered,pressed);
+    if !enabled || ui.style().animation_time <= 0.0 { return final_state; }
+    let h=ui.ctx().animate_bool_with_time(resp.id.with("r13-hover"),hovered,theme::HOVER_SECS);
+    let r=ui.ctx().animate_bool_with_time(resp.id.with("r13-press"),pressed,0.090);
+    let v=ui.ctx().animate_bool_with_time(resp.id.with("r13-select"),selected,theme::STATE_SECS);
+    let state_for = |active| {
+        let idle=button_visuals(p,variant,active,true,false,false);
+        let hover=button_visuals(p,variant,active,true,true,false);
+        let press=button_visuals(p,variant,active,true,true,true);
+        motion_button_state(motion_button_state(idle,hover,h),press,r)
+    };
+    let (fill,stroke,fg)=motion_button_state(state_for(false),state_for(true),v);
+    // Keep foreground readable even when interpolating between a filled control
+    // and the surrounding surface, in every custom accent and both themes.
+    let a=fill.a() as f32/255.0;
+    let channel=|value:u8, back:u8| (value as f32+(1.0-a)*back as f32).round().clamp(0.0,255.0) as u8;
+    let backdrop=Color32::from_rgb(channel(fill.r(),p.surface.r()),channel(fill.g(),p.surface.g()),channel(fill.b(),p.surface.b()));
+    (fill,stroke,theme::readable_on(backdrop,fg))
+}
+
 /// 统一共享按钮原语：提供一致的 4px 尺寸体系、圆角与六态视觉（默认/悬停/按下/选中/禁用/键盘焦点）。
 #[allow(dead_code)]
 pub fn action_btn(
@@ -577,7 +611,7 @@ pub fn action_btn(
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
     let hovered = effective_enabled && resp.hovered();
     let pressed = effective_enabled && resp.is_pointer_button_down_on();
-    let (fill, stroke, fg) = button_visuals(p, variant, selected, effective_enabled, hovered, pressed);
+    let (fill, stroke, fg) = animated_button_visuals(ui,&resp,p,variant,selected,effective_enabled,hovered,pressed);
     let radius = p.control_radius();
     let ppp = ui.ctx().pixels_per_point();
 
@@ -656,8 +690,8 @@ pub fn icon_btn(
     let (rect, resp) = ui.allocate_exact_size(vec2(h, h), sense);
     let hovered = effective_enabled && resp.hovered();
     let pressed = effective_enabled && resp.is_pointer_button_down_on();
-    let (fill, stroke, fg) = button_visuals(
-        p,
+    let (fill, stroke, fg) = animated_button_visuals(
+        ui, &resp, p,
         ButtonVariant::Subtle,
         selected,
         effective_enabled,
@@ -1878,8 +1912,8 @@ pub fn overflow_menu_accessible<'a>(
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
     let hovered = effective_enabled && resp.hovered();
     let pressed = effective_enabled && resp.is_pointer_button_down_on();
-    let (fill, stroke, fg) = button_visuals(
-        p,
+    let (fill, stroke, fg) = animated_button_visuals(
+        ui, &resp, p,
         ButtonVariant::Subtle,
         is_open,
         effective_enabled,
@@ -2142,6 +2176,53 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install_system_font(&ctx);
         ctx
+    }
+
+    #[test]
+    fn r13_motion_blends_transparency_and_preserves_endpoints() {
+        let opaque=theme::rgb(0x32,0x74,0xd0);
+        assert_eq!(motion_color(Color32::TRANSPARENT,opaque,0.0),Color32::TRANSPARENT);
+        assert_eq!(motion_color(Color32::TRANSPARENT,opaque,1.0),opaque);
+        let half=motion_color(Color32::TRANSPARENT,opaque,0.5);
+        assert_eq!(half.a(),128);
+        assert_eq!(half.r(),opaque.r()/2);
+        assert_eq!(half.b(),opaque.b()/2);
+    }
+
+    #[test]
+    fn r13_shared_button_paint_moves_through_actual_pointer_states() {
+        let ctx=test_ctx();
+        let p=theme::for_mode(ThemeMode::Light);
+        let mut appearance=AppearanceSettings::default();
+        theme::apply_visuals(&ctx,ThemeMode::Light,&appearance);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(320.0,160.0));
+        let frame=|t:f64,events:Vec<egui::Event>,selected:bool| {
+            let mut result=(Rect::NOTHING,Color32::TRANSPARENT,false,false);
+            let mut o=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(t),events,..Default::default()}, |ui| {
+                let (r,resp)=ui.allocate_exact_size(vec2(92.0,32.0),Sense::click());
+                let (fill,_,_)=animated_button_visuals(ui,&resp,&p,ButtonVariant::Choice,selected,true,resp.hovered(),resp.is_pointer_button_down_on());
+                ui.painter().rect_filled(r,p.control_radius(),fill);
+                result=(r,fill,resp.hovered(),resp.is_pointer_button_down_on());
+            });
+            o.textures_delta.clear();result
+        };
+        let (r,idle,_,_)=frame(0.0,vec![],false);
+        let pt=r.center();
+        let _=frame(0.02,vec![egui::Event::PointerMoved(pt)],false);
+        let (_,hover,hov,_)=frame(0.25,vec![egui::Event::PointerMoved(pt)],false);
+        assert!(hov);assert_ne!(idle,hover);
+        let down=egui::Event::PointerButton{pos:pt,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE};
+        let _=frame(0.26,vec![down],false);
+        let (_,pressed,_,is_down)=frame(0.45,vec![],false);
+        assert!(is_down);assert_ne!(pressed,hover);
+        let up=egui::Event::PointerButton{pos:pt,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE};
+        let _=frame(0.46,vec![up],true);
+        let (_,selected,_,_)=frame(0.80,vec![egui::Event::PointerGone],true);
+        assert_ne!(selected,idle);
+        appearance.motion=startrail_core::model::MotionPreference::Reduced;
+        theme::apply_visuals(&ctx,ThemeMode::Light,&appearance);
+        let (_,instant,hovered,pressed)=frame(0.81,vec![egui::Event::PointerGone],false);
+        assert_eq!(instant,button_visuals(&p,ButtonVariant::Choice,false,true,hovered,pressed).0);
     }
 
     #[test]

@@ -21,7 +21,8 @@ fn native_options() -> eframe::NativeOptions {
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([800.0, 520.0])
             .with_decorations(false)
-            .with_resizable(true),
+            .with_resizable(true)
+            .with_icon(ui::window_icon::native_window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     }
@@ -34,7 +35,8 @@ fn error_native_options() -> eframe::NativeOptions {
             .with_inner_size([560.0, 260.0])
             .with_min_inner_size([420.0, 220.0])
             .with_decorations(true)
-            .with_resizable(true),
+            .with_resizable(true)
+            .with_icon(ui::window_icon::native_window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     }

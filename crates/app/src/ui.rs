@@ -17,6 +17,7 @@ pub(crate) mod theme;
 mod versions;
 mod widgets;
 mod worker;
+pub(crate) mod window_icon;
 
 #[cfg(test)]
 mod tests;
@@ -1062,6 +1063,8 @@ impl StarTrailApp {
             self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
         let active_tasks = self.active_task_count();
         let active_procs = self.active_running_count();
+        let account_busy = self.account_busy();
+        let account_busy_label = self.account_busy_label();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let ppp = ctx.pixels_per_point();
         let top_colors = TopBarColors::from_palette(p);
@@ -1085,8 +1088,7 @@ impl StarTrailApp {
                     .rect_filled(bar_rect, egui::CornerRadius::ZERO, top_colors.bg);
 
                 let left_pad = if bar_rect.width() < 860.0 { 12.0 } else { 16.0 };
-                let inner_left = bar_rect.left() + left_pad;
-                let inner_w = (bar_rect.width() - left_pad).max(0.0);
+                let inner_left = theme::snap_to_pixel(bar_rect.left() + left_pad, ppp);
                 let cy = theme::snap_to_pixel(bar_rect.center().y, ppp);
                 let tab_r = if p.radius <= 0.5 {
                     egui::CornerRadius::ZERO
@@ -1111,8 +1113,10 @@ impl StarTrailApp {
                 let util_gap = 4.0_f32;
                 let right_cluster_w = theme_btn_w + util_gap + account_w + sep_total_w + win_controls_w;
                 let right_cluster_left = (bar_rect.right() - right_cluster_w).max(inner_left);
+                let theme_left = theme::snap_to_pixel(right_cluster_left, ppp);
 
-                // 3) 预测量原创品牌字标与 6 个导航标签宽度，按实测宽度自适应档位并保留拖拽空隙。
+                // 3) 预测量原创品牌字标与 6 个导航标签宽度，优先围绕窗口物理中心居中导航，
+                // 空间受限时在品牌与右侧工具区之间有界求解并确保非重叠命中区与拖拽空隙。
                 let brand_cn_font =
                     egui::FontId::new(15.5, TextToken::SectionTitle.font_id(ctx).family);
                 let brand_en_font =
@@ -1162,55 +1166,28 @@ impl StarTrailApp {
                         label_widths[idx] = f.layout_no_wrap(page.nav_label().to_owned(), nav_font.clone(), top_colors.fg_primary).size().x.ceil();
                     }
                 });
-                let nav_gap_normal = 4.0_f32;
-                let nav_gap_tight = 2.0_f32;
                 let label_tabs_w: f32 = (0..6)
                     .map(|i| (26.0 + label_widths[i]).ceil())
                     .sum::<f32>()
-                    + nav_gap_normal * 5.0;
+                    + 4.0 * 5.0;
                 let tight_label_tabs_w: f32 = (0..6)
                     .map(|i| (12.0 + label_widths[i]).ceil())
                     .sum::<f32>()
-                    + nav_gap_tight * 5.0;
+                    + 2.0 * 5.0;
 
-                let min_drag_gap = if inner_w < 700.0 {
-                    12.0
-                } else if inner_w < 860.0 {
-                    16.0
-                } else {
-                    24.0
-                };
-                let left_budget = (right_cluster_left - inner_left - min_drag_gap).max(0.0);
+                let layout = solve_top_bar_layout(
+                    bar_rect.left(),
+                    bar_rect.right(),
+                    inner_left,
+                    theme_left,
+                    brand_full_w,
+                    brand_short_w,
+                    brand_icon_w,
+                    label_tabs_w,
+                    tight_label_tabs_w,
+                );
 
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum BrandMode {
-                    Full,
-                    Short,
-                    IconOnly,
-                }
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum NavMode {
-                    LabelOnly,
-                    CompactLabelOnly,
-                    IconOnly,
-                }
-
-                let (brand_mode, brand_gap, nav_mode, nav_gap) =
-                    if brand_full_w + 28.0 + label_tabs_w <= left_budget {
-                        (BrandMode::Full, 28.0, NavMode::LabelOnly, nav_gap_normal)
-                    } else if brand_short_w + 16.0 + label_tabs_w <= left_budget {
-                        (BrandMode::Short, 16.0, NavMode::LabelOnly, nav_gap_normal)
-                    } else if brand_short_w + 14.0 + label_tabs_w <= left_budget {
-                        (BrandMode::Short, 14.0, NavMode::LabelOnly, nav_gap_normal)
-                    } else if brand_short_w + 10.0 + tight_label_tabs_w <= left_budget {
-                        (BrandMode::Short, 10.0, NavMode::CompactLabelOnly, nav_gap_tight)
-                    } else if brand_icon_w + 8.0 + tight_label_tabs_w <= left_budget {
-                        (BrandMode::IconOnly, 8.0, NavMode::CompactLabelOnly, nav_gap_tight)
-                    } else {
-                        (BrandMode::IconOnly, 8.0, NavMode::IconOnly, nav_gap_tight)
-                    };
-
-                // 4) 左侧原创「星轨 StarTrail」品牌徽标（无外框，直接以纯白矢量星轨与双语字标呈现，保留为拖拽区）。
+                // 4) 左侧原创「星轨 StarTrail」品牌徽标（无外框，直接以纯白矢量星轨方晶与双语字标呈现，保留为拖拽区）。
                 let brand_icon_rect = egui::Rect::from_min_size(
                     egui::pos2(inner_left, theme::snap_to_pixel(cy - brand_icon_s * 0.5, ppp)),
                     egui::vec2(brand_icon_s, brand_icon_s),
@@ -1223,8 +1200,8 @@ impl StarTrailApp {
                     icons::IconStyle::Filled,
                 );
 
-                let brand_right = match brand_mode {
-                    BrandMode::Full => {
+                let brand_right = match layout.brand_mode {
+                    TopBarBrandMode::Full => {
                         let tx = theme::snap_to_pixel(brand_icon_rect.right() + 8.0, ppp);
                         let ty = theme::snap_to_pixel(cy - brand_full_galley.size().y * 0.5, ppp);
                         ui.painter().galley(
@@ -1234,7 +1211,7 @@ impl StarTrailApp {
                         );
                         tx + brand_full_tw
                     }
-                    BrandMode::Short => {
+                    TopBarBrandMode::Short => {
                         let tx = theme::snap_to_pixel(brand_icon_rect.right() + 7.0, ppp);
                         ui.painter().text(
                             egui::pos2(tx, cy),
@@ -1245,7 +1222,7 @@ impl StarTrailApp {
                         );
                         tx + brand_short_tw
                     }
-                    BrandMode::IconOnly => {
+                    TopBarBrandMode::IconOnly => {
                         let _ = ui
                             .interact(brand_icon_rect, ui.id().with("brand_tip"), egui::Sense::hover())
                             .on_hover_text(format!(
@@ -1256,28 +1233,38 @@ impl StarTrailApp {
                     }
                 };
 
-                // 5) 顶部水平 6 页导航标签：静息无底框/边框，选中仅用单一浅色半透填充，纯白图标与标签。
-                let mut cursor_x = theme::snap_to_pixel(brand_right + brand_gap, ppp);
+                // 5) 顶部居中 6 页导航组：静息无底框/边框，选中以平滑滑移浅白半透胶囊呈现，纯白标签与柔和按压反馈。
                 let tab_h = 32.0_f32;
                 let tab_top = theme::snap_to_pixel(cy - tab_h * 0.5, ppp);
-                let nav_avail = (right_cluster_left - cursor_x - min_drag_gap).max(0.0);
-                let icon_only_tab_w = if nav_mode == NavMode::IconOnly {
-                    ((nav_avail - nav_gap * 5.0) / 6.0).clamp(22.0, 32.0)
+                let tab_bottom = theme::snap_to_pixel(tab_top + tab_h, ppp);
+                let nav_start_x = if layout.nav_left + layout.nav_width <= theme_left {
+                    layout.nav_left.max(brand_right)
                 } else {
-                    32.0
+                    (theme_left - layout.nav_width).max(brand_right)
                 };
+                let mut raw_x = nav_start_x;
+                let mut tab_rects = [egui::Rect::NOTHING; 6];
+                let mut tab_resps: Vec<egui::Response> = Vec::with_capacity(6);
+                let mut tab_hover_t = [0.0_f32; 6];
+                let mut tab_press_t = [0.0_f32; 6];
+                let mut tab_active_t = [0.0_f32; 6];
 
                 for (idx, page) in Page::ALL.iter().copied().enumerate() {
-                    let tab_w = match nav_mode {
-                        NavMode::LabelOnly => (26.0 + label_widths[idx]).ceil(),
-                        NavMode::CompactLabelOnly => (12.0 + label_widths[idx]).ceil(),
-                        NavMode::IconOnly => icon_only_tab_w,
+                    let tab_w = match layout.nav_mode {
+                        TopBarNavMode::LabelOnly => (26.0 + label_widths[idx]).ceil(),
+                        TopBarNavMode::CompactLabelOnly => (12.0 + label_widths[idx]).ceil(),
+                        TopBarNavMode::IconOnly => layout.icon_only_tab_w,
                     };
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(cursor_x, tab_top),
-                        egui::vec2(tab_w, tab_h),
+                    let x0 = theme::snap_to_pixel(raw_x, ppp);
+                    let x1 = theme::snap_to_pixel(raw_x + tab_w, ppp)
+                        .min(theme_left)
+                        .max(x0 + 1.0);
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(x0, tab_top),
+                        egui::pos2(x1, tab_bottom),
                     );
-                    cursor_x = rect.right() + nav_gap;
+                    raw_x += tab_w + layout.nav_gap;
+                    tab_rects[idx] = rect;
 
                     let tab_id = ui.id().with(("top_nav_tab", idx));
                     let item_resp = ui.interact(rect, tab_id, egui::Sense::click());
@@ -1286,51 +1273,122 @@ impl StarTrailApp {
                     let active = self.page == page;
                     let hovered = item_resp.hovered();
                     let pressed = item_resp.is_pointer_button_down_on();
-                    let hover_t = if reduced_motion {
-                        if hovered { 1.0 } else { 0.0 }
-                    } else {
-                        ctx.animate_bool_with_time(tab_id.with("hover"), hovered, theme::HOVER_SECS)
-                    };
-                    let active_t = if reduced_motion {
-                        if active { 1.0 } else { 0.0 }
-                    } else {
-                        ctx.animate_bool_with_time(tab_id.with("active"), active, NAV_TRANSITION_SECS)
-                    };
+                    tab_hover_t[idx] = top_bar_anim_bool(
+                        ctx,
+                        tab_id.with("hover"),
+                        hovered,
+                        reduced_motion,
+                        theme::HOVER_SECS,
+                    );
+                    tab_press_t[idx] = top_bar_anim_bool(
+                        ctx,
+                        tab_id.with("press"),
+                        pressed,
+                        reduced_motion,
+                        theme::HOVER_SECS,
+                    );
+                    tab_active_t[idx] = top_bar_anim_bool(
+                        ctx,
+                        tab_id.with("active"),
+                        active,
+                        reduced_motion,
+                        NAV_TRANSITION_SECS,
+                    );
+                    tab_resps.push(item_resp);
+                }
 
-                    let fill = if pressed {
-                        if active {
-                            top_colors.tab_selected_pressed
-                        } else {
-                            top_colors.tab_pressed
+                let active_idx = Page::ALL
+                    .iter()
+                    .position(|&pg| pg == self.page)
+                    .unwrap_or(0);
+                let now = ctx.input(|i| i.time);
+                let safe_now = if now.is_finite() { now } else { 0.0 };
+                let nav_glide_id = egui::Id::new("startrail-r13-nav-indicator");
+                let (nav_sel_pos, nav_animating) = if reduced_motion || !now.is_finite() {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(nav_glide_id, (active_idx as f32, active_idx, safe_now - 1.0));
+                    });
+                    (active_idx as f32, false)
+                } else {
+                    ctx.data_mut(|d| {
+                        let (mut from, mut to, mut began) = d
+                            .get_temp::<(f32, usize, f64)>(nav_glide_id)
+                            .unwrap_or((active_idx as f32, active_idx, safe_now - 1.0));
+                        if to != active_idx {
+                            let prev_elapsed = if began.is_finite() {
+                                (safe_now - began).max(0.0)
+                            } else {
+                                f64::from(NAV_TRANSITION_SECS)
+                            };
+                            let prev_t = (prev_elapsed as f32 / NAV_TRANSITION_SECS).clamp(0.0, 1.0);
+                            let prev_eased = 1.0 - (1.0 - prev_t).powi(3);
+                            from = from + (to as f32 - from) * prev_eased;
+                            to = active_idx;
+                            began = safe_now;
                         }
-                    } else if active_t > 0.01 {
-                        let active_fill = lerp_rgba(
-                            top_colors.tab_selected,
-                            top_colors.tab_selected_hover,
-                            hover_t,
-                        );
-                        let idle_fill = lerp_rgba(
+                        d.insert_temp(nav_glide_id, (from, to, began));
+                        let elapsed = if began.is_finite() {
+                            (safe_now - began).max(0.0)
+                        } else {
+                            f64::from(NAV_TRANSITION_SECS)
+                        };
+                        let t = (elapsed as f32 / NAV_TRANSITION_SECS).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - t).powi(3);
+                        let pos = from + (to as f32 - from) * eased;
+                        (pos, t < 1.0 && (to as f32 - from).abs() > 1e-4)
+                    })
+                };
+                if nav_animating {
+                    ctx.request_repaint();
+                }
+
+                let s = nav_sel_pos.clamp(0.0, (Page::ALL.len() - 1) as f32);
+                let i0 = (s.floor() as usize).min(Page::ALL.len() - 1);
+                let i1 = (s.ceil() as usize).min(Page::ALL.len() - 1);
+                let frac = s - i0 as f32;
+                let pill_left = theme::snap_to_pixel(
+                    tab_rects[i0].left() + (tab_rects[i1].left() - tab_rects[i0].left()) * frac,
+                    ppp,
+                );
+                let pill_right = theme::snap_to_pixel(
+                    tab_rects[i0].right() + (tab_rects[i1].right() - tab_rects[i0].right()) * frac,
+                    ppp,
+                )
+                .max(pill_left + 1.0);
+                let pill_rect = egui::Rect::from_min_max(
+                    egui::pos2(pill_left, tab_top),
+                    egui::pos2(pill_right, tab_bottom),
+                );
+                let sel_hover_fill = lerp_rgba(
+                    top_colors.tab_selected,
+                    top_colors.tab_selected_hover,
+                    tab_hover_t[active_idx],
+                );
+                let pill_fill = lerp_rgba(
+                    sel_hover_fill,
+                    top_colors.tab_selected_pressed,
+                    tab_press_t[active_idx],
+                );
+                ui.painter().rect_filled(pill_rect, tab_r, pill_fill);
+
+                for (idx, (page, item_resp)) in Page::ALL.iter().copied().zip(tab_resps).enumerate() {
+                    let rect = tab_rects[idx];
+                    let active = idx == active_idx;
+                    let hover_t = tab_hover_t[idx];
+                    let press_t = tab_press_t[idx];
+                    let active_t = tab_active_t[idx];
+
+                    let painter = ui.painter();
+                    if !active && (hover_t > 0.001 || press_t > 0.001) {
+                        let idle_hover = lerp_rgba(
                             egui::Color32::TRANSPARENT,
                             top_colors.tab_hover,
                             hover_t,
                         );
-                        lerp_rgba(idle_fill, active_fill, active_t)
-                    } else if hover_t > 0.001 {
-                        lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, hover_t)
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-
-                    let emphasis = if active || pressed {
-                        1.0
-                    } else {
-                        active_t.max(hover_t)
-                    };
-                    let fg = lerp_rgba(top_colors.fg_quiet, top_colors.fg_primary, emphasis);
-
-                    let painter = ui.painter();
-                    if fill != egui::Color32::TRANSPARENT {
-                        painter.rect_filled(rect, tab_r, fill);
+                        let idle_fill = lerp_rgba(idle_hover, top_colors.tab_pressed, press_t);
+                        if idle_fill != egui::Color32::TRANSPARENT {
+                            painter.rect_filled(rect, tab_r, idle_fill);
+                        }
                     }
                     if item_resp.has_focus() {
                         painter.rect_stroke(
@@ -1341,10 +1399,19 @@ impl StarTrailApp {
                         );
                     }
 
-                    match nav_mode {
-                        NavMode::LabelOnly | NavMode::CompactLabelOnly => {
+                    let emphasis = if active {
+                        1.0
+                    } else {
+                        active_t.max(hover_t).max(press_t)
+                    };
+                    let fg = lerp_rgba(top_colors.fg_quiet, top_colors.fg_primary, emphasis);
+                    let press_dy = if reduced_motion { 0.0 } else { press_t * 0.5 };
+                    let content_center = egui::pos2(rect.center().x, rect.center().y + press_dy);
+
+                    match layout.nav_mode {
+                        TopBarNavMode::LabelOnly | TopBarNavMode::CompactLabelOnly => {
                             painter.text(
-                                rect.center(),
+                                content_center,
                                 egui::Align2::CENTER_CENTER,
                                 page.nav_label(),
                                 nav_font.clone(),
@@ -1360,9 +1427,9 @@ impl StarTrailApp {
                                 );
                             }
                         }
-                        NavMode::IconOnly => {
+                        TopBarNavMode::IconOnly => {
                             let ir = egui::Rect::from_center_size(
-                                rect.center(),
+                                content_center,
                                 egui::vec2(16.0, 16.0),
                             );
                             icons::paint(painter, ir, page.icon(), fg);
@@ -1397,7 +1464,7 @@ impl StarTrailApp {
 
                 // 6) 右侧工具区（按左到右注册以保持自然键盘 Tab 焦点顺序）：主题切换 + 账号入口 + 分隔线 + 窗口控制。
                 let theme_rect = egui::Rect::from_min_size(
-                    egui::pos2(theme::snap_to_pixel(right_cluster_left, ppp), util_top),
+                    egui::pos2(theme_left, util_top),
                     egui::vec2(theme_btn_w, util_h),
                 );
                 let (theme_icon, theme_label, theme_tip) = if self.settings.theme == ThemeMode::Dark {
@@ -1412,18 +1479,22 @@ impl StarTrailApp {
                 control_rects.push(theme_rect);
                 let t_hovered = theme_resp.hovered();
                 let t_pressed = theme_resp.is_pointer_button_down_on();
-                let t_hover_t = if reduced_motion {
-                    if t_hovered { 1.0 } else { 0.0 }
-                } else {
-                    ctx.animate_bool_with_time(theme_id.with("hover"), t_hovered, theme::HOVER_SECS)
-                };
-                let t_fill = if t_pressed {
-                    top_colors.tab_pressed
-                } else if t_hover_t > 0.001 {
-                    lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, t_hover_t)
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
+                let t_hover_t = top_bar_anim_bool(
+                    ctx,
+                    theme_id.with("hover"),
+                    t_hovered,
+                    reduced_motion,
+                    theme::HOVER_SECS,
+                );
+                let t_press_t = top_bar_anim_bool(
+                    ctx,
+                    theme_id.with("press"),
+                    t_pressed,
+                    reduced_motion,
+                    theme::HOVER_SECS,
+                );
+                let t_base = lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, t_hover_t);
+                let t_fill = lerp_rgba(t_base, top_colors.tab_pressed, t_press_t);
                 if t_fill != egui::Color32::TRANSPARENT {
                     ui.painter().rect_filled(theme_rect, tab_r, t_fill);
                 }
@@ -1438,11 +1509,15 @@ impl StarTrailApp {
                 let t_fg = lerp_rgba(
                     top_colors.fg_quiet,
                     top_colors.fg_primary,
-                    if t_pressed { 1.0 } else { t_hover_t },
+                    t_hover_t.max(t_press_t),
                 );
+                let t_dy = if reduced_motion { 0.0 } else { t_press_t * 0.5 };
                 icons::paint(
                     ui.painter(),
-                    egui::Rect::from_center_size(theme_rect.center(), egui::vec2(15.0, 15.0)),
+                    egui::Rect::from_center_size(
+                        egui::pos2(theme_rect.center().x, theme_rect.center().y + t_dy),
+                        egui::vec2(15.0, 15.0),
+                    ),
                     theme_icon,
                     t_fg,
                 );
@@ -1457,7 +1532,7 @@ impl StarTrailApp {
                     self.toggle_theme(ctx);
                 }
 
-                // 账号入口：静息无装饰按钮底板，纯白用户图标 + 安静白字；悬停呈现轻透白反馈。
+                // 账号入口：静息无装饰按钮底板，纯白用户图标；悬停/打开态/按压呈现柔和轻透白反馈。
                 let acct_left = theme::snap_to_pixel(theme_rect.right() + util_gap, ppp);
                 let acct_rect = egui::Rect::from_min_size(
                     egui::pos2(acct_left, util_top),
@@ -1466,20 +1541,35 @@ impl StarTrailApp {
                 let acct_id = ui.id().with("top_account_btn");
                 let acct_resp = ui.interact(acct_rect, acct_id, egui::Sense::click());
                 control_rects.push(acct_rect);
+                let a_active = self.dialogs.account_center;
                 let a_hov = acct_resp.hovered();
                 let a_prs = acct_resp.is_pointer_button_down_on();
-                let a_hover_t = if reduced_motion {
-                    if a_hov { 1.0 } else { 0.0 }
-                } else {
-                    ctx.animate_bool_with_time(acct_id.with("hover"), a_hov, theme::HOVER_SECS)
-                };
-                let a_fill = if a_prs {
-                    top_colors.tab_pressed
-                } else if a_hover_t > 0.001 {
-                    lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, a_hover_t)
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
+                let a_hover_t = top_bar_anim_bool(
+                    ctx,
+                    acct_id.with("hover"),
+                    a_hov,
+                    reduced_motion,
+                    theme::HOVER_SECS,
+                );
+                let a_press_t = top_bar_anim_bool(
+                    ctx,
+                    acct_id.with("press"),
+                    a_prs,
+                    reduced_motion,
+                    theme::HOVER_SECS,
+                );
+                let a_active_t = top_bar_anim_bool(
+                    ctx,
+                    acct_id.with("active"),
+                    a_active,
+                    reduced_motion,
+                    NAV_TRANSITION_SECS,
+                );
+                let a_idle_base = lerp_rgba(egui::Color32::TRANSPARENT, top_colors.tab_hover, a_hover_t);
+                let a_idle_fill = lerp_rgba(a_idle_base, top_colors.tab_pressed, a_press_t);
+                let a_sel_base = lerp_rgba(top_colors.tab_selected, top_colors.tab_selected_hover, a_hover_t);
+                let a_sel_fill = lerp_rgba(a_sel_base, top_colors.tab_selected_pressed, a_press_t);
+                let a_fill = lerp_rgba(a_idle_fill, a_sel_fill, a_active_t);
                 if a_fill != egui::Color32::TRANSPARENT {
                     ui.painter().rect_filled(acct_rect, tab_r, a_fill);
                 }
@@ -1494,13 +1584,32 @@ impl StarTrailApp {
                 let a_fg = lerp_rgba(
                     top_colors.fg_quiet,
                     top_colors.fg_primary,
-                    if a_prs { 1.0 } else { a_hover_t },
+                    if a_active { 1.0 } else { a_active_t.max(a_hover_t).max(a_press_t) },
                 );
-                icons::paint(ui.painter(),egui::Rect::from_center_size(acct_rect.center(),egui::vec2(15.0,15.0)),icons::Icon::User,a_fg);
+                let a_dy = if reduced_motion { 0.0 } else { a_press_t * 0.5 };
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(acct_rect.center().x, acct_rect.center().y + a_dy),
+                        egui::vec2(15.0, 15.0),
+                    ),
+                    icons::Icon::User,
+                    a_fg,
+                );
+                if account_busy {
+                    ui.painter().circle_filled(
+                        egui::pos2(acct_rect.right() - 5.0, acct_rect.top() + 5.0),
+                        2.5,
+                        top_colors.fg_primary,
+                    );
+                }
                 acct_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, account_raw.clone())
                 });
-                let acct_tip = format!("{account_raw} · 打开账号中心");
+                let acct_tip = match account_busy_label {
+                    Some(busy_text) => format!("{account_raw} · {busy_text}"),
+                    None => format!("{account_raw} · 打开账号中心"),
+                };
                 if acct_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(acct_tip)
@@ -1551,32 +1660,33 @@ impl StarTrailApp {
 
                     let hovered = btn_resp.hovered();
                     let pressed = btn_resp.is_pointer_button_down_on();
-                    let hover_t = if reduced_motion {
-                        if hovered { 1.0 } else { 0.0 }
-                    } else {
-                        ctx.animate_bool_with_time(btn_id.with("hover"), hovered, theme::HOVER_SECS)
-                    };
+                    let hover_t = top_bar_anim_bool(
+                        ctx,
+                        btn_id.with("hover"),
+                        hovered,
+                        reduced_motion,
+                        theme::HOVER_SECS,
+                    );
+                    let press_t = top_bar_anim_bool(
+                        ctx,
+                        btn_id.with("press"),
+                        pressed,
+                        reduced_motion,
+                        theme::HOVER_SECS,
+                    );
 
                     let is_close = matches!(kind, WindowControlKind::Close);
                     let fill = if is_close {
-                        if pressed {
-                            WIN_CLOSE_PRESSED
-                        } else if hover_t > 0.001 {
-                            lerp_rgba(egui::Color32::TRANSPARENT, WIN_CLOSE_HOVER, hover_t)
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        }
-                    } else if pressed {
-                        top_colors.win_pressed
-                    } else if hover_t > 0.001 {
-                        lerp_rgba(egui::Color32::TRANSPARENT, top_colors.win_hover, hover_t)
+                        let base = lerp_rgba(egui::Color32::TRANSPARENT, WIN_CLOSE_HOVER, hover_t);
+                        lerp_rgba(base, WIN_CLOSE_PRESSED, press_t)
                     } else {
-                        egui::Color32::TRANSPARENT
+                        let base = lerp_rgba(egui::Color32::TRANSPARENT, top_colors.win_hover, hover_t);
+                        lerp_rgba(base, top_colors.win_pressed, press_t)
                     };
                     let fg = lerp_rgba(
                         top_colors.fg_quiet,
                         top_colors.fg_primary,
-                        if pressed { 1.0 } else { hover_t },
+                        hover_t.max(press_t),
                     );
 
                     if fill != egui::Color32::TRANSPARENT {
@@ -1874,6 +1984,160 @@ fn derive_top_bar_bg(p: &Palette) -> egui::Color32 {
     base
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopBarBrandMode {
+    Full,
+    Short,
+    IconOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopBarNavMode {
+    LabelOnly,
+    CompactLabelOnly,
+    IconOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TopBarLayout {
+    brand_mode: TopBarBrandMode,
+    nav_mode: TopBarNavMode,
+    nav_gap: f32,
+    nav_left: f32,
+    nav_width: f32,
+    icon_only_tab_w: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_top_bar_layout(
+    bar_left: f32,
+    bar_right: f32,
+    inner_left: f32,
+    right_cluster_left: f32,
+    brand_full_w: f32,
+    brand_short_w: f32,
+    brand_icon_w: f32,
+    label_tabs_w: f32,
+    tight_label_tabs_w: f32,
+) -> TopBarLayout {
+    const NAV_GAP_NORMAL: f32 = 4.0;
+    const NAV_GAP_TIGHT: f32 = 2.0;
+
+    let bar_w = (bar_right - bar_left).max(0.0);
+    let inner_w = (bar_right - inner_left).max(0.0);
+    let window_center_x = bar_left + bar_w * 0.5;
+    let base_side_gap = if inner_w < 700.0 {
+        12.0
+    } else if inner_w < 860.0 {
+        16.0
+    } else {
+        24.0
+    };
+
+    let fits = |brand_w: f32, nav_w: f32, side_gap: f32| -> bool {
+        inner_left + brand_w + side_gap * 2.0 + nav_w <= right_cluster_left
+    };
+
+    let (brand_mode, brand_w, nav_mode, nav_gap, nav_width, icon_only_tab_w, side_gap) =
+        if fits(brand_full_w, label_tabs_w, base_side_gap) {
+            (
+                TopBarBrandMode::Full,
+                brand_full_w,
+                TopBarNavMode::LabelOnly,
+                NAV_GAP_NORMAL,
+                label_tabs_w,
+                32.0,
+                base_side_gap,
+            )
+        } else if fits(brand_short_w, label_tabs_w, base_side_gap.min(16.0)) {
+            (
+                TopBarBrandMode::Short,
+                brand_short_w,
+                TopBarNavMode::LabelOnly,
+                NAV_GAP_NORMAL,
+                label_tabs_w,
+                32.0,
+                base_side_gap.min(16.0),
+            )
+        } else if fits(brand_short_w, tight_label_tabs_w, 12.0) {
+            (
+                TopBarBrandMode::Short,
+                brand_short_w,
+                TopBarNavMode::CompactLabelOnly,
+                NAV_GAP_TIGHT,
+                tight_label_tabs_w,
+                32.0,
+                12.0,
+            )
+        } else if fits(brand_icon_w, tight_label_tabs_w, 8.0) {
+            (
+                TopBarBrandMode::IconOnly,
+                brand_icon_w,
+                TopBarNavMode::CompactLabelOnly,
+                NAV_GAP_TIGHT,
+                tight_label_tabs_w,
+                32.0,
+                8.0,
+            )
+        } else {
+            let brand_right = inner_left + brand_icon_w;
+            let raw_corridor = (right_cluster_left - brand_right).max(0.0);
+            let gap = 8.0_f32.min(raw_corridor * 0.1);
+            let avail = (raw_corridor - gap * 2.0).max(0.0);
+            let (nav_gap, tab_w) = if avail >= 16.0 {
+                (
+                    NAV_GAP_TIGHT,
+                    ((avail - NAV_GAP_TIGHT * 5.0) / 6.0).clamp(1.0, 32.0),
+                )
+            } else {
+                (0.0, (avail / 6.0).max(0.0))
+            };
+            let total_w = tab_w * 6.0 + nav_gap * 5.0;
+            (
+                TopBarBrandMode::IconOnly,
+                brand_icon_w,
+                TopBarNavMode::IconOnly,
+                nav_gap,
+                total_w,
+                tab_w,
+                gap,
+            )
+        };
+
+    let brand_right = inner_left + brand_w;
+    let min_nav_left = brand_right + side_gap;
+    let max_nav_left = (right_cluster_left - side_gap - nav_width).max(min_nav_left);
+    let ideal_left = window_center_x - nav_width * 0.5;
+    let nav_left = if min_nav_left <= right_cluster_left - nav_width {
+        ideal_left.clamp(min_nav_left, max_nav_left)
+    } else {
+        brand_right.min((right_cluster_left - nav_width).max(brand_right))
+    };
+
+    TopBarLayout {
+        brand_mode,
+        nav_mode,
+        nav_gap,
+        nav_left,
+        nav_width,
+        icon_only_tab_w,
+    }
+}
+
+fn top_bar_anim_bool(
+    ctx: &egui::Context,
+    id: egui::Id,
+    value: bool,
+    reduced_motion: bool,
+    duration_secs: f32,
+) -> f32 {
+    if reduced_motion {
+        if value { 1.0 } else { 0.0 }
+    } else {
+        ctx.animate_bool_with_time(id, value, duration_secs)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WindowControlKind {
     Minimize,
@@ -2146,5 +2410,82 @@ mod shell_unit_tests {
         }
         assert!(theme::contrast_ratio(egui::Color32::WHITE, WIN_CLOSE_HOVER) >= 4.5);
         assert!(theme::contrast_ratio(egui::Color32::WHITE, WIN_CLOSE_PRESSED) >= 4.5);
+    }
+
+    #[test]
+    fn top_bar_nav_centers_on_window_when_possible_and_bounds_cleanly_when_tight() {
+        let brand_full_w = 132.0;
+        let brand_short_w = 62.0;
+        let brand_icon_w = 24.0;
+        let label_tabs_w = 344.0;
+        let tight_label_tabs_w = 250.0;
+
+        for (bar_w, left_pad, right_w, min_gap) in [
+            (1600.0_f32, 16.0_f32, 219.0_f32, 24.0_f32),
+            (1160.0, 16.0, 219.0, 24.0),
+            (800.0, 12.0, 191.0, 16.0),
+        ] {
+            let right_left = bar_w - right_w;
+            let layout = solve_top_bar_layout(
+                0.0,
+                bar_w,
+                left_pad,
+                right_left,
+                brand_full_w,
+                brand_short_w,
+                brand_icon_w,
+                label_tabs_w,
+                tight_label_tabs_w,
+            );
+            assert_eq!(layout.brand_mode, TopBarBrandMode::Full);
+            assert_eq!(layout.nav_mode, TopBarNavMode::LabelOnly);
+            let nav_center = layout.nav_left + layout.nav_width * 0.5;
+            assert!(
+                (nav_center - bar_w * 0.5).abs() < 0.01,
+                "nav should center around physical window center at width {bar_w}"
+            );
+            assert!(layout.nav_left - (left_pad + brand_full_w) >= min_gap);
+            assert!(right_left - (layout.nav_left + layout.nav_width) >= min_gap);
+        }
+
+        // Wide fonts at 800px where physical center would touch right tools: solve bounded between brand and tools.
+        let bounded = solve_top_bar_layout(
+            0.0,
+            800.0,
+            12.0,
+            609.0,
+            150.0,
+            66.0,
+            24.0,
+            400.0,
+            280.0,
+        );
+        assert_eq!(bounded.brand_mode, TopBarBrandMode::Full);
+        assert_eq!(bounded.nav_mode, TopBarNavMode::LabelOnly);
+        assert!(bounded.nav_left - (12.0 + 150.0) >= 16.0);
+        assert!(609.0 - (bounded.nav_left + bounded.nav_width) >= 16.0);
+
+        // Narrow fallback widths must never overlap brand or right system operations.
+        for bar_w in [600.0_f32, 480.0, 360.0, 260.0] {
+            let right_left = (bar_w - 191.0).max(12.0);
+            let layout = solve_top_bar_layout(
+                0.0,
+                bar_w,
+                12.0,
+                right_left,
+                brand_full_w,
+                brand_short_w,
+                brand_icon_w,
+                label_tabs_w,
+                tight_label_tabs_w,
+            );
+            let brand_w = match layout.brand_mode {
+                TopBarBrandMode::Full => brand_full_w,
+                TopBarBrandMode::Short => brand_short_w,
+                TopBarBrandMode::IconOnly => brand_icon_w,
+            };
+            assert!(layout.nav_left >= 12.0 + brand_w - 0.01);
+            assert!(layout.nav_left + layout.nav_width <= right_left + 0.01);
+        }
     }
 }

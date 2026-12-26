@@ -49,6 +49,7 @@ STARTRAIL_PREVIEW_STRICT=1 \
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `STARTRAIL_PREVIEW_SIZE` | `800x520,1160x760,1600x900` | 逗号分隔 `WxH`，200..4096 |
+| `STARTRAIL_PREVIEW_MANIFEST` | 未设置 | 可选本地 Mojang 官方清单快照路径，验证真实版本显示；默认使用离线夹具 |
 | `STARTRAIL_PREVIEW_PPP` | `1.0` | 设备像素比例 1.0..2.0；不同 DPI 使用不同输出目录 |
 | `STARTRAIL_PREVIEW_THEME` | `dark,light` | `dark` / `light` |
 | `STARTRAIL_PREVIEW_PRESETS` | `starport` | `starport,aomori,amber,twilight`（独立原生配色，预览测试固定减少动效） |

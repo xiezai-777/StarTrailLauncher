@@ -1,8 +1,8 @@
 //! 启动主页与独立实例库：
-//! - `draw_home`：R11 精致游戏启动器双栏主页（左侧固定 256–292px 启动面板：顶部精简账号身份、
+//! - `draw_home`：R13 精致游戏启动器双栏主页（左侧固定 256–292px 启动面板：顶部精简账号身份、
 //!   居中 Minecraft 3D 像素皮肤预览、底部集中实例选择器/实例设置/上下文操作与简洁主启动 CTA；
-//!   右侧独立滚动自定义主页：轻量问候页眉、本地模块自定义菜单、空闲自动隐藏的任务动态、
-//!   最近游玩、官方版本资讯、本地启动器公告与本地纯文本自定义内容）
+//!   右侧独立滚动自定义主页：极简问候页眉、本地模块自定义菜单、空闲自动隐藏的任务动态、
+//!   最近游玩、精选横版封面官方版本资讯、简洁真实本地状态公告与本地纯文本自定义内容）
 //! - `draw_instances`：独立 `Page::Instances` 实例管理页（完整磁贴网格、实时筛选、
 //!   新建/编辑/打开目录/克隆/删除/右键与溢出上下文菜单及完整任务面板）
 
@@ -40,6 +40,7 @@ const MINECRAFT_OFFICIAL_URL: &str = "https://www.minecraft.net/";
 const ANIM_HOVER_S: f32 = theme::HOVER_SECS;
 const ANIM_PRESS_S: f32 = theme::HOVER_SECS;
 const ANIM_CTA_S: f32 = theme::HOVER_SECS;
+const ANIM_SELECT_S: f32 = theme::STATE_SECS;
 const ANIM_TOGGLE_S: f32 = theme::STATE_SECS;
 
 /// 纯函数布局求解：输入为已扣除 frame padding 的净宽，输出 (列数, 每列等宽)。
@@ -242,14 +243,10 @@ impl ManifestNewsSummary {
 }
 
 fn short_iso_date(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 10 {
-        let prefix = &trimmed[..10];
-        if prefix.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-            return Some(prefix.to_owned());
-        }
-    }
-    None
+    let prefix=raw.trim().get(..10)?;
+    if prefix.bytes().enumerate().all(|(i,b)| if i==4||i==7 { b==b'-' } else { b.is_ascii_digit() }) {
+        Some(prefix.to_owned())
+    } else { None }
 }
 
 fn manifest_news_highlights(manifest: &VersionManifest, max_recent: usize) -> ManifestNewsSummary {
@@ -257,7 +254,7 @@ fn manifest_news_highlights(manifest: &VersionManifest, max_recent: usize) -> Ma
         manifest
             .versions
             .iter()
-            .find(|v| v.id == id)
+            .find(|v| v.id.trim() == id)
             .and_then(|v| short_iso_date(&v.release_time).or_else(|| short_iso_date(&v.time)))
     };
 
@@ -275,7 +272,7 @@ fn manifest_news_highlights(manifest: &VersionManifest, max_recent: usize) -> Ma
         release_date: find_date(snap_id),
     });
 
-    let mut recent = Vec::with_capacity(max_recent);
+    let mut recent: Vec<ManifestHighlight> = Vec::with_capacity(max_recent);
     for v in &manifest.versions {
         if recent.len() >= max_recent {
             break;
@@ -286,6 +283,7 @@ fn manifest_news_highlights(manifest: &VersionManifest, max_recent: usize) -> Ma
         }
         if latest_release.as_ref().is_some_and(|r| r.id == id)
             || latest_snapshot.as_ref().is_some_and(|s| s.id == id)
+            || recent.iter().any(|r| r.id == id)
         {
             continue;
         }
@@ -311,6 +309,100 @@ fn release_type_label(raw: &str) -> &'static str {
         "old_alpha" => "旧 Alpha",
         _ => "版本",
     }
+}
+
+fn versions_kind_for_type(raw: &str) -> &'static str {
+    match raw {
+        "release" => "release",
+        "snapshot" => "snapshot",
+        _ => "all",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CuratedNewsEntry {
+    id: String,
+    release_type: String,
+    release_date: Option<String>,
+    label: &'static str,
+    versions_kind: &'static str,
+    accent_snapshot: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CuratedNewsView {
+    featured: CuratedNewsEntry,
+    items: Vec<CuratedNewsEntry>,
+}
+
+/// 从真实官方版本清单构建策划视图：1 张精选横版封面 + 最多 `max_items` 条去重纯文本版本列表。
+fn curated_news_view(summary: &ManifestNewsSummary, max_items: usize) -> Option<CuratedNewsView> {
+    if summary.is_empty() {
+        return None;
+    }
+    let featured = if let Some(rel) = &summary.latest_release {
+        CuratedNewsEntry {
+            id: rel.id.clone(),
+            release_type: rel.release_type.clone(),
+            release_date: rel.release_date.clone(),
+            label: "最新正式版",
+            versions_kind: "release",
+            accent_snapshot: false,
+        }
+    } else if let Some(snap) = &summary.latest_snapshot {
+        CuratedNewsEntry {
+            id: snap.id.clone(),
+            release_type: snap.release_type.clone(),
+            release_date: snap.release_date.clone(),
+            label: "最新快照",
+            versions_kind: "snapshot",
+            accent_snapshot: true,
+        }
+    } else if let Some(first) = summary.recent.first() {
+        CuratedNewsEntry {
+            id: first.id.clone(),
+            release_type: first.release_type.clone(),
+            release_date: first.release_date.clone(),
+            label: release_type_label(&first.release_type),
+            versions_kind: versions_kind_for_type(&first.release_type),
+            accent_snapshot: first.release_type == "snapshot",
+        }
+    } else {
+        return None;
+    };
+
+    let mut items: Vec<CuratedNewsEntry> = Vec::with_capacity(max_items);
+    if let Some(snap) = &summary.latest_snapshot {
+        if items.len() < max_items && featured.id != snap.id {
+            items.push(CuratedNewsEntry {
+                id: snap.id.clone(),
+                release_type: snap.release_type.clone(),
+                release_date: snap.release_date.clone(),
+                label: "最新快照",
+                versions_kind: "snapshot",
+                accent_snapshot: true,
+            });
+        }
+    }
+
+    for rec in &summary.recent {
+        if items.len() >= max_items {
+            break;
+        }
+        if featured.id == rec.id || items.iter().any(|it| it.id == rec.id) {
+            continue;
+        }
+        items.push(CuratedNewsEntry {
+            id: rec.id.clone(),
+            release_type: rec.release_type.clone(),
+            release_date: rec.release_date.clone(),
+            label: release_type_label(&rec.release_type),
+            versions_kind: versions_kind_for_type(&rec.release_type),
+            accent_snapshot: rec.release_type == "snapshot",
+        });
+    }
+
+    Some(CuratedNewsView { featured, items })
 }
 
 fn sanitize_home_custom_text(raw: &str) -> String {
@@ -602,10 +694,18 @@ fn home_anim(
     reduced_motion: bool,
     duration_s: f32,
 ) -> f32 {
-    if reduced_motion {
+    let secs = theme::motion_secs(
+        if reduced_motion {
+            MotionPreference::Reduced
+        } else {
+            MotionPreference::Full
+        },
+        duration_s,
+    );
+    if secs <= 0.0 {
         if active { 1.0 } else { 0.0 }
     } else {
-        ctx.animate_bool_with_time(id, active, duration_s)
+        ctx.animate_bool_with_time(id, active, secs)
     }
 }
 
@@ -842,6 +942,8 @@ enum NewsAction {
     RefreshManifest,
     OpenOfficialUrl,
 }
+
+
 
 impl StarTrailApp {
     /// 页面逻辑帧时间（来自 egui 输入时钟；减少动效或 headless 时固定为 0，保证确定性）。
@@ -1742,32 +1844,62 @@ impl StarTrailApp {
                                         target_focus = Some(b.id);
                                     }
                                     let item_pressed = b.is_pointer_button_down_on();
-                                    let row_fill = if is_selected {
-                                        if item_pressed {
-                                            p.accent_soft_pressed()
-                                        } else if b.hovered() {
-                                            p.accent_soft_hover()
-                                        } else {
-                                            p.accent_soft
-                                        }
-                                    } else if item_pressed {
-                                        p.control_pressed()
-                                    } else if b.hovered() {
-                                        p.control_hover()
+                                    let item_hover_t = home_anim(
+                                        ctx,
+                                        this_id.with(("item-hover", &item.id)),
+                                        b.hovered(),
+                                        reduced_motion,
+                                        ANIM_HOVER_S,
+                                    );
+                                    let item_press_t = home_anim(
+                                        ctx,
+                                        this_id.with(("item-press", &item.id)),
+                                        item_pressed,
+                                        reduced_motion,
+                                        ANIM_PRESS_S,
+                                    );
+                                    let item_select_t = home_anim(
+                                        ctx,
+                                        this_id.with(("item-select", &item.id)),
+                                        is_selected,
+                                        reduced_motion,
+                                        ANIM_SELECT_S,
+                                    );
+                                    let unselected_fill = lerp_color(
+                                        lerp_color(Color32::TRANSPARENT, p.control_hover(), item_hover_t),
+                                        p.control_pressed(),
+                                        item_press_t,
+                                    );
+                                    let selected_fill = lerp_color(
+                                        lerp_color(p.accent_soft, p.accent_soft_hover(), item_hover_t),
+                                        p.accent_soft_pressed(),
+                                        item_press_t,
+                                    );
+                                    let row_fill = lerp_color(unselected_fill, selected_fill, item_select_t);
+                                    let effective_bg = if item_select_t > 0.01 || item_hover_t > 0.01 || item_press_t > 0.01 {
+                                        let a = row_fill.a() as f32 / 255.0;
+                                        let ch = |fg: u8, bg: u8| {
+                                            (fg as f32 + (1.0 - a) * bg as f32).round().clamp(0.0, 255.0) as u8
+                                        };
+                                        Color32::from_rgb(
+                                            ch(row_fill.r(), p.surface.r()),
+                                            ch(row_fill.g(), p.surface.g()),
+                                            ch(row_fill.b(), p.surface.b()),
+                                        )
                                     } else {
-                                        Color32::TRANSPARENT
+                                        p.surface
                                     };
                                     let name_col = if is_selected {
                                         if b.hovered() || item_pressed {
-                                            theme::readable_text_on(row_fill)
+                                            theme::readable_text_on(effective_bg)
                                         } else {
-                                            p.accent_soft_text
+                                            theme::readable_on(effective_bg, p.accent_soft_text)
                                         }
                                     } else {
-                                        p.text
+                                        theme::readable_on(effective_bg, p.text)
                                     };
                                     let sub_col = if is_selected {
-                                        theme::readable_on(row_fill, p.muted)
+                                        theme::readable_on(effective_bg, p.muted)
                                     } else {
                                         p.muted
                                     };
@@ -2325,6 +2457,7 @@ impl StarTrailApp {
                                                         ctx,
                                                         ui,
                                                         ann_w,
+                                                        reduced_motion,
                                                     );
                                                 },
                                             );
@@ -2351,6 +2484,7 @@ impl StarTrailApp {
                                                 ctx,
                                                 ui,
                                                 content_w,
+                                                reduced_motion,
                                             );
                                             shown_any = true;
                                         }
@@ -2420,13 +2554,6 @@ impl StarTrailApp {
             Some(name) => format!("欢迎回来，{name}"),
             None => "星轨主页".to_owned(),
         };
-        let greeting_sub = if self.active_running_count() > 0 {
-            "游戏运行中，祝你在方块世界旅途愉快"
-        } else if self.instances.is_empty() {
-            "创建或导入游戏实例，开启你的新冒险"
-        } else {
-            "在方块世界，开启下一程。"
-        };
         let saving_any = (self.home.sections_pending.is_some()
             || self.home.custom_text_pending.is_some())
             && self.busy(RequestKind::SettingsSave);
@@ -2437,66 +2564,60 @@ impl StarTrailApp {
 
         let draw_inner = |ui: &mut Ui, inner_w: f32, btn_rect: &mut Rect, clicked: &mut bool| {
             let btn_reserve = if saving_any { 164.0 } else { 114.0 };
-            let title_w = (inner_w - btn_reserve - 12.0).max(120.0);
-            ui.horizontal(|ui| {
-                ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(
-                    vec2(title_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_width(title_w);
-                        ui.set_max_width(title_w);
-                        let title_font = TextToken::PageTitle.font_id(ctx);
-                        let shown_title =
-                            widgets::elide_string(ui, &greeting_title, title_font, title_w);
-                        let t_lbl = ui.label(
-                            TextToken::PageTitle
-                                .rich_text(ctx, &shown_title)
-                                .color(p.text),
-                        );
-                        if shown_title != greeting_title {
-                            let _ = t_lbl.on_hover_text(&greeting_title);
-                        }
-                        ui.add_space(4.0);
-                        let aux_font = TextToken::Aux.font_id(ctx);
-                        let shown_sub =
-                            widgets::elide_string(ui, greeting_sub, aux_font, title_w);
-                        let s_lbl = ui.label(
-                            TextToken::Aux
-                                .rich_text(ctx, &shown_sub)
-                                .color(p.muted),
-                        );
-                        if shown_sub != greeting_sub {
-                            let _ = s_lbl.on_hover_text(greeting_sub);
-                        }
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (r, c) = draw_customize_trigger_btn(
-                        ctx,
-                        ui,
-                        &p,
-                        is_open,
-                        reduced_motion,
+            let title_w = (inner_w - btn_reserve - 12.0)
+                .max(60.0)
+                .min((inner_w - 110.0).max(48.0));
+            ui.allocate_ui_with_layout(
+                vec2(inner_w, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(title_w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(title_w);
+                            ui.set_max_width(title_w);
+                            let title_font = TextToken::PageTitle.font_id(ctx);
+                            let shown_title =
+                                widgets::elide_string(ui, &greeting_title, title_font, title_w);
+                            let t_lbl = ui.label(
+                                TextToken::PageTitle
+                                    .rich_text(ctx, &shown_title)
+                                    .color(p.text),
+                            );
+                            if shown_title != greeting_title {
+                                let _ = t_lbl.on_hover_text(&greeting_title);
+                            }
+                        },
                     );
-                    *btn_rect = r;
-                    *clicked = c;
-                    if saving_any {
-                        ui.label(
-                            TextToken::Caption
-                                .rich_text(ctx, "保存中…")
-                                .color(theme::readable_on(p.bg, p.accent)),
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (r, c) = draw_customize_trigger_btn(
+                            ctx,
+                            ui,
+                            &p,
+                            is_open,
+                            reduced_motion,
                         );
-                    }
-                });
-            });
+                        *btn_rect = r;
+                        *clicked = c;
+                        if saving_any {
+                            ui.label(
+                                TextToken::Caption
+                                    .rich_text(ctx, "保存中…")
+                                    .color(theme::readable_on(p.bg, p.accent)),
+                            );
+                        }
+                    });
+                },
+            );
         };
 
         if has_wallpaper {
             light_home_card(&p)
-                .inner_margin(Margin::symmetric(16, 12))
+                .inner_margin(Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                     let inner_w = (width - 32.0).max(140.0);
                     ui.set_width(inner_w);
@@ -2627,7 +2748,7 @@ impl StarTrailApp {
                                     &p,
                                     Id::new("home-sec-announcements"),
                                     "启动器公告",
-                                    "本地内置版本说明与使用提示",
+                                    "本地版本状态与常用快捷入口",
                                     &mut draft.announcements,
                                     !save_busy,
                                     reduced_motion,
@@ -2977,7 +3098,7 @@ impl StarTrailApp {
         }
     }
 
-    /// 游戏资讯：完全基于真实的 `self.manifest`（最新正式版、最新快照与近期官方版本），绝不编造文章。
+    /// 游戏资讯：完全基于真实的 `self.manifest`（1 张精选横版封面 + 去重纯文本版本列表），绝不编造文章。
     fn draw_right_game_news_section(
         &mut self,
         ctx: &egui::Context,
@@ -2986,7 +3107,8 @@ impl StarTrailApp {
         reduced_motion: bool,
     ) {
         let p = self.palette;
-        let summary = manifest_news_highlights(&self.manifest, 3);
+        let summary = manifest_news_highlights(&self.manifest, 4);
+        let curated = curated_news_view(&summary, 3);
         let manifest_busy = self.busy(RequestKind::Manifest);
         let mut action: Option<NewsAction> = None;
 
@@ -2994,7 +3116,9 @@ impl StarTrailApp {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(TextToken::CardTitle.rich_text(ctx, "游戏资讯").color(p.text));
-            // 官方清单来源由卡片工具提示与入口清楚标示。
+            if width >= 320.0 {
+                ui.label(TextToken::Caption.rich_text(ctx, "Mojang 官方").color(p.faint));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if draw_quiet_inline_link(
@@ -3036,171 +3160,112 @@ impl StarTrailApp {
             ui.spacing_mut().item_spacing.y = 0.0;
 
             Frame::default()
-                .inner_margin(Margin::symmetric(16, 14))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
-                    let inner_w = (width - 32.0).max(140.0);
+                    let inner_w = (width - 24.0).max(140.0);
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    if summary.is_empty() {
-                        if manifest_busy { widgets::startrail_loading(ui, &p); }
-                        ui.label(
-                            TextToken::BodyStrong
-                                .layout_job(
+                    let Some(view) = curated.as_ref() else {
+                        Frame::default()
+                            .inner_margin(Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                let copy_w = (inner_w - 8.0).max(120.0);
+                                ui.set_width(copy_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if manifest_busy {
+                                        widgets::startrail_loading(ui, &p);
+                                    }
+                                    ui.label(TextToken::BodyStrong.layout_job(
+                                        ctx,
+                                        if manifest_busy {
+                                            "正在同步官方版本清单…"
+                                        } else {
+                                            "暂无官方版本数据"
+                                        },
+                                        p.text,
+                                        (copy_w - if manifest_busy { 28.0 } else { 0.0 }).max(80.0),
+                                    ));
+                                });
+                                ui.add_space(4.0);
+                                ui.label(TextToken::Caption.layout_job(
                                     ctx,
                                     if manifest_busy {
-                                        "正在同步官方版本清单…"
+                                        "获取 Mojang 官方版本清单后，最新正式版、快照与近期版本将显示在此处。"
                                     } else {
-                                        "暂无官方版本数据"
+                                        "尚未加载或缓存 Mojang 官方版本清单，可刷新清单或前往版本管理查看。"
                                     },
-                                    p.text,
-                                    inner_w,
-                                ),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            TextToken::Caption.layout_job(
-                                ctx,
-                                if manifest_busy {
-                                    "获取 Mojang 版本清单后，最新正式版与快照将自动显示在此处。"
-                                } else {
-                                    "当前尚未加载或缓存 Mojang 官方版本清单，可刷新清单或前往版本管理查看。"
-                                },
-                                p.muted,
-                                inner_w,
-                            ),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            if icons::quiet_button(
-                                ui,
-                                Icon::Refresh,
-                                "刷新清单",
-                                &p,
-                                !manifest_busy,
-                            ) {
-                                action = Some(NewsAction::RefreshManifest);
-                            }
-                            if icons::quiet_button(
-                                ui,
-                                Icon::Versions,
-                                "前往版本管理",
-                                &p,
-                                true,
-                            ) {
-                                action = Some(NewsAction::OpenVersions {
-                                    kind: "release",
-                                    filter: String::new(),
+                                    p.muted,
+                                    copy_w,
+                                ));
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                    if icons::quiet_button(
+                                        ui,
+                                        Icon::Refresh,
+                                        "刷新清单",
+                                        &p,
+                                        !manifest_busy,
+                                    ) {
+                                        action = Some(NewsAction::RefreshManifest);
+                                    }
+                                    if icons::quiet_button(
+                                        ui,
+                                        Icon::Versions,
+                                        "前往版本管理",
+                                        &p,
+                                        true,
+                                    ) {
+                                        action = Some(NewsAction::OpenVersions {
+                                            kind: "release",
+                                            filter: String::new(),
+                                        });
+                                    }
                                 });
-                            }
-                        });
+                            });
                         return;
-                    }
+                    };
 
-                    // A. 最新正式版 / 最新快照 轻量主题焦点条
-                    let has_both_latest =
-                        summary.latest_release.is_some() && summary.latest_snapshot.is_some();
-                    if has_both_latest && inner_w >= 320.0 {
-                        let gap = 10.0_f32;
-                        let tile_w = ((inner_w - gap) * 0.5).floor().max(130.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            if let Some(rel) = &summary.latest_release {
-                                let installed = self.version_installed(&rel.id);
-                                if draw_manifest_spotlight_tile(
-                                    ctx,
-                                    ui,
-                                    &p,
-                                    Id::new("home-news-latest-release"),
-                                    "最新正式版",
-                                    rel,
-                                    p.accent,
-                                    installed,
-                                    tile_w,
-                                    reduced_motion,
-                                ) {
-                                    action = Some(NewsAction::OpenVersions {
-                                        kind: "release",
-                                        filter: String::new(),
-                                    });
-                                }
-                            }
-                            if let Some(snap) = &summary.latest_snapshot {
-                                let installed = self.version_installed(&snap.id);
-                                if draw_manifest_spotlight_tile(
-                                    ctx,
-                                    ui,
-                                    &p,
-                                    Id::new("home-news-latest-snapshot"),
-                                    "最新快照",
-                                    snap,
-                                    p.warn,
-                                    installed,
-                                    tile_w,
-                                    reduced_motion,
-                                ) {
-                                    action = Some(NewsAction::OpenVersions {
-                                        kind: "snapshot",
-                                        filter: String::new(),
-                                    });
-                                }
-                            }
+                    let filter_for = |id: &str| -> String {
+                        if self.manifest.versions.iter().any(|v| v.id.trim() == id) {
+                            id.to_owned()
+                        } else {
+                            String::new()
+                        }
+                    };
+
+                    // A. 精选单一横版官方版本封面（仅绘制 1 张原创体素风景缩略图）
+                    let feat_installed = self.version_installed(&view.featured.id);
+                    if draw_manifest_featured_cover(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-news-featured").with(&view.featured.id),
+                        &view.featured,
+                        feat_installed,
+                        inner_w,
+                        reduced_motion,
+                    ) {
+                        action = Some(NewsAction::OpenVersions {
+                            kind: view.featured.versions_kind,
+                            filter: filter_for(&view.featured.id),
                         });
-                    } else {
-                        if let Some(rel) = &summary.latest_release {
-                            let installed = self.version_installed(&rel.id);
-                            if draw_manifest_spotlight_tile(
-                                ctx,
-                                ui,
-                                &p,
-                                Id::new("home-news-latest-release"),
-                                "最新正式版",
-                                rel,
-                                p.accent,
-                                installed,
-                                inner_w,
-                                reduced_motion,
-                            ) {
-                                action = Some(NewsAction::OpenVersions {
-                                    kind: "release",
-                                    filter: String::new(),
-                                });
-                            }
-                            if summary.latest_snapshot.is_some() {
-                                ui.add_space(8.0);
-                            }
-                        }
-                        if let Some(snap) = &summary.latest_snapshot {
-                            let installed = self.version_installed(&snap.id);
-                            if draw_manifest_spotlight_tile(
-                                ctx,
-                                ui,
-                                &p,
-                                Id::new("home-news-latest-snapshot"),
-                                "最新快照",
-                                snap,
-                                p.warn,
-                                installed,
-                                inner_w,
-                                reduced_motion,
-                            ) {
-                                action = Some(NewsAction::OpenVersions {
-                                    kind: "snapshot",
-                                    filter: String::new(),
-                                });
-                            }
-                        }
                     }
 
-                    // B. 近期官方版本条目
-                    if !summary.recent.is_empty() {
-                        ui.add_space(10.0);
-                        for (idx, item) in summary.recent.iter().enumerate() {
-                            if idx > 0 { ui.add_space(3.0); }
+                    // B. 去重后的精简纯文本版本列表（其余最新快照与近期官方版本）
+                    if !view.items.is_empty() {
+                        ui.add_space(6.0);
+                        paint_inset_hairline(ui, &p, 4.0);
+                        ui.add_space(6.0);
+                        for (idx, item) in view.items.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(2.0);
+                            }
                             let installed = self.version_installed(&item.id);
-                            if draw_manifest_version_row(
+                            if draw_manifest_text_row(
                                 ctx,
                                 ui,
                                 &p,
@@ -3211,14 +3276,8 @@ impl StarTrailApp {
                                 reduced_motion,
                             ) {
                                 action = Some(NewsAction::OpenVersions {
-                                    kind: if item.release_type == "snapshot" {
-                                        "snapshot"
-                                    } else if item.release_type == "release" {
-                                        "release"
-                                    } else {
-                                        "all"
-                                    },
-                                    filter: item.id.clone(),
+                                    kind: item.versions_kind,
+                                    filter: filter_for(&item.id),
                                 });
                             }
                         }
@@ -3247,8 +3306,10 @@ impl StarTrailApp {
         }
     }
 
-    /// 启动器公告：诚实的本地内置 R11 更新说明，明确标注「本地内置」以区分线上数据。
-    fn draw_right_announcements_section(&self, ctx: &egui::Context, ui: &mut Ui, width: f32) {
+    /// 启动器公告：紧凑真实的本地启动器版本与运行环境状态，明确标注「本地内置」，不含虚构公告文案。
+    fn draw_right_announcements_section(
+        &mut self, ctx: &egui::Context, ui: &mut Ui, width: f32, _reduced_motion: bool,
+    ) {
         let p = self.palette;
         ui.horizontal(|ui| {
             ui.set_width(width);
@@ -3257,83 +3318,16 @@ impl StarTrailApp {
             ui.label(TextToken::Caption.rich_text(ctx, "本地内置").color(p.faint));
         });
         ui.add_space(8.0);
-
-        let notes: [(&str, &str); 3] = [
-            (
-                "新的星轨旅程",
-                "从熟悉的世界启程，愿每次冒险都有新的发现。",
-            ),
-            (
-                "打造属于你的主页",
-                "在自定义主页中选择喜欢的内容。",
-            ),
-            (
-                "每位玩家都有自己的旅程",
-                "微软正版与本地离线档案独立管理，离线档案适用于单人和离线服。",
-            ),
-        ];
-
-        light_home_card(&p).show(ui, |ui| {
-            ui.set_width(width);
-            ui.set_max_width(width);
-            Frame::default()
-                .inner_margin(Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    let inner_w = (width - 32.0).max(140.0);
-                    ui.set_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let ppp = ctx.pixels_per_point();
-
-                    for (idx, (title, body)) in notes.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(12.0);
-                        }
-                        let marker_w = 12.0_f32;
-                        let body_w = (inner_w - marker_w).max(80.0);
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            let (mr, _) = ui.allocate_exact_size(vec2(marker_w, 20.0), Sense::hover());
-                            let mx = theme::snap_to_pixel(mr.left() + 3.0, ppp);
-                            let my = theme::snap_to_pixel(mr.center().y, ppp);
-                            if idx == 0 {
-                                let pip = Rect::from_center_size(pos2(mx, my), vec2(3.0, 11.0));
-                                ui.painter().rect_filled(pip, CornerRadius::same(2), p.accent);
-                            } else {
-                                ui.painter().circle_filled(
-                                    pos2(mx, my),
-                                    2.3,
-                                    theme::blend(p.surface, p.muted, 0.60),
-                                );
-                            }
-                            ui.allocate_ui_with_layout(
-                                vec2(body_w, 0.0),
-                                Layout::top_down(Align::LEFT),
-                                |ui| {
-                                    ui.set_width(body_w);
-                                    ui.set_max_width(body_w);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(TextToken::BodyStrong.layout_job(ctx, *title, p.text, body_w));
-                                    ui.label(TextToken::Caption.layout_job(ctx, *body, p.muted, body_w));
-                                },
-                            );
-                        });
-                    }
-
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        ui.set_width(inner_w);
-                        ui.add_space(12.0);
-                        ui.label(
-                            TextToken::Caption
-                                .rich_text(
-                                    ctx,
-                                    format!("StarTrail v{LAUNCHER_VERSION}"),
-                                )
-                                .color(p.faint),
-                        );
-                    });
-                });
+        // This is a local release note, not another account/Java/task dashboard.
+        light_home_card(&p).inner_margin(Margin::same(14)).show(ui, |ui| {
+            let inner_w=(width-28.0).max(100.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.label(TextToken::BodyStrong.layout_job(ctx, "R13 视觉更新",p.text,inner_w));
+            ui.add_space(4.0);
+            ui.label(TextToken::Body.layout_job(ctx,"星轨品牌、角色预览与游戏资讯已升级。",p.muted,inner_w));
+            ui.add_space(10.0);
+            ui.label(TextToken::Caption.rich_text(ctx,format!("StarTrail v{LAUNCHER_VERSION}")).color(p.faint));
         });
     }
 
@@ -4472,68 +4466,96 @@ fn paint_news_cover(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_manifest_spotlight_tile(
+fn draw_manifest_featured_cover(
     ctx: &egui::Context,
     ui: &mut Ui,
     p: &Palette,
     anim_id: Id,
-    eyebrow: &str,
-    item: &ManifestHighlight,
-    tone: Color32,
+    item: &CuratedNewsEntry,
     installed: bool,
     width: f32,
     reduced_motion: bool,
 ) -> bool {
-    let height = 78.0_f32;
+    let height = 86.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let hover = home_anim(ctx, anim_id.with("hover"), resp.hovered(), reduced_motion, ANIM_HOVER_S);
-    let press = home_anim(ctx, anim_id.with("press"), resp.is_pointer_button_down_on(), reduced_motion, ANIM_PRESS_S);
+    let press = home_anim(
+        ctx,
+        anim_id.with("press"),
+        resp.is_pointer_button_down_on(),
+        reduced_motion,
+        ANIM_PRESS_S,
+    );
 
-    let rest_fill = theme::blend(p.surface, p.surface_alt, if p.is_dark { 0.40 } else { 0.44 });
-    let hover_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.11 } else { 0.055 });
-    let press_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.18 } else { 0.095 });
+    let tone = if item.accent_snapshot { p.warn } else { p.accent };
+    let rest_fill = theme::blend(p.surface, p.surface_alt, if p.is_dark { 0.36 } else { 0.40 });
+    let hover_fill = theme::blend(rest_fill, tone, if p.is_dark { 0.11 } else { 0.055 });
+    let press_fill = theme::blend(rest_fill, tone, if p.is_dark { 0.18 } else { 0.10 });
     let fill = theme::blend(theme::blend(rest_fill, hover_fill, hover), press_fill, press);
 
-    let rest_border = theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.65 } else { 0.56 });
-    let hover_border = theme::blend(rest_border, tone, if p.is_dark { 0.42 } else { 0.30 });
-    let border = theme::blend(rest_border, hover_border, hover.max(press));
+    let rest_border = theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.62 } else { 0.54 });
+    let hover_border = theme::blend(rest_border, tone, if p.is_dark { 0.44 } else { 0.32 });
+    let press_border = theme::blend(rest_border, tone, if p.is_dark { 0.60 } else { 0.46 });
+    let border = theme::blend(theme::blend(rest_border, hover_border, hover), press_border, press);
     let radius = p.control_radius();
     let ppp = ctx.pixels_per_point();
 
     let clip = ui.clip_rect().intersect(rect);
     if clip.is_positive() {
-        let cover_w = if rect.width() >= 224.0 {
-            84.0
-        } else if rect.width() >= 170.0 {
-            62.0
-        } else {
-            46.0
-        };
+        let pad = 8.0_f32;
+        let cover_h = (height - pad * 2.0).max(48.0);
+        let cover_w = (rect.width() * 0.36)
+            .clamp(92.0, 136.0)
+            .min((rect.width() * 0.44).floor())
+            .max(76.0);
         let cover = Rect::from_min_size(
             pos2(
-                theme::snap_to_pixel(rect.left() + 8.0, ppp),
-                theme::snap_to_pixel(rect.top() + 8.0, ppp),
+                theme::snap_to_pixel(rect.left() + pad, ppp),
+                theme::snap_to_pixel(rect.top() + pad, ppp),
             ),
-            vec2(cover_w, 62.0),
+            vec2(cover_w, cover_h),
         );
-        let x = cover.right() + 10.0;
-        let budget = (rect.right() - x - 8.0).max(16.0);
-        let label_font = TextToken::Caption.font_id(ctx);
+        let x = cover.right() + 12.0;
+        let chev_reserve = 22.0_f32;
+        let budget = (rect.right() - x - chev_reserve).max(24.0);
+
+        let cap_font = TextToken::Caption.font_id(ctx);
         let title_font = TextToken::CardTitle.font_id(ctx);
-        let label = widgets::elide_string(ui, eyebrow, label_font.clone(), (budget - 10.0).max(12.0));
-        let name = widgets::elide_string(ui, &item.id, title_font.clone(), budget);
-        let meta = if installed {
-            "已安装"
+        let eyebrow_shown = widgets::elide_string(
+            ui,
+            item.label,
+            cap_font.clone(),
+            (budget - 10.0).max(16.0),
+        );
+        let eyebrow_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(eyebrow_shown.clone(), cap_font.clone(), p.text)
+                .size()
+                .x
+        });
+        let installed_tag = "已安装";
+        let installed_w = if installed {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(installed_tag.to_owned(), cap_font.clone(), p.ok)
+                    .size()
+                    .x
+            })
         } else {
-            item.release_date.as_deref().unwrap_or("官方版本")
+            0.0
         };
-        let date = widgets::elide_string(ui, meta, label_font.clone(), budget);
+        let show_installed_inline = installed && (21.0 + eyebrow_w + installed_w <= budget);
+
+        let title_full = format!("Minecraft {}", item.id);
+        let title_shown = widgets::elide_string(ui, &title_full, title_font.clone(), budget);
+
+        let meta_full = match item.release_date.as_deref() {
+            Some(date) => format!("{date} · Mojang 官方清单"),
+            None => "Mojang 官方清单".to_owned(),
+        };
+        let meta_shown = widgets::elide_string(ui, &meta_full, cap_font.clone(), budget);
+
         let tone_fg = theme::readable_on(fill, tone);
-        let meta_fg = if installed {
-            theme::readable_on(fill, p.ok)
-        } else {
-            p.muted
-        };
+        let ok_fg = theme::readable_on(fill, p.ok);
+        let chev_col = theme::blend(p.faint, tone_fg, hover.max(press));
 
         let painter = ui.painter().with_clip_rect(clip);
         painter.rect_filled(rect, radius, fill);
@@ -4541,79 +4563,150 @@ fn draw_manifest_spotlight_tile(
         if resp.has_focus() {
             painter.rect_stroke(rect, radius, widgets::focus_stroke(p, &resp), StrokeKind::Inside);
         }
+
         paint_news_cover(&painter, cover, &item.release_type, &item.id, p, ppp);
 
-        let y1 = theme::snap_to_pixel(rect.top() + 20.0, ppp);
-        let y2 = theme::snap_to_pixel(rect.top() + 39.0, ppp);
-        let y3 = theme::snap_to_pixel(rect.top() + 58.0, ppp);
-        painter.circle_filled(pos2(theme::snap_to_pixel(x + 2.5, ppp), y1), 2.4, tone_fg);
-        painter.text(pos2(x + 9.0, y1), Align2::LEFT_CENTER, label, label_font.clone(), tone_fg);
-        painter.text(pos2(x, y2), Align2::LEFT_CENTER, name, title_font, p.text);
-        painter.text(pos2(x, y3), Align2::LEFT_CENTER, date, label_font, meta_fg);
+        let y1 = theme::snap_to_pixel(rect.top() + 21.0, ppp);
+        let y2 = theme::snap_to_pixel(rect.top() + 43.0, ppp);
+        let y3 = theme::snap_to_pixel(rect.top() + 65.0, ppp);
+
+        painter.circle_filled(pos2(theme::snap_to_pixel(x + 2.5, ppp), y1), 2.5, tone_fg);
+        painter.text(pos2(x + 9.0, y1), Align2::LEFT_CENTER, &eyebrow_shown, cap_font.clone(), tone_fg);
+        if show_installed_inline {
+            let sep_x = x + 9.0 + eyebrow_w + 5.0;
+            painter.text(pos2(sep_x, y1), Align2::LEFT_CENTER, "·", cap_font.clone(), p.faint);
+            painter.text(pos2(sep_x + 7.0, y1), Align2::LEFT_CENTER, installed_tag, cap_font.clone(), ok_fg);
+        }
+        painter.text(pos2(x, y2), Align2::LEFT_CENTER, &title_shown, title_font, p.text);
+        painter.text(pos2(x, y3), Align2::LEFT_CENTER, &meta_shown, cap_font, p.muted);
+
+        icons::paint(
+            &painter,
+            Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0)),
+            Icon::ChevronRight,
+            chev_col,
+        );
     }
 
     let tip = format!(
-        "Mojang 官方版本清单 · {eyebrow}：Minecraft {}{}",
+        "Mojang 官方版本清单 · {}：Minecraft {}{}{}\n点击前往版本管理查看",
+        item.label,
         item.id,
         item.release_date
             .as_deref()
             .map(|d| format!("（{d}）"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        if installed { " · 已安装" } else { "" },
     );
-    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{eyebrow} {}", item.id)));
+    resp.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, true, format!("{} Minecraft {}", item.label, item.id))
+    });
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tip)
         .clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_manifest_version_row(
+fn draw_manifest_text_row(
     ctx: &egui::Context,
     ui: &mut Ui,
     p: &Palette,
     anim_id: Id,
-    item: &ManifestHighlight,
+    item: &CuratedNewsEntry,
     installed: bool,
     width: f32,
     reduced_motion: bool,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
+    let height = 32.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let hover = home_anim(ctx, anim_id.with("hover"), resp.hovered(), reduced_motion, ANIM_HOVER_S);
-    let press = home_anim(ctx, anim_id.with("press"), resp.is_pointer_button_down_on(), reduced_motion, ANIM_PRESS_S);
+    let press = home_anim(
+        ctx,
+        anim_id.with("press"),
+        resp.is_pointer_button_down_on(),
+        reduced_motion,
+        ANIM_PRESS_S,
+    );
+    let tone = if item.accent_snapshot {
+        p.warn
+    } else if item.release_type == "release" {
+        p.accent
+    } else {
+        p.muted
+    };
     let hover_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.10 } else { 0.05 });
-    let press_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.16 } else { 0.09 });
+    let press_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.17 } else { 0.095 });
     let fill = theme::blend(theme::blend(p.surface, hover_bg, hover), press_bg, press);
     let ppp = ctx.pixels_per_point();
-    let kind = release_type_label(&item.release_type);
 
     let clip = ui.clip_rect().intersect(rect);
     if clip.is_positive() {
-        let cover = Rect::from_min_size(
-            pos2(
-                theme::snap_to_pixel(rect.left() + 6.0, ppp),
-                theme::snap_to_pixel(rect.top() + 6.0, ppp),
-            ),
-            vec2(50.0, 36.0),
-        );
-        let x = cover.right() + 10.0;
-        let budget = (rect.right() - x - 20.0).max(20.0);
-        let font = TextToken::BodyStrong.font_id(ctx);
-        let shown = widgets::elide_string(ui, &format!("Minecraft {}", item.id), font.clone(), budget);
-        let meta = if installed {
-            format!("{kind} · 已安装")
+        let id_font = TextToken::BodyStrong.font_id(ctx);
+        let cap_font = TextToken::Caption.font_id(ctx);
+
+        let (right_text, right_col) = if installed {
+            let txt = match item.release_date.as_deref() {
+                Some(date) if rect.width() >= 300.0 => format!("已安装 · {date}"),
+                _ => "已安装".to_owned(),
+            };
+            (txt, theme::readable_on(fill, p.ok))
         } else if let Some(date) = item.release_date.as_deref() {
-            format!("{kind} · {date}")
+            (date.to_owned(), p.faint)
         } else {
-            kind.to_owned()
+            (String::new(), p.faint)
         };
-        let meta_font = TextToken::Caption.font_id(ctx);
-        let meta = widgets::elide_string(ui, &meta, meta_font.clone(), budget);
-        let meta_col = if installed {
-            theme::readable_on(fill, p.ok)
+
+        let right_w = if right_text.is_empty() {
+            0.0
         } else {
-            p.muted
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(right_text.clone(), cap_font.clone(), right_col)
+                    .size()
+                    .x
+            })
         };
-        let chev_col = theme::blend(p.faint, p.muted, hover);
+        let show_right = !right_text.is_empty() && rect.width() >= right_w + 130.0;
+        let chev_x = rect.right() - 10.0;
+        let right_text_x = rect.right() - 22.0;
+        let left_limit = if show_right {
+            right_text_x - right_w - 10.0
+        } else {
+            right_text_x - 4.0
+        };
+
+        let x = rect.left() + 8.0;
+        let id_x = x + 11.0;
+        let left_budget = (left_limit - id_x).max(24.0);
+        let label_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(item.label.to_owned(), cap_font.clone(), p.muted)
+                .size()
+                .x
+        });
+        let show_label_sep = left_budget >= label_w + 52.0;
+        let shown_id = if show_label_sep {
+            widgets::elide_string(
+                ui,
+                &item.id,
+                id_font.clone(),
+                (left_budget - label_w - 8.0).max(20.0),
+            )
+        } else {
+            widgets::elide_string(ui, &item.id, id_font.clone(), left_budget)
+        };
+        let shown_id_w = if show_label_sep {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(shown_id.clone(), id_font.clone(), p.text)
+                    .size()
+                    .x
+            })
+        } else {
+            0.0
+        };
+
+        let tone_fg = theme::readable_on(fill, tone);
+        let label_col = if item.accent_snapshot { tone_fg } else { p.muted };
+        let chev_col = theme::blend(p.faint, p.muted, hover.max(press));
+        let cy = theme::snap_to_pixel(rect.center().y, ppp);
 
         let painter = ui.painter().with_clip_rect(clip);
         if hover > 0.01 || press > 0.01 {
@@ -4627,34 +4720,50 @@ fn draw_manifest_version_row(
                 StrokeKind::Inside,
             );
         }
-        paint_news_cover(&painter, cover, &item.release_type, &item.id, p, ppp);
-        painter.text(
-            pos2(x, theme::snap_to_pixel(rect.top() + 16.0, ppp)),
-            Align2::LEFT_CENTER,
-            shown,
-            font,
-            p.text,
-        );
-        painter.text(
-            pos2(x, theme::snap_to_pixel(rect.top() + 33.0, ppp)),
-            Align2::LEFT_CENTER,
-            meta,
-            meta_font,
-            meta_col,
-        );
+
+        painter.circle_filled(pos2(theme::snap_to_pixel(x + 2.5, ppp), cy), 2.4, tone_fg);
+        painter.text(pos2(id_x, cy), Align2::LEFT_CENTER, &shown_id, id_font, p.text);
+        if show_label_sep {
+            painter.text(
+                pos2(id_x + shown_id_w + 8.0, cy),
+                Align2::LEFT_CENTER,
+                item.label,
+                cap_font.clone(),
+                label_col,
+            );
+        }
+        if show_right {
+            painter.text(
+                pos2(right_text_x, cy),
+                Align2::RIGHT_CENTER,
+                &right_text,
+                cap_font,
+                right_col,
+            );
+        }
         icons::paint(
             &painter,
-            Rect::from_center_size(pos2(rect.right() - 9.0, rect.center().y), vec2(12.0, 12.0)),
+            Rect::from_center_size(pos2(chev_x, cy), vec2(11.0, 11.0)),
             Icon::ChevronRight,
             chev_col,
         );
     }
 
+    let tip = format!(
+        "Mojang 官方版本清单 · {}：{}{}{}",
+        item.label,
+        item.id,
+        item.release_date
+            .as_deref()
+            .map(|d| format!("（{d}）"))
+            .unwrap_or_default(),
+        if installed { " · 已安装" } else { "" },
+    );
     resp.widget_info(|| {
-        WidgetInfo::labeled(Role::Button, true, format!("查看版本 {}（{kind}）", item.id))
+        WidgetInfo::labeled(Role::Button, true, format!("查看版本 {}（{}）", item.id, item.label))
     });
     resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("Mojang 官方版本清单 · {}", item.id))
+        .on_hover_text(tip)
         .clicked()
 }
 
@@ -4774,22 +4883,23 @@ fn draw_quiet_inline_link(
     let hovered = effective && resp.hovered();
     let pressed = effective && resp.is_pointer_button_down_on();
     let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
 
     let fill = if !effective {
         Color32::TRANSPARENT
-    } else if pressed {
-        p.control_pressed()
-    } else if hover_t > 0.01 {
-        lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t)
+    } else if hover_t > 0.01 || press_t > 0.01 {
+        lerp_color(
+            lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t),
+            p.control_pressed(),
+            press_t,
+        )
     } else {
         Color32::TRANSPARENT
     };
     let fg = if !effective {
         p.faint
-    } else if hovered || pressed {
-        theme::readable_on(p.surface, p.accent)
     } else {
-        p.muted
+        theme::blend(p.muted, theme::readable_on(p.surface, p.accent), hover_t.max(press_t))
     };
 
     let radius = p.compact_radius();
@@ -5125,30 +5235,45 @@ fn draw_recent_instance_row(
     let press_t = home_anim(ctx, row_id.with("press"), row_pressed, reduced_motion, ANIM_PRESS_S);
 
     let active_tint = is_selected && !unplayed_selected_hint;
-    let rest_opaque = if active_tint {
-        theme::blend(p.surface, p.accent, if p.is_dark { 0.13 } else { 0.065 })
-    } else if unplayed_selected_hint {
+    let select_t = home_anim(ctx, row_id.with("select-anim"), active_tint, reduced_motion, ANIM_SELECT_S);
+
+    let unselected_rest = if unplayed_selected_hint {
         theme::blend(p.surface, p.surface_alt, if p.is_dark { 0.45 } else { 0.52 })
     } else {
         p.surface
     };
-    let hover_opaque = theme::blend(rest_opaque, p.accent, if p.is_dark { 0.10 } else { 0.05 });
-    let press_opaque = theme::blend(rest_opaque, p.accent, if p.is_dark { 0.17 } else { 0.095 });
+    let selected_rest = theme::blend(p.surface, p.accent, if p.is_dark { 0.14 } else { 0.07 });
+    let unselected_hover = theme::blend(unselected_rest, p.accent, if p.is_dark { 0.09 } else { 0.045 });
+    let selected_hover = theme::blend(selected_rest, p.accent, if p.is_dark { 0.10 } else { 0.055 });
+    let unselected_press = theme::blend(p.control_pressed(), p.accent, if p.is_dark { 0.12 } else { 0.06 });
+    let selected_press = theme::blend(selected_rest, p.accent, if p.is_dark { 0.24 } else { 0.15 });
+
+    let rest_opaque = theme::blend(unselected_rest, selected_rest, select_t);
+    let hover_opaque = theme::blend(unselected_hover, selected_hover, select_t);
+    let press_opaque = theme::blend(unselected_press, selected_press, select_t);
     let row_opaque = theme::blend(theme::blend(rest_opaque, hover_opaque, hover_t), press_opaque, press_t);
-    let draw_fill = active_tint || unplayed_selected_hint || hover_t > 0.01 || press_t > 0.01;
-    let border_col = if active_tint {
-        let rest_b = theme::blend(p.surface, p.accent, if p.is_dark { 0.34 } else { 0.24 });
-        let hov_b = theme::blend(p.surface, p.accent, if p.is_dark { 0.52 } else { 0.40 });
-        Some(theme::blend(rest_b, hov_b, hover_t))
-    } else if hover_t > 0.02 || press_t > 0.02 {
-        let b = theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.80 } else { 0.68 });
-        Some(theme::blend(row_opaque, b, hover_t.max(press_t)))
+    let draw_fill = unplayed_selected_hint || select_t > 0.01 || hover_t > 0.01 || press_t > 0.01;
+
+    let border_col = if select_t > 0.01 || hover_t > 0.01 || press_t > 0.01 {
+        let unsel_b = theme::blend(
+            theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.80 } else { 0.68 }),
+            theme::blend(p.border_subtle, p.accent, 0.28),
+            press_t,
+        );
+        let unsel_shown = theme::blend(row_opaque, unsel_b, hover_t.max(press_t));
+        let sel_strength = if p.is_dark {
+            0.36 + 0.16 * hover_t + 0.16 * press_t
+        } else {
+            0.26 + 0.14 * hover_t + 0.16 * press_t
+        };
+        let sel_b = theme::blend(p.surface, p.accent, sel_strength);
+        Some(theme::blend(unsel_shown, sel_b, select_t))
     } else {
         None
     };
 
     let emb_side = 28.0_f32;
-    let left_pad = 10.0_f32;
+    let left_pad = 12.0_f32;
     let emb_rect = Rect::from_min_size(
         pos2(
             theme::snap_to_pixel(row_rect.left() + left_pad, ppp),
@@ -5232,19 +5357,22 @@ fn draw_recent_instance_row(
     // 右侧实例设置快捷图标：静息柔和低存在感，悬停/聚焦平滑显露，始终键盘可达
     let edit_hov = edit_resp.hovered();
     let edit_prs = edit_resp.is_pointer_button_down_on();
-    let edit_reveal = if edit_hov || edit_prs || edit_resp.has_focus() {
-        1.0
-    } else {
-        0.48 + 0.52 * hover_t
-    };
-    let edit_fill = if edit_prs {
-        p.control_pressed()
-    } else if edit_hov {
-        p.control_hover()
+    let edit_hover_t = home_anim(ctx, row_id.with("edit-hover"), edit_hov, reduced_motion, ANIM_HOVER_S);
+    let edit_press_t = home_anim(ctx, row_id.with("edit-press"), edit_prs, reduced_motion, ANIM_PRESS_S);
+    let edit_emphasis = edit_hover_t
+        .max(edit_press_t)
+        .max(if edit_resp.has_focus() { 1.0 } else { 0.0 });
+    let edit_reveal = (0.48 + 0.52 * hover_t).max(edit_emphasis);
+    let edit_fill = if edit_hover_t > 0.01 || edit_press_t > 0.01 {
+        lerp_color(
+            lerp_color(Color32::TRANSPARENT, p.control_hover(), edit_hover_t),
+            p.control_pressed(),
+            edit_press_t,
+        )
     } else {
         Color32::TRANSPARENT
     };
-    let edit_base_fg = if edit_hov || edit_prs { p.text } else { p.muted };
+    let edit_base_fg = theme::blend(p.muted, p.text, edit_emphasis);
     let edit_fg = theme::blend(row_opaque, edit_base_fg, edit_reveal);
     let btn_r = p.compact_radius();
     if edit_fill != Color32::TRANSPARENT {
@@ -5852,35 +5980,23 @@ impl StarTrailApp {
         // 1) 稳定交互区域（default / hover / pressed / selected / keyboard focus），不移动几何坐标
         let radius = CornerRadius::same(p.radius.clamp(6.0, 12.0) as u8);
         let hover = home_anim(ctx, tile_id.with("hover-tone"), tile_hovered, reduced_motion, ANIM_HOVER_S);
-        let resting_fill = if selected {
-            theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.045 })
-        } else {
-            p.surface
-        };
+        let press = home_anim(ctx, tile_id.with("press-tone"), tile_pressed, reduced_motion, ANIM_PRESS_S);
+        let select_t = home_anim(ctx, tile_id.with("select-tone"), selected, reduced_motion, ANIM_SELECT_S);
+        let selected_fill = theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.045 });
+        let resting_fill = theme::blend(p.surface, selected_fill, select_t);
         let hover_fill = theme::blend(resting_fill, p.surface_elevated, hover * 0.72);
-        let base_fill = if tile_pressed {
-            theme::blend(hover_fill, p.bg, if p.is_dark { 0.18 } else { 0.08 })
-        } else {
-            hover_fill
-        };
-        let border_col = if selected {
-            theme::blend(
-                p.border_subtle,
-                p.accent,
-                if tile_pressed {
-                    0.62
-                } else if tile_hovered {
-                    0.52
-                } else {
-                    0.42
-                },
-            )
-        } else if tile_pressed {
-            theme::blend(p.border_subtle, p.accent, 0.24)
-        } else {
-            let rest_alpha = if p.is_dark { 0.55 } else { 0.78 };
-            theme::blend(p.surface, p.border_subtle, rest_alpha + hover * (1.0 - rest_alpha))
-        };
+        let press_fill = theme::blend(hover_fill, p.bg, if p.is_dark { 0.18 } else { 0.08 });
+        let base_fill = theme::blend(hover_fill, press_fill, press);
+        let rest_alpha = if p.is_dark { 0.55 } else { 0.78 };
+        let unsel_hover_b = theme::blend(p.surface, p.border_subtle, rest_alpha + hover * (1.0 - rest_alpha));
+        let unsel_press_b = theme::blend(p.border_subtle, p.accent, 0.24);
+        let unsel_b = theme::blend(unsel_hover_b, unsel_press_b, press);
+        let sel_b = theme::blend(
+            p.border_subtle,
+            p.accent,
+            (0.42 + 0.10 * hover + 0.10 * press).min(0.62),
+        );
+        let border_col = theme::blend(unsel_b, sel_b, select_t);
         let border_stroke = Stroke::new(1.0, border_col);
 
         let painter = ui.painter();
@@ -6294,6 +6410,22 @@ mod tests {
             })
             .collect();
         assert!(recent_home_instances(&unplayed, Some("inst-0"), 3).is_empty());
+    }
+
+    #[test]
+    fn r13_curated_news_never_repeats_identical_latest_ids_or_fabricates_dates() {
+        let release=ManifestHighlight{id:"26.4.1".into(),release_type:"release".into(),release_date:Some("2026-12-17".into())};
+        let snapshot=ManifestHighlight{id:release.id.clone(),release_type:"snapshot".into(),release_date:release.release_date.clone()};
+        let older=ManifestHighlight{id:"26.4.1-rc-4".into(),release_type:"snapshot".into(),release_date:None};
+        let summary=ManifestNewsSummary{latest_release:Some(release.clone()),latest_snapshot:Some(snapshot),recent:vec![release,older.clone(),older]};
+        let view=curated_news_view(&summary,3).expect("actual news");
+        assert_eq!(view.featured.id,"26.4.1");
+        assert_eq!(view.items.len(),1);
+        assert_eq!(view.items[0].id,"26.4.1-rc-4");
+        assert_eq!(view.items[0].release_date,None);
+        assert_eq!(short_iso_date("2026-12-17T14:36:40Z").as_deref(),Some("2026-12-17"));
+        assert!(short_iso_date("星轨预览测试日期字符串").is_none());
+        assert!(short_iso_date("2026-xx-01").is_none());
     }
 
     #[test]

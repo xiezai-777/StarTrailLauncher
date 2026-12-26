@@ -129,6 +129,21 @@ fn instance_fixtures(long_names: bool) -> Vec<(&'static str, &'static str, Loade
 fn seed_offline_manifest(store: &Store) {
     let cache = store.paths().cache_dir().join("version_manifest_v2.json");
     let _ = fs::create_dir_all(cache.parent().unwrap());
+    // Optional read-only snapshot of Mojang's official manifest downloaded separately
+    // for a truthful news screenshot. Tests still default to the deterministic fixture.
+    if let Some(path) = std::env::var_os("STARTRAIL_PREVIEW_MANIFEST") {
+        let bytes = fs::read(path).expect("read authorized preview manifest");
+        assert!(bytes.len() <= 8 * 1024 * 1024, "manifest exceeds preview safety bound");
+        let data: Value = serde_json::from_slice(&bytes).expect("valid official preview manifest JSON");
+        let versions = data["versions"].as_array().expect("manifest versions array");
+        for typ in ["release", "snapshot"] {
+            let latest = data["latest"][typ].as_str().expect("valid latest id");
+            assert!(versions.iter().any(|v| v["id"].as_str()==Some(latest)), "latest version not in manifest");
+        }
+        fs::write(&cache, bytes).expect("write authorized preview cache");
+        println!("[manifest] supplied official snapshot, {} versions", versions.len());
+        return;
+    }
     let manifest = json!({
         "latest": {"release": "1.21.4", "snapshot": "24w45a"},
         "versions": (1..=4).map(|i| json!({
@@ -319,6 +334,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
                     "instances": case.instances,
                     "long_names": case.long_names,
                     "page": case.page,
+                    "manifest_source": if std::env::var_os("STARTRAIL_PREVIEW_MANIFEST").is_some() { "provided_snapshot" } else { "test_fixture" },
                     "frame": frame,
                     "pixels_per_point": output.pixels_per_point,
                     "primitive_counts": primitive_counts,
@@ -346,6 +362,11 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
 pub fn run() {
     let out = PathBuf::from(std::env::var("STARTRAIL_PREVIEW_DIR").expect("STARTRAIL_PREVIEW_DIR is required"));
     fs::create_dir_all(&out).unwrap();
+    if std::env::var_os("STARTRAIL_PREVIEW_ICON").is_some() {
+        let icon=ui::window_icon::native_window_icon();
+        fs::write(out.join("startrail-window-icon.rgba"),&icon.rgba).expect("write native window icon");
+        println!("[brand] actual native window icon {}x{}",icon.width,icon.height);
+    }
     let cases = parse_cases().unwrap();
     println!("[preview] {} cases -> {}", cases.len(), out.display());
     let mut failed = Vec::new();

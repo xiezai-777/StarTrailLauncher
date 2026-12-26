@@ -30,10 +30,16 @@ const DEFAULT_PITCH: f32 = 0.09;
 const MIN_PITCH: f32 = -0.65;
 const MAX_PITCH: f32 = 0.75;
 
-const AUTO_ROTATE_RAD_PER_SEC: f32 = 0.16;
+const AUTO_ROTATE_RAD_PER_SEC: f32 = 0.14;
 const IDLE_SWAY_RAD_PER_SEC: f32 = 0.85;
 const MAX_FRAME_DT: f32 = 0.1;
 const REPAINT_INTERVAL_MS: u64 = 33;
+
+const MAX_LOOK_YAW: f32 = 0.20;
+const MAX_LOOK_PITCH: f32 = 0.14;
+const LOOK_FOLLOW_OMEGA: f32 = 10.5;
+const LOOK_RETURN_OMEGA: f32 = 10.5;
+const LOOK_DRAG_SETTLE_OMEGA: f32 = 14.0;
 
 const DRAG_YAW_SENSITIVITY: f32 = 0.012;
 const DRAG_PITCH_SENSITIVITY: f32 = 0.009;
@@ -54,6 +60,9 @@ pub struct SkinPreview {
     pose_phase: f32,
     look_yaw: f32,
     look_pitch: f32,
+    look_yaw_vel: f32,
+    look_pitch_vel: f32,
+    auto_spin_blend: f32,
     last_time: Option<f64>,
 }
 
@@ -65,6 +74,9 @@ impl Default for SkinPreview {
             pose_phase: 0.0,
             look_yaw: 0.0,
             look_pitch: 0.0,
+            look_yaw_vel: 0.0,
+            look_pitch_vel: 0.0,
+            auto_spin_blend: 1.0,
             last_time: None,
         }
     }
@@ -158,39 +170,82 @@ impl SkinPreview {
             }
         }
 
-        // 时间步进：仅在非减少动效且未被用户拖拽时缓慢自转与呼吸微摆；
+        // 时间步进：仅在非减少动效且未被用户拖拽时缓慢自转、呼吸微摆与临界阻尼鼠标随动；
         // 即使在减少动效下也同步 last_time，避免切换动效选项时跳帧。
         let now = ctx.input(|i| i.time);
         let dt = self.step_time(now);
         if !reduced_motion && !dragging {
             if dt > 0.0 {
-                if !resp.hovered() {
-                    self.yaw = wrap_angle(self.yaw + dt * AUTO_ROTATE_RAD_PER_SEC);
+                let spin_target = if resp.hovered() { 0.0 } else { 1.0 };
+                let spin_tau = if resp.hovered() { 0.16 } else { 0.35 };
+                let spin_ease = 1.0 - (-dt / spin_tau).exp();
+                self.auto_spin_blend += (spin_target - self.auto_spin_blend) * spin_ease;
+                if self.auto_spin_blend > 0.001 {
+                    self.yaw = wrap_angle(
+                        self.yaw + dt * AUTO_ROTATE_RAD_PER_SEC * self.auto_spin_blend,
+                    );
                 }
+
                 let pointer = ctx.input(|i| i.pointer.hover_pos());
-                let (target_yaw, target_pitch) =
+                let (target_yaw, target_pitch, follow_omega) =
                     if let Some(pt) = pointer.filter(|pt| rect.contains(*pt)) {
                         (
-                            ((pt.x - rect.center().x) / rect.width() * 0.42).clamp(-0.20, 0.20),
-                            ((pt.y - rect.center().y) / rect.height() * 0.32).clamp(-0.14, 0.14),
+                            ((pt.x - rect.center().x) / rect.width() * 0.44)
+                                .clamp(-MAX_LOOK_YAW, MAX_LOOK_YAW),
+                            ((pt.y - rect.center().y) / rect.height() * 0.34)
+                                .clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH),
+                            LOOK_FOLLOW_OMEGA,
                         )
                     } else {
-                        (0.0, 0.0)
+                        (0.0, 0.0, LOOK_RETURN_OMEGA)
                     };
-                let ease = 1.0 - (-dt / 0.11).exp();
-                self.look_yaw += (target_yaw - self.look_yaw) * ease;
-                self.look_pitch += (target_pitch - self.look_pitch) * ease;
+                step_damped_spring(
+                    &mut self.look_yaw,
+                    &mut self.look_yaw_vel,
+                    target_yaw,
+                    dt,
+                    follow_omega,
+                    MAX_LOOK_YAW,
+                );
+                step_damped_spring(
+                    &mut self.look_pitch,
+                    &mut self.look_pitch_vel,
+                    target_pitch,
+                    dt,
+                    follow_omega,
+                    MAX_LOOK_PITCH,
+                );
                 self.pose_phase = (self.pose_phase + dt * IDLE_SWAY_RAD_PER_SEC).rem_euclid(TAU);
             }
-            ctx.request_repaint_after(Duration::from_millis(REPAINT_INTERVAL_MS));
+            if user_rotated {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(REPAINT_INTERVAL_MS));
+            }
         } else {
             if reduced_motion {
                 self.look_yaw = 0.0;
                 self.look_pitch = 0.0;
+                self.look_yaw_vel = 0.0;
+                self.look_pitch_vel = 0.0;
             } else if dt > 0.0 {
-                let ease = 1.0 - (-dt / 0.09).exp();
-                self.look_yaw += (0.0 - self.look_yaw) * ease;
-                self.look_pitch += (0.0 - self.look_pitch) * ease;
+                self.auto_spin_blend = 0.0;
+                step_damped_spring(
+                    &mut self.look_yaw,
+                    &mut self.look_yaw_vel,
+                    0.0,
+                    dt,
+                    LOOK_DRAG_SETTLE_OMEGA,
+                    MAX_LOOK_YAW,
+                );
+                step_damped_spring(
+                    &mut self.look_pitch,
+                    &mut self.look_pitch_vel,
+                    0.0,
+                    dt,
+                    LOOK_DRAG_SETTLE_OMEGA,
+                    MAX_LOOK_PITCH,
+                );
             }
             if user_rotated || dragging {
                 ctx.request_repaint();
@@ -207,24 +262,26 @@ impl SkinPreview {
         let seed_hash = fnv1a_64(player_seed);
         let atlas_data = get_or_create_atlas(&ctx, seed_hash, player_seed);
 
-        // 2) 计算缩放与锚点：模型居中并占据合理高度，底部为地面柔影预留克制空间。
+        // 2) 计算缩放与锚点：角色饱满居中且在任意偏航/俯仰与紧凑 800×520 下均不裁切。
         let scale = compute_scale(rect);
         if !scale.is_finite() || scale <= 0.05 {
             return;
         }
-        let center = pos2(rect.center().x, rect.center().y - rect.height() * 0.02);
+        let center = pos2(rect.center().x, rect.center().y - rect.height() * 0.010);
 
-        // 仅呈现自然柔和环境光与贴合鞋底的真实 3D 地面接触影，无同心光环或多余默认预览文字。
+        // 3) 柔和弥散环境光晕（单一平滑径向衰减冷调 Mesh，绝无同心圆环或过曝亮球）。
+        if let Some(halo) = build_environmental_halo_mesh(rect, center, scale, p) {
+            painter.add(Shape::Mesh(Arc::new(halo)));
+        }
+
+        // 4) 构造自然体态与贴合鞋底的真实 3D 地面接触影。
         let mut pose = if reduced_motion {
             PoseAngles::calm_static()
         } else {
             PoseAngles::idle_animated(self.pose_phase)
         };
-        if !reduced_motion && !dragging {
-            let front_facing = self.yaw.cos().max(0.0);
-            pose.head_yaw += self.look_yaw * front_facing;
-            pose.head_pitch += self.look_pitch * (0.25 + 0.75 * front_facing);
-            pose.head_roll += self.look_yaw * front_facing * 0.08;
+        if !reduced_motion {
+            pose.apply_pointer_follow(self.look_yaw, self.look_pitch, self.yaw);
         }
 
         let cuboids = build_humanoid_cuboids(pose);
@@ -313,13 +370,26 @@ impl SkinPreview {
         }
         if !self.look_yaw.is_finite() {
             self.look_yaw = 0.0;
+            self.look_yaw_vel = 0.0;
         } else {
-            self.look_yaw = self.look_yaw.clamp(-0.20, 0.20);
+            self.look_yaw = self.look_yaw.clamp(-MAX_LOOK_YAW, MAX_LOOK_YAW);
         }
         if !self.look_pitch.is_finite() {
             self.look_pitch = 0.0;
+            self.look_pitch_vel = 0.0;
         } else {
-            self.look_pitch = self.look_pitch.clamp(-0.14, 0.14);
+            self.look_pitch = self.look_pitch.clamp(-MAX_LOOK_PITCH, MAX_LOOK_PITCH);
+        }
+        if !self.look_yaw_vel.is_finite() {
+            self.look_yaw_vel = 0.0;
+        }
+        if !self.look_pitch_vel.is_finite() {
+            self.look_pitch_vel = 0.0;
+        }
+        if !self.auto_spin_blend.is_finite() {
+            self.auto_spin_blend = 1.0;
+        } else {
+            self.auto_spin_blend = self.auto_spin_blend.clamp(0.0, 1.0);
         }
     }
 
@@ -328,6 +398,9 @@ impl SkinPreview {
         self.pitch = DEFAULT_PITCH;
         self.look_yaw = 0.0;
         self.look_pitch = 0.0;
+        self.look_yaw_vel = 0.0;
+        self.look_pitch_vel = 0.0;
+        self.auto_spin_blend = 0.0;
     }
 
     fn apply_drag(&mut self, dx: f32, dy: f32) {
@@ -362,9 +435,48 @@ fn wrap_angle(angle: f32) -> f32 {
     if wrapped.is_finite() { wrapped } else { 0.0 }
 }
 
+fn step_damped_spring(
+    value: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    dt: f32,
+    omega: f32,
+    limit: f32,
+) {
+    if !dt.is_finite()
+        || dt <= 0.0
+        || !omega.is_finite()
+        || omega <= 0.0
+        || !limit.is_finite()
+        || limit <= 0.0
+    {
+        return;
+    }
+    let x = if value.is_finite() { *value } else { 0.0 };
+    let v = if velocity.is_finite() { *velocity } else { 0.0 };
+    let tgt = if target.is_finite() {
+        target.clamp(-limit, limit)
+    } else {
+        0.0
+    };
+    let delta = x - tgt;
+    let exp = (-omega * dt).exp();
+    let coeff = v + omega * delta;
+    let next_x = tgt + (delta + coeff * dt) * exp;
+    let next_v = (v - coeff * omega * dt) * exp;
+    let clamped = next_x.clamp(-limit, limit);
+    *value = if clamped.is_finite() { clamped } else { 0.0 };
+    *velocity = if next_v.is_finite() && (clamped - next_x).abs() < 1e-6 {
+        next_v
+    } else {
+        0.0
+    };
+}
+
 fn compute_scale(rect: Rect) -> f32 {
-    let scale_y = (rect.height() * 0.80) / MODEL_HEIGHT_UNITS;
-    let scale_x = (rect.width() * 0.82) / MODEL_WIDTH_UNITS;
+    // 较 R12 提升约 15% 投影高度（0.80 -> 0.92），同时在任意偏航/俯仰与紧凑 800×520 窗口下保留安全余量。
+    let scale_y = (rect.height() * 0.92) / MODEL_HEIGHT_UNITS;
+    let scale_x = (rect.width() * 0.86) / MODEL_WIDTH_UNITS;
     scale_y.min(scale_x).max(0.0)
 }
 
@@ -502,7 +614,7 @@ impl AtlasRect {
     }
 }
 
-/// 单个关节长方体在自身局部坐标系下的尺寸、关节点与 6 面贴图区域。
+/// 单个关节长方体在自身局部坐标系下的尺寸、关节点、局部旋转、父级躯干旋转与 6 面贴图区域。
 #[derive(Clone, Copy, Debug)]
 struct CuboidSpec {
     #[allow(dead_code)]
@@ -513,11 +625,17 @@ struct CuboidSpec {
     rot_x: f32,
     rot_y: f32,
     rot_z: f32,
+    parent_rot_x: f32,
+    parent_rot_y: f32,
+    parent_rot_z: f32,
     faces: [AtlasRect; 6],
 }
 
 #[derive(Clone, Copy, Debug)]
 struct PoseAngles {
+    torso_yaw: f32,
+    torso_pitch: f32,
+    torso_roll: f32,
     head_yaw: f32,
     head_pitch: f32,
     head_roll: f32,
@@ -530,46 +648,102 @@ struct PoseAngles {
 impl PoseAngles {
     const fn calm_static() -> Self {
         Self {
-            head_yaw: -0.075,
-            head_pitch: 0.014,
-            head_roll: 0.015,
-            right_arm_pitch: 0.030,
-            left_arm_pitch: -0.040,
-            arm_flare: 0.046,
-            leg_stance: 0.016,
+            // 含蓄舒展的三七分探险家重心姿态：躯干微转轻倾，头部微回望保持自然目光交流。
+            torso_yaw: 0.032,
+            torso_pitch: -0.018,
+            torso_roll: 0.016,
+            head_yaw: -0.105,
+            head_pitch: 0.028,
+            head_roll: -0.008,
+            right_arm_pitch: 0.042,
+            left_arm_pitch: -0.048,
+            arm_flare: 0.048,
+            leg_stance: 0.018,
         }
     }
 
     fn idle_animated(phase: f32) -> Self {
-        let breath = phase.sin();
-        let drift = (phase * 0.5).sin();
+        let base = Self::calm_static();
         let inhale = 0.5 - 0.5 * phase.cos();
+        let sway = (phase * 0.5).sin();
+        let sway_lag = (phase * 0.5 - 0.65).sin();
+        let arm_lag_r = (phase - 0.45).sin();
+        let arm_lag_l = (phase - 0.15).sin();
         Self {
-            head_yaw: -0.075 + 0.032 * drift,
-            head_pitch: 0.014 + 0.014 * phase.cos(),
-            head_roll: 0.015 + 0.008 * (phase * 0.5 + 0.7).sin(),
-            right_arm_pitch: 0.030 + 0.016 * breath,
-            left_arm_pitch: -0.040 - 0.014 * (phase + 0.35).sin(),
-            arm_flare: 0.046 + 0.010 * inhale,
+            torso_yaw: base.torso_yaw + 0.024 * sway,
+            torso_pitch: base.torso_pitch - 0.016 * inhale,
+            torso_roll: base.torso_roll + 0.014 * sway_lag,
+            head_yaw: base.head_yaw + 0.036 * (phase * 0.5 + 0.35).sin(),
+            head_pitch: base.head_pitch + 0.015 * (phase - 0.30).cos(),
+            head_roll: base.head_roll - 0.008 * sway_lag + 0.009 * (phase * 0.5 + 0.80).sin(),
+            right_arm_pitch: base.right_arm_pitch + 0.022 * arm_lag_r + 0.014 * sway,
+            left_arm_pitch: base.left_arm_pitch - 0.020 * arm_lag_l - 0.014 * sway,
+            arm_flare: base.arm_flare + 0.012 * inhale,
             // 站立呼吸时双足始终稳稳踏地，不做悬空摆腿。
-            leg_stance: 0.016,
+            leg_stance: base.leg_stance,
         }
+    }
+
+    fn apply_pointer_follow(&mut self, look_yaw: f32, look_pitch: f32, view_yaw: f32) {
+        let front_facing = smoothstep(0.0, 0.85, view_yaw.cos());
+        let pitch_weight = 0.25 + 0.75 * front_facing;
+
+        // 柔和协同上身转向/倾身与头部视线跟随，并由双臂微幅反向平衡。
+        self.torso_yaw += look_yaw * front_facing * 0.32;
+        self.torso_pitch += look_pitch * (0.20 + 0.80 * front_facing) * 0.22;
+        self.torso_roll -= look_yaw * front_facing * 0.14;
+
+        self.head_yaw += look_yaw * front_facing * 0.78;
+        self.head_pitch += look_pitch * pitch_weight * 0.85;
+        self.head_roll -= look_yaw * front_facing * 0.07;
+
+        self.right_arm_pitch += look_yaw * front_facing * 0.12;
+        self.left_arm_pitch -= look_yaw * front_facing * 0.12;
     }
 }
 
 /// 按严格 Minecraft 人型比例构造 6 个关节长方体。
 /// 顺序：`[Head, Torso, RightArm, LeftArm, RightLeg, LeftLeg]`。
 fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
+    // 躯干以腰际为支点自然侧转与微倾，头部与双肩作为刚体子级紧密随动，杜绝颈肩脱节。
+    let torso = CuboidSpec {
+        part: BodyPart::Torso,
+        pivot: Vec3::new(0.0, -4.02, 0.0),
+        min_local: Vec3::new(-4.0, 0.0, -2.0),
+        max_local: Vec3::new(4.0, 12.0, 2.0),
+        rot_x: pose.torso_pitch,
+        rot_y: pose.torso_yaw,
+        rot_z: pose.torso_roll,
+        parent_rot_x: 0.0,
+        parent_rot_y: 0.0,
+        parent_rot_z: 0.0,
+        faces: [
+            AtlasRect::new(20, 20, 8, 12), // Front
+            AtlasRect::new(32, 20, 8, 12), // Back
+            AtlasRect::new(16, 20, 4, 12), // Right
+            AtlasRect::new(28, 20, 4, 12), // Left
+            AtlasRect::new(20, 16, 8, 4),  // Top
+            AtlasRect::new(28, 16, 8, 4),  // Bottom
+        ],
+    };
+
+    let neck_pivot = torso.local_to_world(Vec3::new(0.0, 12.04, 0.0));
+    let right_shoulder_pivot = torso.local_to_world(Vec3::new(-4.06, 11.6, 0.0));
+    let left_shoulder_pivot = torso.local_to_world(Vec3::new(4.06, 11.6, 0.0));
+
     [
-        // 头：8 × 8 × 8（颈部关节点 y = +8.04，紧凑自然衔接躯干顶部）
+        // 头：8 × 8 × 8（颈部关节点随躯干顶部自然联动）
         CuboidSpec {
             part: BodyPart::Head,
-            pivot: Vec3::new(0.0, 8.04, 0.0),
+            pivot: neck_pivot,
             min_local: Vec3::new(-4.0, 0.0, -4.0),
             max_local: Vec3::new(4.0, 8.0, 4.0),
             rot_x: pose.head_pitch,
             rot_y: pose.head_yaw,
             rot_z: pose.head_roll,
+            parent_rot_x: pose.torso_pitch,
+            parent_rot_y: pose.torso_yaw,
+            parent_rot_z: pose.torso_roll,
             faces: [
                 AtlasRect::new(8, 8, 8, 8),   // Front (+Z)
                 AtlasRect::new(24, 8, 8, 8),  // Back (-Z)
@@ -580,32 +754,19 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
             ],
         },
         // 躯干：8 × 12 × 4
-        CuboidSpec {
-            part: BodyPart::Torso,
-            pivot: Vec3::new(0.0, 2.0, 0.0),
-            min_local: Vec3::new(-4.0, -6.0, -2.0),
-            max_local: Vec3::new(4.0, 6.0, 2.0),
-            rot_x: 0.0,
-            rot_y: 0.0,
-            rot_z: 0.0,
-            faces: [
-                AtlasRect::new(20, 20, 8, 12), // Front
-                AtlasRect::new(32, 20, 8, 12), // Back
-                AtlasRect::new(16, 20, 4, 12), // Right
-                AtlasRect::new(28, 20, 4, 12), // Left
-                AtlasRect::new(20, 16, 8, 4),  // Top
-                AtlasRect::new(28, 16, 8, 4),  // Bottom
-            ],
-        },
+        torso,
         // 右臂（角色右侧 / 观察者左侧，自然放松垂落）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::RightArm,
-            pivot: Vec3::new(-4.06, 7.6, 0.0),
+            pivot: right_shoulder_pivot,
             min_local: Vec3::new(-4.0, -11.6, -2.0),
             max_local: Vec3::new(0.0, 0.4, 2.0),
             rot_x: pose.right_arm_pitch,
             rot_y: 0.0,
-            rot_z: -pose.arm_flare * 0.90,
+            rot_z: -pose.arm_flare * 0.92,
+            parent_rot_x: pose.torso_pitch,
+            parent_rot_y: pose.torso_yaw,
+            parent_rot_z: pose.torso_roll,
             faces: [
                 AtlasRect::new(44, 20, 4, 12), // Front
                 AtlasRect::new(52, 20, 4, 12), // Back
@@ -618,12 +779,15 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
         // 左臂（角色左侧 / 观察者右侧，采用标准 64×64 独立区域）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::LeftArm,
-            pivot: Vec3::new(4.06, 7.6, 0.0),
+            pivot: left_shoulder_pivot,
             min_local: Vec3::new(0.0, -11.6, -2.0),
             max_local: Vec3::new(4.0, 0.4, 2.0),
             rot_x: pose.left_arm_pitch,
             rot_y: 0.0,
-            rot_z: pose.arm_flare * 1.05,
+            rot_z: pose.arm_flare * 1.06,
+            parent_rot_x: pose.torso_pitch,
+            parent_rot_y: pose.torso_yaw,
+            parent_rot_z: pose.torso_roll,
             faces: [
                 AtlasRect::new(36, 52, 4, 12), // Front
                 AtlasRect::new(44, 52, 4, 12), // Back
@@ -640,8 +804,11 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
             min_local: Vec3::new(-2.0, -12.0, -2.0),
             max_local: Vec3::new(2.0, 0.0, 2.0),
             rot_x: -pose.leg_stance,
-            rot_y: -0.022,
-            rot_z: -0.010,
+            rot_y: -0.026,
+            rot_z: -0.011,
+            parent_rot_x: 0.0,
+            parent_rot_y: 0.0,
+            parent_rot_z: 0.0,
             faces: [
                 AtlasRect::new(4, 20, 4, 12),  // Front
                 AtlasRect::new(12, 20, 4, 12), // Back
@@ -658,8 +825,11 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
             min_local: Vec3::new(-2.0, -12.0, -2.0),
             max_local: Vec3::new(2.0, 0.0, 2.0),
             rot_x: pose.leg_stance,
-            rot_y: 0.038,
-            rot_z: 0.010,
+            rot_y: 0.044,
+            rot_z: 0.011,
+            parent_rot_x: 0.0,
+            parent_rot_y: 0.0,
+            parent_rot_z: 0.0,
             faces: [
                 AtlasRect::new(20, 52, 4, 12), // Front
                 AtlasRect::new(28, 52, 4, 12), // Back
@@ -674,10 +844,16 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
 
 impl CuboidSpec {
     fn local_to_world(&self, local: Vec3) -> Vec3 {
-        let rotated = local
+        let mut rotated = local
             .rotate_x(self.rot_x)
             .rotate_z(self.rot_z)
             .rotate_y(self.rot_y);
+        if self.parent_rot_x != 0.0 || self.parent_rot_y != 0.0 || self.parent_rot_z != 0.0 {
+            rotated = rotated
+                .rotate_x(self.parent_rot_x)
+                .rotate_z(self.parent_rot_z)
+                .rotate_y(self.parent_rot_y);
+        }
         self.pivot.add(rotated)
     }
 
@@ -986,7 +1162,7 @@ fn build_skin_mesh(
 }
 
 // ============================================================================
-// 真实 3D 地面环境影与贴合鞋底的透视接触影（无同心光环、无漂浮椭圆）
+// 柔和弥散环境冷调光晕 + 真实 3D 地面环境影与贴合鞋底的透视接触影
 // ============================================================================
 
 fn premul_rgba(rgb: Color32, alpha: f32) -> Color32 {
@@ -997,6 +1173,114 @@ fn premul_rgba(rgb: Color32, alpha: f32) -> Color32 {
         (rgb.b() as f32 * a).round() as u8,
         (255.0 * a).round() as u8,
     )
+}
+
+fn environmental_halo_tint(p: &Palette) -> (Color32, f32) {
+    if p.is_dark {
+        // 克制冷调环境天光，柔和呼应当前主题色板，绝不产生刺眼霓虹或漂浮亮球。
+        let cool_base = Color32::from_rgb(0x8a, 0xb6, 0xea);
+        let theme_hint = theme::blend(p.celestial, p.accent, 0.42);
+        let rgb = theme::blend(cool_base, theme_hint, 0.30);
+        (rgb, 0.125)
+    } else {
+        // 浅色面板上的轻柔冷雾环境漫射，自然烘托角色剪影而不发灰发脏。
+        let cool_base = Color32::from_rgb(0x6e, 0xa2, 0xdc);
+        let theme_hint = theme::blend(p.nebula, p.accent, 0.25);
+        let rgb = theme::blend(cool_base, theme_hint, 0.22);
+        (rgb, 0.115)
+    }
+}
+
+/// 构建单一平滑径向衰减的柔和环境漫射光晕（纯原生 `egui::Mesh`，无同心圆或硬边环带）。
+fn build_environmental_halo_mesh(
+    bounds: Rect,
+    center: Pos2,
+    scale: f32,
+    p: &Palette,
+) -> Option<Mesh> {
+    if !bounds.is_positive()
+        || !center.x.is_finite()
+        || !center.y.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.05
+    {
+        return None;
+    }
+
+    let (halo_rgb, peak_alpha) = environmental_halo_tint(p);
+    if peak_alpha <= 0.002 {
+        return None;
+    }
+
+    // 光晕中心位于角色上胸/躯干背后，与脚底真实 3D 接触影自然衔接，不产生漂浮感。
+    let halo_center = pos2(
+        center.x.clamp(bounds.left(), bounds.right()),
+        (center.y - scale * 0.65).clamp(bounds.top(), bounds.bottom()),
+    );
+    let max_rx = ((halo_center.x - bounds.left())
+        .min(bounds.right() - halo_center.x)
+        - 1.5)
+        .max(0.0);
+    let max_ry = ((halo_center.y - bounds.top())
+        .min(bounds.bottom() - halo_center.y)
+        - 1.5)
+        .max(0.0);
+    let rx = (scale * 13.8).min(max_rx);
+    let ry = (scale * 17.4).min(max_ry);
+    if !rx.is_finite() || !ry.is_finite() || rx < 2.0 || ry < 2.0 {
+        return None;
+    }
+
+    // 单一 C² 光滑径向衰减曲线 (1 - t²)^2.4，中心与外缘导数均为 0，杜绝马赫带与同心环。
+    const RADIAL_STOPS: [f32; 8] = [0.14, 0.28, 0.42, 0.56, 0.70, 0.82, 0.91, 1.0];
+    const SEGMENTS: usize = 28;
+
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(1 + RADIAL_STOPS.len() * SEGMENTS);
+    mesh.indices
+        .reserve((SEGMENTS + (RADIAL_STOPS.len() - 1) * SEGMENTS * 2) * 3);
+    mesh.colored_vertex(halo_center, premul_rgba(halo_rgb, peak_alpha));
+
+    for &t in &RADIAL_STOPS {
+        let falloff = if t >= 1.0 {
+            0.0
+        } else {
+            (1.0 - t * t).max(0.0).powf(2.4)
+        };
+        let ring_color = if falloff <= 0.0 {
+            Color32::TRANSPARENT
+        } else {
+            premul_rgba(halo_rgb, peak_alpha * falloff)
+        };
+        let r_x = rx * t;
+        let r_y = ry * t;
+        for i in 0..SEGMENTS {
+            let ang = TAU * (i as f32 / SEGMENTS as f32);
+            let (sa, ca) = ang.sin_cos();
+            let pt = pos2(
+                (halo_center.x + ca * r_x).clamp(bounds.left(), bounds.right()),
+                (halo_center.y + sa * r_y).clamp(bounds.top(), bounds.bottom()),
+            );
+            mesh.colored_vertex(pt, ring_color);
+        }
+    }
+
+    let seg_u32 = SEGMENTS as u32;
+    for i in 0..seg_u32 {
+        let next = (i + 1) % seg_u32;
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    for r in 1..RADIAL_STOPS.len() {
+        let prev_base = 1 + ((r - 1) as u32) * seg_u32;
+        let curr_base = 1 + (r as u32) * seg_u32;
+        for i in 0..seg_u32 {
+            let next = (i + 1) % seg_u32;
+            mesh.add_triangle(prev_base + i, curr_base + i, curr_base + next);
+            mesh.add_triangle(prev_base + i, curr_base + next, prev_base + next);
+        }
+    }
+
+    (!mesh.indices.is_empty()).then_some(mesh)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
