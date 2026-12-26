@@ -2061,8 +2061,9 @@ pub fn toast_area(ctx: &egui::Context, p: &Palette, toasts: &[(BannerLevel, Stri
         return;
     }
     egui::Area::new(Id::new("startrail-toasts"))
-        // R9 launch dock occupies the bottom; notifications stay below the title bar.
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-theme::SPACE_LG, 72.0))
+        // R10 fixed launch CTA is left; keep informational banners away from top-right customization.
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-theme::SPACE_LG, -theme::SPACE_LG))
+        .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_max_width(380.0);

@@ -405,6 +405,9 @@ impl Store {
         if let Some(v) = patch.appearance {
             next.appearance = v;
         }
+        if let Some(v) = patch.home_sections {
+            next.home_sections = v;
+        }
         next.appearance = next.appearance.sanitized();
         write_json_atomic(&self.paths.config_path(), &next)?;
         *guard = next.clone();
@@ -1421,6 +1424,22 @@ mod tests {
         std::fs::write(&path, &tampered).unwrap();
         assert!(store.set_auth(StoredAuth::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), tampered);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn classic_home_defaults_and_sections_persist() {
+        let root = temp_root("classic-home");
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.settings().theme, crate::model::ThemeMode::Light);
+        assert_eq!(store.settings().appearance.background, crate::model::BackgroundKind::None);
+        assert_eq!(store.settings().home_sections, crate::model::HomeSections::default());
+        let sections = crate::model::HomeSections { shortcuts: false, recent_instances: true, tasks: false };
+        store.update_settings(SettingsPatch { home_sections: Some(sections), theme: Some(crate::model::ThemeMode::Dark), ..Default::default() }).unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.settings().home_sections, sections);
+        assert_eq!(store.settings().theme, crate::model::ThemeMode::Dark);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

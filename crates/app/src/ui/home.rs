@@ -1,14 +1,13 @@
 //! 启动主页与独立实例库：
-//! - `paint_home_scene`：全窗原生体素山谷壁纸（懒缓存 `TextureHandle`、Cover 裁剪、用户自选图、
-//!   亮度/不透明度/无背景、视差与柔和漂浮粒子、减少动效完全静止与有界重绘）
-//! - `draw_home`：全高纯净视野 + 底部悬浮半透明圆角启动坞（账号入口、实例下拉选择器、
-//!   快捷操作、主启动 CTA、空态可达入口、窄窗 800×520 自动双行重排与紧凑任务状态条）
+//! - `draw_home`：R10 原生桌面双栏主页（左侧固定 256–292px 启动面板：账号入口、实例选择器、
+//!   核心版本/加载器规格、快捷操作与底部固定主启动 CTA；右侧独立滚动自定义主页：紧凑页眉、
+//!   本地模块自定义菜单、快捷入口、最近实例摘要、真实任务动态与可选局部背景）
 //! - `draw_instances`：独立 `Page::Instances` 实例管理页（完整磁贴网格、实时筛选、
 //!   新建/编辑/打开目录/克隆/删除/右键与溢出上下文菜单及完整任务面板）
 
 use super::account_center;
 use super::background;
-use super::helpers::{format_bytes, loader_label};
+use super::helpers::{format_bytes, format_time_ms, loader_label, task_kind_label, task_status_label};
 use super::icons::{self, Icon};
 use super::theme::{self, Palette};
 use super::theme::typography::TextToken;
@@ -16,28 +15,28 @@ use super::widgets::{self, BannerLevel, MenuAction};
 use super::worker::{Payload, RequestKind};
 use super::StarTrailApp;
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Mesh, Painter,
-    Pos2, Rect, Role, Sense, Shadow, Shape, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
-    WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin, Painter,
+    Pos2, Rect, Role, Sense, Shadow, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo,
+    pos2, vec2,
 };
 use startrail_core::constants::PLACEHOLDER_MS_CLIENT_ID;
 use startrail_core::model::{
-    AccountMode, BackgroundKind, InstalledVersion, Instance, InstanceDirSummary, LayoutDensity,
-    LoaderType, MotionPreference, TaskInfo, TaskStatus,
+    AccountMode, BackgroundKind, HomeSections, InstalledVersion, Instance, InstanceDirSummary,
+    LayoutDensity, LoaderType, MotionPreference, SettingsPatch, TaskInfo, TaskStatus,
 };
 use startrail_core::tasks::now_millis;
-use std::sync::Arc;
-use std::time::Duration;
 
 /// 网格常量：由净宽推导等宽列，最后一行不放宽补齐（800 宽 2 列、1160 宽 3 列、1600 宽 4 列）。
 pub const GRID_GAP: f32 = 12.0;
 pub const GRID_MIN_CARD: f32 = 256.0;
 pub const GRID_MAX_COLS: usize = 4;
 
-const DOCK_INSTANCE_POPUP_KEY: &str = "startrail-home-dock-instance-open";
-const DOCK_HOVER_ANIM_S: f32 = 0.18;
-const DOCK_CTA_ANIM_S: f32 = 0.20;
-const DOCK_PRESS_ANIM_S: f32 = 0.15;
+const HOME_INSTANCE_POPUP_KEY: &str = "startrail-home-panel-instance-open";
+const MAX_HOME_RIGHT_CONTENT_W: f32 = 880.0;
+const ANIM_HOVER_S: f32 = 0.18;
+const ANIM_PRESS_S: f32 = 0.15;
+const ANIM_CTA_S: f32 = 0.20;
+const ANIM_TOGGLE_S: f32 = 0.20;
 
 /// 纯函数布局求解：输入为已扣除 frame padding 的净宽，输出 (列数, 每列等宽)。
 /// 列宽严格由净宽均分，永不因最小宽度钳制而超出净宽。
@@ -114,97 +113,119 @@ pub fn hero_content_width(available: f32) -> f32 {
     }
 }
 
-/// 启动坞响应式几何求解：宽窗单行优雅展开，窄窗（含 800×520）自动双行重排，永不裁剪或越界。
+/// R10 首页双栏布局求解：左侧固定 256–292px 启动面板 + 1px 细分割线 + 右侧自适应自定义主页。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DockLayout {
-    pub two_rows: bool,
-    pub dock_width: f32,
-    pub pad_x: f32,
-    pub pad_y: f32,
-    pub row_gap: f32,
-    pub item_gap: f32,
-    pub divider_w: f32,
-    pub account_w: f32,
-    pub selector_w: f32,
-    pub actions_w: f32,
-    pub cta_w: f32,
-    pub row_h: f32,
-    pub inner_w: f32,
+pub struct HomeSplitLayout {
+    pub left_width: f32,
+    pub divider_width: f32,
+    pub right_width: f32,
+    pub left_pad_x: f32,
+    pub left_pad_y: f32,
+    pub right_pad_x: f32,
+    pub right_pad_y: f32,
+    pub compact_height: bool,
 }
 
-impl DockLayout {
-    pub fn total_height(self) -> f32 {
-        if self.two_rows {
-            self.pad_y * 2.0 + self.row_h * 2.0 + self.row_gap
-        } else {
-            self.pad_y * 2.0 + self.row_h
-        }
-    }
-}
-
-pub fn dock_layout_metrics(avail_width: f32) -> DockLayout {
-    let avail = if avail_width.is_finite() { avail_width.max(240.0) } else { 800.0 };
-    let side_margin = if avail >= 1040.0 {
-        24.0
-    } else if avail >= 740.0 {
-        12.0
+pub fn home_split_layout(avail_width: f32, avail_height: f32) -> HomeSplitLayout {
+    let w = if avail_width.is_finite() { avail_width.max(320.0) } else { 1160.0 };
+    let h = if avail_height.is_finite() { avail_height.max(240.0) } else { 712.0 };
+    let divider_width = 1.0_f32;
+    let left_width = if w >= 1240.0 {
+        292.0
+    } else if w >= 960.0 {
+        276.0
+    } else if w >= 720.0 {
+        256.0
     } else {
-        4.0
+        (w * 0.36).clamp(216.0, 256.0).round()
     };
-    let dock_width = (avail - side_margin * 2.0).clamp(240.0, 1240.0).min(avail);
-    let pad_x = if dock_width >= 760.0 { 16.0 } else { 12.0 };
-    let pad_y = if dock_width >= 760.0 { 14.0 } else { 10.0 };
-    let inner_w = (dock_width - pad_x * 2.0).max(200.0);
-    let actions_w = 116.0_f32; // 3 × 36px 快捷按钮 + 2 × 4px 间距
-    let divider_w = 17.0_f32; // 8px + 1px + 8px
-    let two_rows = inner_w < 760.0;
-
-    if !two_rows {
-        let item_gap = 12.0_f32;
-        let row_h = 52.0_f32;
-        let cta_w = (inner_w * 0.23).clamp(216.0, 252.0).round();
-        let account_w = (inner_w * 0.19).clamp(164.0, 208.0).round();
-        let selector_w = (inner_w - account_w - divider_w - item_gap - actions_w - divider_w - cta_w)
-            .max(160.0);
-        DockLayout {
-            two_rows: false,
-            dock_width,
-            pad_x,
-            pad_y,
-            row_gap: 0.0,
-            item_gap,
-            divider_w,
-            account_w,
-            selector_w,
-            actions_w,
-            cta_w,
-            row_h,
-            inner_w,
-        }
+    let right_width = (w - left_width - divider_width).max(120.0);
+    let compact_height = h < 540.0;
+    let left_pad_x = if left_width >= 272.0 { 16.0 } else { 12.0 };
+    let left_pad_y = if compact_height { 12.0 } else { 16.0 };
+    let right_pad_x = if right_width >= 760.0 {
+        28.0
+    } else if right_width >= 580.0 {
+        24.0
     } else {
-        let item_gap = 10.0_f32;
-        let row_gap = 10.0_f32;
-        let row_h = 48.0_f32;
-        let selector_w = (inner_w - actions_w - item_gap).max(100.0);
-        let max_cta = ((inner_w - item_gap) * 0.56).max(140.0);
-        let cta_w = (inner_w * 0.42).clamp(184.0, 236.0).min(max_cta).round();
-        let account_w = (inner_w - cta_w - item_gap).max(100.0);
-        DockLayout {
-            two_rows: true,
-            dock_width,
-            pad_x,
-            pad_y,
-            row_gap,
-            item_gap,
-            divider_w,
-            account_w,
-            selector_w,
-            actions_w,
-            cta_w,
-            row_h,
-            inner_w,
+        16.0
+    };
+    let right_pad_y = if compact_height { 16.0 } else { 24.0 };
+    HomeSplitLayout {
+        left_width,
+        divider_width,
+        right_width,
+        left_pad_x,
+        left_pad_y,
+        right_pad_x,
+        right_pad_y,
+        compact_height,
+    }
+}
+
+/// 选取右侧主页「最近实例」展示项：当前选中实例置顶，其余按最近游玩/更新时间降序，最多 `limit` 条。
+pub fn recent_home_instances(
+    instances: &[Instance],
+    selected_id: Option<&str>,
+    limit: usize,
+) -> Vec<Instance> {
+    if instances.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(limit.min(instances.len()));
+    if let Some(sel) = selected_id {
+        if let Some(found) = instances.iter().find(|i| i.id == sel) {
+            out.push(found.clone());
         }
     }
+    let mut rest: Vec<&Instance> = instances
+        .iter()
+        .filter(|i| out.first().map_or(true, |cur| cur.id != i.id))
+        .collect();
+    rest.sort_by(|a, b| {
+        let ka = (a.last_played.unwrap_or(0), a.updated_at, a.created_at);
+        let kb = (b.last_played.unwrap_or(0), b.updated_at, b.created_at);
+        kb.cmp(&ka).then_with(|| a.name.cmp(&b.name))
+    });
+    for item in rest {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(item.clone());
+    }
+    out
+}
+
+/// 选取右侧主页「任务动态」展示项：运行中/排队中优先，其次最近失败或已完成任务，最多 `limit` 条。
+fn headline_tasks(tasks: &[TaskInfo], limit: usize) -> Vec<TaskInfo> {
+    if tasks.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut indexed: Vec<(usize, &TaskInfo)> = tasks.iter().enumerate().collect();
+    indexed.sort_by(|(ia, a), (ib, b)| {
+        let rank = |s: TaskStatus| -> u8 {
+            match s {
+                TaskStatus::Running => 0,
+                TaskStatus::Queued => 1,
+                TaskStatus::Error => 2,
+                TaskStatus::Done => 3,
+                TaskStatus::Cancelled => 4,
+            }
+        };
+        rank(a.status)
+            .cmp(&rank(b.status))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| ib.cmp(ia))
+    });
+    indexed.into_iter().take(limit).map(|(_, t)| t.clone()).collect()
+}
+
+fn short_date_ms(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let formatted = format_time_ms(ms);
+    formatted.split(' ').next().map(str::to_owned)
 }
 
 fn valid_version_component(raw: &str) -> bool {
@@ -370,31 +391,32 @@ impl HeroAction {
         }
     }
 
-    /// 坞内主按钮副标题（精炼直白，完整说明由悬停提示补足）。
-    fn dock_subtitle(
+    /// 左侧启动面板主按钮副标题（简洁克制，避免与账号卡、规格区重复）。
+    fn panel_subtitle(
         self,
+        inst: &Instance,
         mode: AccountMode,
         account_ready: bool,
         client_id_configured: bool,
         offline_name: Option<&str>,
     ) -> String {
         match self {
-            Self::Stop => "运行中 · 点击停止".into(),
+            Self::Stop => "运行中 · 点击停止进程".into(),
             Self::Install if !account_ready && mode == AccountMode::Offline => {
-                "下载游戏与加载器 · 随后选离线".into()
+                "下载所需文件 · 随后选离线".into()
             }
             Self::Install if !account_ready && !client_id_configured => {
                 "下载所需文件 · 随后配置登录".into()
             }
             Self::Install if !account_ready => "下载所需文件 · 随后登录".into(),
-            Self::Install => "下载缺失的版本与加载器".into(),
+            Self::Install => format!("MC {} · {}", inst.version_id, loader_label(inst.loader)),
             Self::ConfigClientId => "需先配置 Client ID".into(),
-            Self::SelectOffline => "点击选择本地离线档案".into(),
+            Self::SelectOffline => "前往账号中心选择档案".into(),
             Self::Login => "微软正版登录后启动".into(),
             Self::Launch if mode == AccountMode::Offline => {
                 format!("离线 · {}", offline_name.unwrap_or("未选择"))
             }
-            Self::Launch => "微软正版 · 准备就绪".into(),
+            Self::Launch => format!("MC {} · {}", inst.version_id, loader_label(inst.loader)),
         }
     }
 
@@ -444,14 +466,16 @@ pub struct HomeUi {
     pub dir_summary: Option<InstanceDirSummary>,
     pub dir_summary_for: Option<String>,
     pub instance_filter: String,
+    pub customize_open: bool,
+    pub sections_draft: Option<HomeSections>,
+    pub sections_pending: Option<HomeSections>,
+    pub sections_pending_seq: Option<u64>,
     builtin_wallpaper: Option<TextureHandle>,
     builtin_wallpaper_failed: bool,
-    parallax_offset: Vec2,
-    scene_last_time: Option<f64>,
 }
 
 impl HomeUi {
-    /// 懒加载并缓存内置原创山谷壁纸纹理；仅解码本地内嵌字节，绝无网络或重复解码。
+    /// 懒加载并缓存内置原创山谷壁纸纹理；仅在用户显式启用内置景观背景时解码本地内嵌字节。
     fn ensure_builtin_wallpaper(&mut self, ctx: &egui::Context) -> Option<&TextureHandle> {
         if self.builtin_wallpaper.is_none() && !self.builtin_wallpaper_failed {
             match background::load_builtin_wallpaper_texture(ctx) {
@@ -465,32 +489,6 @@ impl HomeUi {
         }
         self.builtin_wallpaper.as_ref()
     }
-}
-
-/// 确定性轻量 PRNG，用于首页微粒漂浮参数（无外部依赖）。
-struct SceneRng(u64);
-
-impl SceneRng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
-    }
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
-    }
-}
-
-fn with_alpha_u8(c: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
 fn premul_scale(c: Color32, factor: f32) -> Color32 {
@@ -512,7 +510,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
 }
 
-fn dock_anim(
+fn home_anim(
     ctx: &egui::Context,
     id: Id,
     active: bool,
@@ -526,228 +524,95 @@ fn dock_anim(
     }
 }
 
-/// 底部悬浮启动坞的半透明高对比度样式令牌（自动适配深浅主题与四套预设）。
-struct DockStyle {
-    shell_fill: Color32,
-    shell_border: Color32,
-    top_highlight: Color32,
-    shadow: Shadow,
-    dock_radius: CornerRadius,
-    item_radius: CornerRadius,
-    item_bg: Color32,
-    item_hover: Color32,
-    item_pressed: Color32,
-    item_border: Color32,
-    divider: Color32,
-    opaque_ref: Color32,
-}
-
-impl DockStyle {
-    fn from_palette(p: &Palette) -> Self {
-        let dock_radius = if p.radius <= 0.5 {
-            CornerRadius::same(0)
-        } else {
-            CornerRadius::same((p.radius + 6.0).clamp(12.0, 20.0).round() as u8)
-        };
-        let item_radius = if p.radius <= 0.5 {
-            CornerRadius::same(0)
-        } else {
-            CornerRadius::same((p.radius + 1.0).clamp(6.0, 14.0).round() as u8)
-        };
-        if p.is_dark {
-            let opaque_ref = theme::blend(p.bg, p.surface, 0.72);
-            Self {
-                shell_fill: with_alpha_u8(opaque_ref, 220),
-                shell_border: with_alpha_u8(theme::blend(p.border, Color32::WHITE, 0.22), 148),
-                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                shadow: Shadow {
-                    offset: [0, 8],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_black_alpha(112),
-                },
-                dock_radius,
-                item_radius,
-                item_bg: with_alpha_u8(p.surface_alt, 165),
-                item_hover: with_alpha_u8(p.surface_elevated, 224),
-                item_pressed: with_alpha_u8(theme::blend(p.surface_alt, p.bg, 0.35), 236),
-                item_border: with_alpha_u8(p.border, 128),
-                divider: with_alpha_u8(p.border, 112),
-                opaque_ref,
-            }
-        } else {
-            let opaque_ref = p.surface;
-            Self {
-                shell_fill: with_alpha_u8(p.surface, 232),
-                shell_border: with_alpha_u8(p.border, 188),
-                top_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 212),
-                shadow: Shadow {
-                    offset: [0, 8],
-                    blur: 20,
-                    spread: 0,
-                    color: Color32::from_black_alpha(48),
-                },
-                dock_radius,
-                item_radius,
-                item_bg: with_alpha_u8(p.surface_alt, 198),
-                item_hover: with_alpha_u8(p.surface_elevated, 240),
-                item_pressed: with_alpha_u8(theme::blend(p.surface_alt, p.border, 0.35), 245),
-                item_border: with_alpha_u8(p.border_subtle, 220),
-                divider: with_alpha_u8(p.border, 136),
-                opaque_ref,
-            }
-        }
-    }
-}
-
-/// 在壁纸上下缘绘制克制柔光渐变遮罩：保障顶栏与底坞可读性，中央山谷、木屋与星轨完全通透。
-fn paint_scene_edge_scrims(painter: &Painter, rect: Rect, p: &Palette, opacity: f32) {
-    let h = rect.height();
-    if h < 8.0 || opacity <= 0.001 {
-        return;
-    }
-    let veil = if p.is_dark {
-        theme::blend(p.bg, Color32::from_rgb(0x09, 0x12, 0x22), 0.55)
+fn panel_inset_fill(p: &Palette) -> Color32 {
+    if p.is_dark {
+        theme::blend(p.surface, p.surface_alt, 0.88)
     } else {
-        theme::blend(p.bg, Color32::from_rgb(0x10, 0x1d, 0x33), 0.25)
-    };
-    let top_alpha = if p.is_dark { 0.24 } else { 0.08 } * opacity;
-    let bot_alpha = if p.is_dark { 0.48 } else { 0.24 } * opacity;
-
-    let stops: [(f32, f32); 4] = [
-        (0.0, top_alpha),
-        (0.16, 0.0),
-        (0.68, 0.0),
-        (1.0, bot_alpha),
-    ];
-    let mut mesh = Mesh::default();
-    for &(ty, a) in &stops {
-        let y = rect.top() + h * ty;
-        let col = premul_scale(veil, a);
-        mesh.colored_vertex(pos2(rect.left(), y), col);
-        mesh.colored_vertex(pos2(rect.right(), y), col);
-    }
-    for row in 0..3u32 {
-        let i = row * 2;
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i + 2, i + 1, i + 3);
-    }
-    painter.add(Shape::Mesh(Arc::new(mesh)));
-}
-
-/// 在实景壁纸之上绘制克制的星光尘粒与暖色湖畔微光萤火；减少动效时 `time == 0.0` 完全静止。
-fn paint_scene_particles(
-    painter: &Painter,
-    rect: Rect,
-    p: &Palette,
-    opacity: f32,
-    brightness: f32,
-    time: f32,
-    parallax: Vec2,
-) {
-    if rect.width() < 64.0 || rect.height() < 64.0 || opacity <= 0.01 {
-        return;
-    }
-    let safe_rect = rect.shrink(6.0);
-    if !safe_rect.is_positive() {
-        return;
-    }
-    let vis_scale = opacity * brightness.clamp(0.35, 1.15);
-    let mut rng = SceneRng::new(0x57a2_7a11_cafe_babe);
-
-    // 1) 上空 12 枚极轻星尘（微弱闪烁，随远景视差慢移）
-    for idx in 0..12usize {
-        let bx = rng.range(0.06, 0.94);
-        let by = rng.range(0.05, 0.42);
-        let vx = rng.range(0.0012, 0.0032) * if idx % 2 == 0 { 1.0 } else { -1.0 };
-        let phase = rng.range(0.0, std::f32::consts::TAU);
-        let twinkle_speed = rng.range(0.65, 1.35);
-        let base_r = rng.range(0.9, 1.75);
-        let warm_star = idx % 4 == 0;
-
-        let nx = (bx + vx * time).rem_euclid(1.0);
-        let ny = by + (time * 0.25 + phase).sin() * 0.006;
-        let pos = pos2(
-            rect.left() + nx * rect.width() + parallax.x * 0.42,
-            rect.top() + ny * rect.height() + parallax.y * 0.42,
-        );
-        if !safe_rect.contains(pos) {
-            continue;
-        }
-        let twinkle = 0.48 + 0.52 * (time * twinkle_speed + phase).sin();
-        let alpha = (if p.is_dark { 0.48 } else { 0.30 }) * twinkle * vis_scale;
-        let col = if warm_star {
-            Color32::from_rgb(0xff, 0xe8, 0xb8)
-        } else {
-            Color32::from_rgb(0xe8, 0xf3, 0xff)
-        };
-        painter.circle_filled(pos, base_r * 2.2, premul_scale(col, alpha * 0.22));
-        painter.circle_filled(pos, base_r, premul_scale(col, alpha));
-    }
-
-    // 2) 山谷与湖畔 10 枚柔和上升微光粒子（呼应木屋灯火与碧蓝湖面，近景视差层次）
-    for idx in 0..10usize {
-        let bx = rng.range(0.08, 0.92);
-        let by = rng.range(0.0, 1.0);
-        let rise_speed = rng.range(0.016, 0.032);
-        let sway_amp = rng.range(0.008, 0.020);
-        let sway_freq = rng.range(0.45, 0.95);
-        let phase = rng.range(0.0, std::f32::consts::TAU);
-        let base_r = rng.range(1.15, 2.05);
-        let is_mist = idx % 3 == 2;
-
-        // 在 [0.46..0.88] 垂直区间循环缓升，并在上下边缘柔和淡入淡出避免突兀跳变
-        let life = (by + time * rise_speed).rem_euclid(1.0);
-        let fade = (life * 5.0).min((1.0 - life) * 5.0).clamp(0.0, 1.0);
-        let nx = (bx + (time * sway_freq + phase).sin() * sway_amp).clamp(0.03, 0.97);
-        let ny = 0.88 - life * 0.42;
-        let pos = pos2(
-            rect.left() + nx * rect.width() + parallax.x * 1.35,
-            rect.top() + ny * rect.height() + parallax.y * 1.35,
-        );
-        if !safe_rect.contains(pos) {
-            continue;
-        }
-        let pulse = 0.65 + 0.35 * (time * 1.4 + phase).sin();
-        let alpha = (if p.is_dark { 0.62 } else { 0.42 }) * fade * pulse * vis_scale;
-        let col = if is_mist {
-            Color32::from_rgb(0x8c, 0xeb, 0xf2)
-        } else {
-            Color32::from_rgb(0xff, 0xd8, 0x82)
-        };
-        painter.circle_filled(pos, base_r * 2.9, premul_scale(col, alpha * 0.16));
-        painter.circle_filled(pos, base_r, premul_scale(col, alpha));
+        theme::blend(p.surface, p.bg, 0.90)
     }
 }
 
-fn paint_dock_chevron(painter: &Painter, center: Pos2, open: bool, color: Color32, ppp: f32) {
+fn panel_inset_hover(p: &Palette) -> Color32 {
+    if p.is_dark {
+        p.surface_elevated
+    } else {
+        p.surface_alt
+    }
+}
+
+fn panel_inset_pressed(p: &Palette) -> Color32 {
+    if p.is_dark {
+        theme::blend(p.surface_alt, p.bg, 0.35)
+    } else {
+        theme::blend(p.surface_alt, p.border, 0.30)
+    }
+}
+
+fn right_card_frame(p: &Palette) -> Frame {
+    Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(p.card_radius())
+        .inner_margin(Margin::ZERO)
+        .shadow(Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.is_dark { 22 } else { 8 }),
+        })
+}
+
+fn paint_panel_chevron(painter: &Painter, center: Pos2, open: bool, color: Color32, ppp: f32) {
     let half_w = 4.0_f32;
     let half_h = 2.2_f32;
     let cx = theme::snap_to_pixel(center.x, ppp);
     let cy = theme::snap_to_pixel(center.y, ppp);
-    // 底部坞向上弹出：关闭时箭头向上示意展开，展开后箭头向下示意收起
     let (y_edge, y_tip) = if open {
-        (cy - half_h, cy + half_h)
-    } else {
         (cy + half_h, cy - half_h)
+    } else {
+        (cy - half_h, cy + half_h)
     };
     let stroke = Stroke::new(1.5, color);
     painter.line_segment([pos2(cx - half_w, y_edge), pos2(cx, y_tip)], stroke);
     painter.line_segment([pos2(cx, y_tip), pos2(cx + half_w, y_edge)], stroke);
 }
 
-fn draw_dock_divider(ui: &mut Ui, width: f32, height: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let x = theme::snap_stroke_center(rect.center().x, ui.ctx().pixels_per_point());
-    let inset = 8.0_f32.min(height * 0.25);
-    ui.painter().line_segment(
-        [pos2(x, rect.top() + inset), pos2(x, rect.bottom() - inset)],
-        Stroke::new(1.0, color),
-    );
+fn paint_inset_hairline(ui: &mut Ui, p: &Palette, inset_x: f32) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    let y = theme::snap_stroke_center(rect.center().y, ui.ctx().pixels_per_point());
+    let x0 = (rect.left() + inset_x).min(rect.center().x);
+    let x1 = (rect.right() - inset_x).max(rect.center().x);
+    ui.painter()
+        .line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, p.border_subtle));
+}
+
+#[derive(Clone, Copy)]
+enum PanelEmptyAction {
+    Import,
+    Versions,
+}
+
+enum RecentInstanceAction {
+    Select(String),
+    Edit(Instance),
+    OpenNew,
+    OpenDownload,
+}
+
+enum HomeTaskAction {
+    Cancel(String),
+    Retry(String),
+}
+
+enum CustomizeAction {
+    Apply(HomeSections),
+    Reset,
 }
 
 impl StarTrailApp {
     /// 页面逻辑帧时间（来自 egui 输入时钟；减少动效或 headless 时固定为 0，保证确定性）。
+    #[allow(dead_code)]
     pub(super) fn anim_time(&self, ctx: &egui::Context) -> f32 {
         if self.active_appearance().motion == MotionPreference::Reduced {
             0.0
@@ -756,25 +621,56 @@ impl StarTrailApp {
         }
     }
 
-    /// 绘制首页全窗实景壁纸舞台（由外壳在 `Page::Home` 背景层调用）：
-    /// - 默认使用内嵌原创山谷 JPEG（懒缓存 `TextureHandle` + Cover 裁剪）
-    /// - 用户自选背景图复用 `settings_ui.background_texture`
-    /// - 严格遵循 `background_brightness`、`background_opacity` 与 `BackgroundKind::None` 纯色底
-    /// - 启用标准动效时提供柔和鼠标视差与微粒漂浮并有界重绘；减少动效时完全静止、零重绘循环
-    #[allow(dead_code)]
-    pub(super) fn paint_home_scene(
+    pub(super) fn on_home_sections_saved(&mut self, seq: u64) {
+        if self.home.sections_pending_seq == Some(seq) {
+            self.home.sections_pending_seq = None;
+            self.home.sections_pending = None;
+            self.home.sections_draft = Some(self.settings.home_sections);
+            self.home.customize_open = false;
+        }
+    }
+
+    pub(super) fn on_home_sections_save_failed(&mut self, seq: u64) {
+        if self.home.sections_pending_seq == Some(seq) {
+            self.home.sections_pending_seq = None;
+            self.home.sections_pending = None;
+        }
+    }
+
+    fn save_home_sections(&mut self, ctx: &egui::Context, sections: HomeSections) {
+        if self.busy(RequestKind::SettingsSave) {
+            self.notify(BannerLevel::Info, "设置正在保存中，请稍候再试");
+            return;
+        }
+        let before = self.worker.seq;
+        self.patch_settings(
+            ctx,
+            SettingsPatch {
+                home_sections: Some(sections),
+                ..Default::default()
+            },
+        );
+        if self.worker.seq > before {
+            self.home.sections_pending_seq = Some(self.worker.seq);
+            self.home.sections_pending = Some(sections);
+        }
+    }
+
+    /// 仅在首页右侧区域内绘制可选背景（默认 `BackgroundKind::None` 纯色底、绝不覆盖顶栏或左侧启动面板）。
+    /// 返回是否实际绘制了背景图像，用于告知右侧页眉启用不透明可读底板。
+    pub(super) fn paint_right_panel_backdrop(
         &mut self,
         ctx: &egui::Context,
         painter: &Painter,
         rect: Rect,
-    ) {
+    ) -> bool {
         if !rect.is_positive()
             || !rect.min.x.is_finite()
             || !rect.min.y.is_finite()
             || !rect.max.x.is_finite()
             || !rect.max.y.is_finite()
         {
-            return;
+            return false;
         }
         let p = self.palette;
         let appearance = self.active_appearance();
@@ -782,636 +678,309 @@ impl StarTrailApp {
         painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
 
         let tex_handle: Option<TextureHandle> = match appearance.background {
-            BackgroundKind::None => {
-                self.home.parallax_offset = Vec2::ZERO;
-                self.home.scene_last_time = None;
-                return;
-            }
-            BackgroundKind::Image => self
-                .settings_ui
-                .background_texture
-                .clone()
-                .or_else(|| self.home.ensure_builtin_wallpaper(ctx).cloned()),
+            BackgroundKind::None => return false,
             BackgroundKind::Procedural => self.home.ensure_builtin_wallpaper(ctx).cloned(),
+            BackgroundKind::Image => self.settings_ui.background_texture.clone(),
         };
 
         let opacity = appearance.background_opacity.clamp(0.0, 1.0);
         let brightness = appearance.background_brightness.clamp(0.0, 2.0);
         if opacity <= 0.001 {
-            self.home.parallax_offset = Vec2::ZERO;
-            self.home.scene_last_time = None;
-            return;
+            return false;
         }
-
-        let reduced_motion = appearance.motion == MotionPreference::Reduced;
-        let max_shift = (rect.width().min(rect.height()) * 0.015).clamp(6.0, 14.0);
-        let (time, parallax) = if reduced_motion {
-            self.home.parallax_offset = Vec2::ZERO;
-            self.home.scene_last_time = None;
-            (0.0_f32, Vec2::ZERO)
-        } else {
-            let (now, pointer_pos) = ctx.input(|i| (i.time, i.pointer.interact_pos()));
-            let dt = match self.home.scene_last_time {
-                Some(prev) if now >= prev => (now - prev).clamp(0.0, 0.05) as f32,
-                _ => 0.016_f32,
-            };
-            self.home.scene_last_time = Some(now);
-            let target = if let Some(pos) = pointer_pos.filter(|pos| rect.contains(*pos)) {
-                let nx = ((pos.x - rect.center().x) / (rect.width() * 0.5).max(1.0))
-                    .clamp(-1.0, 1.0);
-                let ny = ((pos.y - rect.center().y) / (rect.height() * 0.5).max(1.0))
-                    .clamp(-1.0, 1.0);
-                vec2(-nx * max_shift, -ny * max_shift * 0.7)
-            } else {
-                Vec2::ZERO
-            };
-            let ease = 1.0 - (-dt * 8.0).exp();
-            self.home.parallax_offset += (target - self.home.parallax_offset) * ease;
-            self.home.parallax_offset.x = self.home.parallax_offset.x.clamp(-max_shift, max_shift);
-            self.home.parallax_offset.y = self.home.parallax_offset.y.clamp(-max_shift, max_shift);
-            let settling = (target - self.home.parallax_offset).length_sq() > 0.04;
-            ctx.request_repaint_after(Duration::from_millis(if settling { 33 } else { 50 }));
-            ((now % 3600.0) as f32, self.home.parallax_offset)
+        let Some(handle) = tex_handle else {
+            return false;
         };
-
-        if let Some(handle) = tex_handle {
-            let [tw, th] = handle.resolution();
-            if tw > 0 && th > 0 {
-                let overscan = if reduced_motion { 0.0 } else { max_shift * 2.0 + 2.0 };
-                let scale = ((rect.width() + overscan) / tw as f32)
-                    .max((rect.height() + overscan) / th as f32);
-                let dw = (tw as f32 * scale).max(1.0);
-                let dh = (th as f32 * scale).max(1.0);
-                let left = rect.center().x + parallax.x - dw * 0.5;
-                let top = rect.center().y + parallax.y - dh * 0.5;
-                let u0 = ((rect.left() - left) / dw).clamp(0.0, 1.0);
-                let u1 = ((rect.right() - left) / dw).clamp(0.0, 1.0);
-                let v0 = ((rect.top() - top) / dh).clamp(0.0, 1.0);
-                let v1 = ((rect.bottom() - top) / dh).clamp(0.0, 1.0);
-                if u1 > u0 && v1 > v0 {
-                    let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1, v1));
-                    let mul = (brightness.min(1.0) * 255.0).round() as u8;
-                    let rgb = (mul as f32 * opacity).round() as u8;
-                    let alpha = (opacity * 255.0).round() as u8;
-                    painter.image(
-                        handle.id(),
-                        rect,
-                        uv,
-                        Color32::from_rgba_premultiplied(rgb, rgb, rgb, alpha),
-                    );
-                    if brightness > 1.0 {
-                        let add = ((brightness - 1.0) * 110.0 * opacity).round() as u8;
-                        painter.rect_filled(
-                            rect,
-                            CornerRadius::ZERO,
-                            Color32::from_additive_luminance(add),
-                        );
-                    }
-                }
-            }
+        let [tw, th] = handle.resolution();
+        if tw == 0 || th == 0 {
+            return false;
         }
 
-        paint_scene_edge_scrims(&painter, rect, &p, opacity);
-        paint_scene_particles(&painter, rect, &p, opacity, brightness, time, parallax);
+        let scale = (rect.width() / tw as f32).max(rect.height() / th as f32);
+        let dw = (tw as f32 * scale).max(1.0);
+        let dh = (th as f32 * scale).max(1.0);
+        let left = rect.center().x - dw * 0.5;
+        let top = rect.center().y - dh * 0.5;
+        let u0 = ((rect.left() - left) / dw).clamp(0.0, 1.0);
+        let u1 = ((rect.right() - left) / dw).clamp(0.0, 1.0);
+        let v0 = ((rect.top() - top) / dh).clamp(0.0, 1.0);
+        let v1 = ((rect.bottom() - top) / dh).clamp(0.0, 1.0);
+        if u1 <= u0 || v1 <= v0 {
+            return false;
+        }
+
+        let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1, v1));
+        let mul = (brightness.min(1.0) * 255.0).round() as u8;
+        let rgb = (mul as f32 * opacity).round() as u8;
+        let alpha = (opacity * 255.0).round() as u8;
+        painter.image(
+            handle.id(),
+            rect,
+            uv,
+            Color32::from_rgba_premultiplied(rgb, rgb, rgb, alpha),
+        );
+        if brightness > 1.0 {
+            let add = ((brightness - 1.0) * 110.0 * opacity).round() as u8;
+            painter.rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_additive_luminance(add),
+            );
+        }
+        // 克制的柔和主题面纱，保障右侧文字与不透明卡片在任意亮度背景上保持静谧可读。
+        let veil_alpha = (if p.is_dark { 0.44 } else { 0.48 }) * opacity;
+        painter.rect_filled(rect, CornerRadius::ZERO, premul_scale(p.bg, veil_alpha));
+        true
     }
 
-    /// 首页前景：全高通透山谷舞台 + 底部悬浮半透明圆角启动坞（零卡片网格与旧横幅）。
+    /// 首页主入口：左侧固定 256–292px 启动面板 + 1px 细分割线 + 右侧独立滚动自定义主页。
     pub(super) fn draw_home(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let p = self.palette;
-        let dock_style = DockStyle::from_palette(&p);
         let reduced_motion = self.active_appearance().motion == MotionPreference::Reduced;
-
         let avail = ui.available_rect_before_wrap();
-        let avail_w = avail.width().max(240.0);
-        let layout = dock_layout_metrics(avail_w);
-        let has_tasks = !self.tasks.is_empty();
-        let task_strip_h = if has_tasks { 42.0 } else { 0.0 };
-        let task_gap = if has_tasks { 8.0 } else { 0.0 };
-        let bottom_inset = if avail_w >= 960.0 { 20.0 } else { 10.0 };
-        let top_min_gap = 12.0_f32;
-        let dock_h = layout.total_height();
-        let needed_h = top_min_gap + task_strip_h + task_gap + dock_h + bottom_inset;
-        let avail_h = if avail.height().is_finite() { avail.height().max(0.0) } else { needed_h };
-        let stage_h = avail_h.max(needed_h);
-
-        let (stage_rect, _) = ui.allocate_exact_size(vec2(avail_w, stage_h), Sense::hover());
-
-        let dock_left = theme::snap_to_pixel(
-            stage_rect.center().x - layout.dock_width * 0.5,
-            ctx.pixels_per_point(),
-        );
-        let dock_bottom = (stage_rect.bottom() - bottom_inset).max(stage_rect.top() + dock_h);
-        let dock_top = (dock_bottom - dock_h).max(stage_rect.top() + task_strip_h + task_gap);
-        let dock_rect = Rect::from_min_size(pos2(dock_left, dock_top), vec2(layout.dock_width, dock_h));
-
-        // 若存在后台任务，在启动坞正上方呈现紧凑半透明状态条（含实时进度与快捷取消/重试/清除）
-        if has_tasks {
-            let strip_rect = Rect::from_min_size(
-                pos2(dock_left, (dock_rect.top() - task_gap - task_strip_h).max(stage_rect.top())),
-                vec2(layout.dock_width, task_strip_h),
-            );
-            let mut strip_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(strip_rect)
-                    .layout(Layout::top_down(Align::LEFT)),
-            );
-            self.draw_home_task_strip(ctx, &mut strip_ui, &dock_style, layout.dock_width, reduced_motion);
+        if !avail.is_positive() {
+            return;
         }
+        let split = home_split_layout(avail.width(), avail.height());
+        let ppp = ctx.pixels_per_point();
 
-        // 底部悬浮半透明圆角启动坞
-        let mut dock_ui = ui.new_child(
+        let left_right = theme::snap_to_pixel(avail.left() + split.left_width, ppp)
+            .min(avail.right() - 120.0)
+            .max(avail.left() + 180.0);
+        let left_rect = Rect::from_min_max(avail.min, pos2(left_right, avail.bottom()));
+        let right_left = (left_right + split.divider_width).min(avail.right());
+        let right_rect = Rect::from_min_max(pos2(right_left, avail.top()), avail.max);
+
+        // 1) 右侧区域：可选局部背景 + 独立垂直滚动自定义主页
+        self.draw_home_right_panel(ctx, ui, right_rect, split, reduced_motion);
+
+        // 2) 左侧固定启动面板：不透明原生表面 + 1px 右侧细分割线
+        self.draw_home_left_panel(ctx, ui, left_rect, split, reduced_motion);
+
+        let div_x = theme::snap_stroke_center(left_right + 0.5, ppp);
+        ui.painter().with_clip_rect(avail).line_segment(
+            [pos2(div_x, avail.top()), pos2(div_x, avail.bottom())],
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 左侧固定启动面板（账号状态 + 实例选择与规格 + 快捷操作 + 底部主启动 CTA）
+    // ------------------------------------------------------------------------
+
+    fn draw_home_left_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        left_rect: Rect,
+        split: HomeSplitLayout,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let ppp = ctx.pixels_per_point();
+        ui.painter()
+            .with_clip_rect(left_rect)
+            .rect_filled(left_rect, CornerRadius::ZERO, p.surface);
+
+        let pad_x = split.left_pad_x;
+        let pad_y = split.left_pad_y;
+        let cta_h = if split.compact_height { 48.0 } else { 52.0 };
+        let footer_top_pad = if split.compact_height { 10.0 } else { 14.0 };
+        let footer_h = (footer_top_pad + cta_h + pad_y)
+            .min((left_rect.height() * 0.42).max(86.0));
+        let split_y = theme::snap_to_pixel(
+            (left_rect.bottom() - footer_h).max(left_rect.top() + 80.0),
+            ppp,
+        );
+        let upper_rect = Rect::from_min_max(left_rect.min, pos2(left_rect.right(), split_y));
+        let footer_rect = Rect::from_min_max(pos2(left_rect.left(), split_y), left_rect.max);
+
+        // 上半区：账号 + 实例选择/规格/快捷操作（800×520 下无需滚动即可完整展示，极矮窗自动安全滚动）
+        let mut upper_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(dock_rect)
+                .max_rect(upper_rect)
                 .layout(Layout::top_down(Align::LEFT)),
         );
-        let frame_resp = Frame::default()
-            .fill(dock_style.shell_fill)
-            .stroke(Stroke::new(1.0, dock_style.shell_border))
-            .corner_radius(dock_style.dock_radius)
-            .inner_margin(Margin::symmetric(layout.pad_x as i8, layout.pad_y as i8))
-            .shadow(dock_style.shadow)
-            .show(&mut dock_ui, |ui| {
-                ui.set_width(layout.inner_w);
-                ui.set_min_height(dock_h - layout.pad_y * 2.0);
-                ui.spacing_mut().item_spacing.y = layout.row_gap;
-                if self.instances.is_empty() {
-                    self.draw_home_dock_empty(ctx, ui, &dock_style, layout, reduced_motion);
-                } else {
-                    self.draw_home_dock_populated(ctx, ui, &dock_style, layout, reduced_motion);
-                }
-            });
+        egui::ScrollArea::vertical()
+            .id_salt("home-left-scroll")
+            .max_height(upper_rect.height().max(40.0))
+            .auto_shrink([false, false])
+            .show(&mut upper_ui, |ui| {
+                Frame::default()
+                    .inner_margin(Margin {
+                        left: pad_x as i8,
+                        right: pad_x as i8,
+                        top: pad_y as i8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width().max(140.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-        // 顶部柔和内高光边线，营造克制的悬浮磨砂质感
-        let r = frame_resp.response.rect;
-        let inset_x = (dock_style.dock_radius.nw as f32).max(4.0).min(r.width() * 0.25);
-        let hi_y = theme::snap_stroke_center(r.top() + 1.0, ctx.pixels_per_point());
-        ui.painter().with_clip_rect(stage_rect).line_segment(
-            [pos2(r.left() + inset_x, hi_y), pos2(r.right() - inset_x, hi_y)],
-            Stroke::new(1.0, dock_style.top_highlight),
-        );
-    }
-
-    fn headline_task(&self) -> Option<TaskInfo> {
-        self.tasks
-            .iter()
-            .find(|t| t.status == TaskStatus::Running)
-            .or_else(|| self.tasks.iter().find(|t| t.status == TaskStatus::Queued))
-            .or_else(|| self.tasks.iter().rev().find(|t| t.status == TaskStatus::Error))
-            .or_else(|| self.tasks.last())
-            .cloned()
-    }
-
-    fn draw_home_task_strip(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        dock: &DockStyle,
-        width: f32,
-        reduced_motion: bool,
-    ) {
-        let Some(task) = self.headline_task() else {
-            return;
-        };
-        let p = self.palette;
-        let active_count = self.active_task_count();
-        let tone = match task.status {
-            TaskStatus::Running | TaskStatus::Queued => p.accent,
-            TaskStatus::Done => p.ok,
-            TaskStatus::Error => p.danger,
-            TaskStatus::Cancelled => p.muted,
-        };
-        let fg_tone = theme::readable_on(dock.opaque_ref, tone);
-        let strip_r = if p.radius <= 0.5 {
-            CornerRadius::same(0)
-        } else {
-            CornerRadius::same((p.radius + 2.0).clamp(8.0, 14.0).round() as u8)
-        };
-
-        Frame::default()
-            .fill(dock.shell_fill)
-            .stroke(Stroke::new(1.0, dock.shell_border))
-            .corner_radius(strip_r)
-            .inner_margin(Margin::symmetric(12, 6))
-            .shadow(Shadow {
-                offset: [0, 4],
-                blur: 12,
-                spread: 0,
-                color: Color32::from_black_alpha(if p.is_dark { 72 } else { 28 }),
-            })
-            .show(ui, |ui| {
-                let inner_w = (width - 24.0).max(180.0);
-                ui.set_width(inner_w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let cancelable =
-                        matches!(task.status, TaskStatus::Queued | TaskStatus::Running)
-                            && task.cancellable;
-                    let retryable =
-                        matches!(task.status, TaskStatus::Error | TaskStatus::Cancelled)
-                            && task.retryable;
-                    let clearable = active_count == 0
-                        && matches!(
-                            task.status,
-                            TaskStatus::Done | TaskStatus::Error | TaskStatus::Cancelled
+                        // A. 账号区
+                        ui.label(
+                            TextToken::Caption
+                                .rich_text(ctx, "当前账号")
+                                .color(p.faint),
                         );
+                        ui.add_space(6.0);
+                        let acct_h = if split.compact_height { 54.0 } else { 58.0 };
+                        self.draw_panel_account_card(ctx, ui, inner_w, acct_h, reduced_motion);
 
-                    let show_bar = task.status == TaskStatus::Running && inner_w >= 520.0;
-                    let bar_w = if show_bar { 92.0 } else { 0.0 };
-                    let right_reserve = 96.0
-                        + if cancelable || retryable || clearable { 72.0 } else { 0.0 }
-                        + if show_bar { bar_w + 54.0 } else { 0.0 };
-                    let text_budget = (inner_w - right_reserve - 28.0).max(72.0);
+                        ui.add_space(if split.compact_height { 14.0 } else { 20.0 });
 
-                    let icon_kind = match task.status {
-                        TaskStatus::Done => Icon::Check,
-                        TaskStatus::Error => Icon::Error,
-                        TaskStatus::Cancelled => Icon::Info,
-                        TaskStatus::Running | TaskStatus::Queued => Icon::Download,
-                    };
-                    icons::icon(ui, icon_kind, 14.0, fg_tone);
-
-                    let summary = if let Some(err) = task.error.as_deref() {
-                        format!("{}：{}", task.title, err)
-                    } else if active_count > 1 {
-                        format!("{} 等 {} 项任务进行中", task.title, active_count)
-                    } else if task.total_bytes > 0 {
-                        format!(
-                            "{} · {} / {}",
-                            task.title,
-                            format_bytes(task.done_bytes),
-                            format_bytes(task.total_bytes),
-                        )
-                    } else if !task.message.is_empty() {
-                        format!("{} · {}", task.title, task.message)
-                    } else {
-                        format!(
-                            "{} · {}",
-                            task.title,
-                            super::helpers::task_status_label(task.status)
-                        )
-                    };
-                    let font_id = TextToken::Aux.font_id(ctx);
-                    let shown = widgets::elide_string(ui, &summary, font_id.clone(), text_budget);
-                    let summary_col = if task.status == TaskStatus::Error {
-                        fg_tone
-                    } else {
-                        p.text
-                    };
-                    let lbl = ui.label(TextToken::Aux.rich_text(ctx, &shown).color(summary_col));
-                    if shown != summary {
-                        let _ = lbl.on_hover_text(summary);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if self.draw_dock_pill_btn(
-                            ctx,
-                            ui,
-                            dock,
-                            Icon::Download,
-                            "下载中心",
-                            true,
-                            reduced_motion,
-                        ) {
-                            self.page = super::Page::Download;
-                        }
-                        if cancelable
-                            && self.draw_dock_pill_btn(
-                                ctx,
-                                ui,
-                                dock,
-                                Icon::Close,
-                                "取消",
-                                true,
-                                reduced_motion,
-                            )
-                        {
-                            if !self.service.tasks.cancel(&task.id) {
-                                self.notify_err("该任务当前无法取消（core 拒绝）");
-                            }
-                        } else if retryable
-                            && self.draw_dock_pill_btn(
-                                ctx,
-                                ui,
-                                dock,
-                                Icon::Refresh,
-                                "重试",
-                                true,
-                                reduced_motion,
-                            )
-                        {
-                            if self.service.tasks.retry(&task.id).is_none() {
-                                self.notify_err("该任务当前无法重试（core 拒绝）");
-                            }
-                        } else if clearable
-                            && self.draw_dock_pill_btn(
-                                ctx,
-                                ui,
-                                dock,
-                                Icon::Close,
-                                "清除",
-                                true,
-                                reduced_motion,
-                            )
-                        {
-                            self.service.tasks.clear_finished();
-                            self.tasks = self.service.tasks.list();
-                        }
-
-                        if show_bar {
-                            let pct = task.progress.clamp(0.0, 100.0);
+                        // B. 实例区标题行
+                        let mut open_new_inst = false;
+                        ui.horizontal(|ui| {
+                            ui.set_width(inner_w);
                             ui.label(
-                                TextToken::TabularNumeric
-                                    .rich_text(ctx, format!("{pct:.0}%"))
-                                    .color(p.muted),
+                                TextToken::Caption
+                                    .rich_text(ctx, "启动实例")
+                                    .color(p.faint),
                             );
-                            let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
-                            let br = CornerRadius::same(3);
-                            ui.painter().rect_filled(bar_r, br, dock.item_bg);
-                            let fill_w = (bar_r.width() * (pct / 100.0)).max(0.0);
-                            if fill_w > 0.5 {
-                                let fill_r = Rect::from_min_size(bar_r.min, vec2(fill_w, bar_r.height()));
-                                ui.painter().rect_filled(fill_r, br, tone);
-                            }
-                        }
-                    });
-                });
-            });
-    }
-
-    fn draw_home_dock_empty(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        dock: &DockStyle,
-        layout: DockLayout,
-        reduced_motion: bool,
-    ) {
-        let p = self.palette;
-        if !layout.two_rows {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                self.draw_dock_account_entry(ctx, ui, dock, layout.account_w, layout.row_h, reduced_motion);
-                draw_dock_divider(ui, layout.divider_w, layout.row_h, dock.divider);
-
-                let mid_w = (layout.selector_w + layout.item_gap + layout.actions_w).max(160.0);
-                ui.allocate_ui_with_layout(
-                    vec2(mid_w, layout.row_h),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let links_reserve = 204.0_f32;
-                        let prompt_w = (mid_w - links_reserve).max(96.0);
-                        self.draw_empty_dock_prompt(ctx, ui, prompt_w, layout.row_h);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if self.draw_dock_pill_btn(
-                                ctx,
-                                ui,
-                                dock,
-                                Icon::Download,
-                                "下载中心",
-                                true,
-                                reduced_motion,
-                            ) {
-                                self.page = super::Page::Download;
-                            }
-                            if self.draw_dock_pill_btn(
-                                ctx,
-                                ui,
-                                dock,
-                                Icon::Versions,
-                                "官方版本",
-                                true,
-                                reduced_motion,
-                            ) {
-                                self.page = super::Page::Versions;
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if draw_quiet_inline_link(
+                                    ctx,
+                                    ui,
+                                    &p,
+                                    Id::new("home-left-new-inst"),
+                                    Some(Icon::Plus),
+                                    "新建",
+                                    "新建游戏实例",
+                                    true,
+                                    reduced_motion,
+                                ) {
+                                    open_new_inst = true;
+                                }
+                            });
                         });
-                    },
-                );
-
-                draw_dock_divider(ui, layout.divider_w, layout.row_h, dock.divider);
-                if self.draw_dock_cta(
-                    ctx,
-                    ui,
-                    &p,
-                    dock,
-                    Icon::Plus,
-                    "创建第一个实例",
-                    "选择版本与加载器即可开玩",
-                    "创建第一个游戏实例并配置 Minecraft 版本与加载器",
-                    false,
-                    false,
-                    true,
-                    reduced_motion,
-                    layout.cta_w,
-                    layout.row_h,
-                ) {
-                    self.dialogs.open_instance_editor(None);
-                }
-            });
-        } else {
-            // 紧凑双行模式（如 800×520）：上行空态引导 + 官方版本/下载中心，下行账号 + 创建第一个实例 CTA
-            ui.allocate_ui_with_layout(
-                vec2(layout.inner_w, layout.row_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let links_reserve = 204.0_f32;
-                    let prompt_w = (layout.inner_w - links_reserve).max(88.0);
-                    self.draw_empty_dock_prompt(ctx, ui, prompt_w, layout.row_h);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if self.draw_dock_pill_btn(
-                            ctx,
-                            ui,
-                            dock,
-                            Icon::Download,
-                            "下载中心",
-                            true,
-                            reduced_motion,
-                        ) {
-                            self.page = super::Page::Download;
+                        if open_new_inst {
+                            self.dialogs.open_instance_editor(None);
                         }
-                        if self.draw_dock_pill_btn(
-                            ctx,
-                            ui,
-                            dock,
-                            Icon::Versions,
-                            "官方版本",
-                            true,
-                            reduced_motion,
-                        ) {
-                            self.page = super::Page::Versions;
+                        ui.add_space(6.0);
+
+                        if self.instances.is_empty() {
+                            if let Some(act) = self.draw_panel_empty_instance_card(
+                                ctx,
+                                ui,
+                                inner_w,
+                                split.compact_height,
+                                reduced_motion,
+                            ) {
+                                match act {
+                                    PanelEmptyAction::Import => {
+                                        self.page = super::Page::Download;
+                                    }
+                                    PanelEmptyAction::Versions => {
+                                        self.page = super::Page::Versions;
+                                    }
+                                }
+                            }
+                        } else if let Some(inst) = self
+                            .selected()
+                            .cloned()
+                            .or_else(|| self.instances.first().cloned())
+                        {
+                            let sel_h = if split.compact_height { 54.0 } else { 58.0 };
+                            self.draw_panel_instance_selector(
+                                ctx,
+                                ui,
+                                &inst,
+                                inner_w,
+                                sel_h,
+                                reduced_motion,
+                            );
+                            ui.add_space(if split.compact_height { 8.0 } else { 12.0 });
+                            self.draw_panel_instance_specs(
+                                ctx,
+                                ui,
+                                &inst,
+                                inner_w,
+                                split.compact_height,
+                            );
+                            ui.add_space(if split.compact_height { 8.0 } else { 12.0 });
+                            self.draw_panel_instance_actions(
+                                ctx,
+                                ui,
+                                &inst,
+                                inner_w,
+                                reduced_motion,
+                            );
                         }
                     });
-                },
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = layout.item_gap;
-                self.draw_dock_account_entry(ctx, ui, dock, layout.account_w, layout.row_h, reduced_motion);
-                if self.draw_dock_cta(
-                    ctx,
-                    ui,
-                    &p,
-                    dock,
-                    Icon::Plus,
-                    "创建第一个实例",
-                    "选择版本与加载器",
-                    "创建第一个游戏实例并配置 Minecraft 版本与加载器",
-                    false,
-                    false,
-                    true,
-                    reduced_motion,
-                    layout.cta_w,
-                    layout.row_h,
-                ) {
-                    self.dialogs.open_instance_editor(None);
+            });
+
+        // 底部固定启动区顶部分割线
+        let line_y = theme::snap_stroke_center(footer_rect.top() + 0.5, ppp);
+        ui.painter().with_clip_rect(left_rect).line_segment(
+            [
+                pos2(left_rect.left() + pad_x, line_y),
+                pos2(left_rect.right() - pad_x, line_y),
+            ],
+            Stroke::new(1.0, p.border_subtle),
+        );
+
+        // 下半区：固定主启动 CTA，完整帮助说明放在悬停提示，避免重复文案
+        let mut footer_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(footer_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        Frame::default()
+            .inner_margin(Margin {
+                left: pad_x as i8,
+                right: pad_x as i8,
+                top: footer_top_pad as i8,
+                bottom: pad_y as i8,
+            })
+            .show(&mut footer_ui, |ui| {
+                let inner_w = ui.available_width().max(140.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                if self.instances.is_empty() {
+                    if self.draw_panel_cta(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-left-cta-empty"),
+                        Icon::Plus,
+                        "创建第一个实例",
+                        "选择版本与加载器即可开玩",
+                        "创建第一个游戏实例并配置 Minecraft 版本与加载器",
+                        false,
+                        false,
+                        true,
+                        reduced_motion,
+                        inner_w,
+                        cta_h,
+                    ) {
+                        self.dialogs.open_instance_editor(None);
+                    }
+                } else if let Some(inst) = self
+                    .selected()
+                    .cloned()
+                    .or_else(|| self.instances.first().cloned())
+                {
+                    self.draw_panel_hero_cta(
+                        ctx,
+                        ui,
+                        &inst,
+                        inner_w,
+                        cta_h,
+                        reduced_motion,
+                    );
                 }
             });
-        }
     }
 
-    fn draw_empty_dock_prompt(&self, ctx: &egui::Context, ui: &mut Ui, width: f32, height: f32) {
-        let p = self.palette;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let ppp = ctx.pixels_per_point();
-        let badge_r = Rect::from_min_size(
-            pos2(rect.left(), theme::snap_to_pixel(rect.center().y - 16.0, ppp)),
-            vec2(32.0, 32.0),
-        );
-        let text_x = badge_r.right() + 10.0;
-        let text_w = (rect.right() - text_x).max(40.0);
-        let title_font = TextToken::CardTitle.font_id(ctx);
-        let sub_font = TextToken::Caption.font_id(ctx);
-        let title = widgets::elide_string(ui, "还没有游戏实例", title_font.clone(), text_w);
-        let subtitle = if self.account.mode == AccountMode::Offline
-            && self.account.active_offline.is_some()
-        {
-            format!(
-                "离线档案「{}」· 创建实例后即可开始游玩",
-                self.account.display_name().unwrap_or("未选择")
-            )
-        } else {
-            "创建实例并选择 Minecraft 版本与加载器".to_owned()
-        };
-        let shown_sub = widgets::elide_string(ui, &subtitle, sub_font.clone(), text_w);
-
-        let painter = ui.painter();
-        let br = p.control_radius();
-        painter.rect_filled(badge_r, br, theme::blend(p.surface_alt, p.accent, 0.16));
-        icons::paint(painter, badge_r.shrink(7.0), Icon::Cube, theme::readable_on(p.surface_alt, p.accent));
-        painter.text(
-            pos2(text_x, theme::snap_to_pixel(rect.center().y - 8.5, ppp)),
-            Align2::LEFT_CENTER,
-            title,
-            title_font,
-            p.text,
-        );
-        painter.text(
-            pos2(text_x, theme::snap_to_pixel(rect.center().y + 9.5, ppp)),
-            Align2::LEFT_CENTER,
-            shown_sub,
-            sub_font,
-            p.muted,
-        );
-    }
-
-    fn draw_home_dock_populated(
+    fn draw_panel_account_card(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
-        dock: &DockStyle,
-        layout: DockLayout,
-        reduced_motion: bool,
-    ) {
-        let Some(inst) = self.selected().cloned().or_else(|| self.instances.first().cloned()) else {
-            return;
-        };
-
-        if !layout.two_rows {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                self.draw_dock_account_entry(ctx, ui, dock, layout.account_w, layout.row_h, reduced_motion);
-                draw_dock_divider(ui, layout.divider_w, layout.row_h, dock.divider);
-                self.draw_dock_instance_selector(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.selector_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-                ui.add_space(layout.item_gap);
-                self.draw_dock_quick_actions(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.actions_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-                draw_dock_divider(ui, layout.divider_w, layout.row_h, dock.divider);
-                self.draw_dock_hero_cta(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.cta_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-            });
-        } else {
-            // 紧凑双行模式（含 800×520）：
-            // 第一行：实例下拉选择器（充裕宽度）+ 快捷操作（编辑/打开目录/溢出菜单）
-            // 第二行：账号入口（完整昵称与状态）+ 大号主启动 CTA
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = layout.item_gap;
-                self.draw_dock_instance_selector(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.selector_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-                self.draw_dock_quick_actions(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.actions_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = layout.item_gap;
-                self.draw_dock_account_entry(ctx, ui, dock, layout.account_w, layout.row_h, reduced_motion);
-                self.draw_dock_hero_cta(
-                    ctx,
-                    ui,
-                    dock,
-                    &inst,
-                    layout.cta_w,
-                    layout.row_h,
-                    reduced_motion,
-                );
-            });
-        }
-    }
-
-    fn draw_dock_account_entry(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        dock: &DockStyle,
         width: f32,
         height: f32,
         reduced_motion: bool,
@@ -1420,8 +989,20 @@ impl StarTrailApp {
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
-        let hover_t = dock_anim(ctx, resp.id.with("acct-hover"), hovered, reduced_motion, DOCK_HOVER_ANIM_S);
-        let press_t = dock_anim(ctx, resp.id.with("acct-press"), pressed, reduced_motion, DOCK_PRESS_ANIM_S);
+        let hover_t = home_anim(
+            ctx,
+            Id::new("home-left-acct-hover"),
+            hovered,
+            reduced_motion,
+            ANIM_HOVER_S,
+        );
+        let press_t = home_anim(
+            ctx,
+            Id::new("home-left-acct-press"),
+            pressed,
+            reduced_motion,
+            ANIM_PRESS_S,
+        );
 
         let is_official = self.account.is_official_signed_in();
         let is_offline = self.account.mode == AccountMode::Offline;
@@ -1431,12 +1012,12 @@ impl StarTrailApp {
             (AccountMode::Microsoft, Some(name)) if is_official => name.to_owned(),
             _ => "未登录账号".into(),
         };
-        let subtitle = if self.account_busy() {
+        let subtitle = if is_offline && self.account.active_offline.is_some() {
+            "仅单人/离线服"
+        } else if self.account_busy() {
             "正在同步账号…"
         } else if is_official {
             "微软正版 · 已登录"
-        } else if is_offline && self.account.active_offline.is_some() {
-            "仅单人/离线服"
         } else if is_offline {
             "离线 · 请选择档案"
         } else {
@@ -1453,46 +1034,42 @@ impl StarTrailApp {
         };
 
         let fill = lerp_color(
-            lerp_color(Color32::TRANSPARENT, dock.item_hover, hover_t),
-            dock.item_pressed,
+            lerp_color(panel_inset_fill(&p), panel_inset_hover(&p), hover_t),
+            panel_inset_pressed(&p),
             press_t,
         );
-        let border = if hovered || pressed {
-            dock.item_border
-        } else {
-            Color32::TRANSPARENT
-        };
-
+        let border_col = lerp_color(p.border_subtle, p.border, hover_t.max(press_t));
+        let radius = p.control_radius();
         let ppp = ctx.pixels_per_point();
+
         let av_side = 32.0_f32;
         let av_rect = Rect::from_min_size(
             pos2(
-                theme::snap_to_pixel(rect.left() + 8.0, ppp),
+                theme::snap_to_pixel(rect.left() + 10.0, ppp),
                 theme::snap_to_pixel(rect.center().y - av_side * 0.5, ppp),
             ),
             vec2(av_side, av_side),
         );
         let text_left = av_rect.right() + 10.0;
-        let chev_reserve = 16.0_f32;
+        let chev_reserve = 20.0_f32;
         let text_budget = (rect.right() - text_left - chev_reserve).max(32.0);
         let name_font = TextToken::BodyStrong.font_id(ctx);
         let sub_font = TextToken::Caption.font_id(ctx);
         let shown_name = widgets::elide_string(ui, &display, name_font.clone(), text_budget);
-        let shown_sub = widgets::elide_string(ui, subtitle, sub_font.clone(), (text_budget - 10.0).max(24.0));
+        let shown_sub =
+            widgets::elide_string(ui, subtitle, sub_font.clone(), (text_budget - 10.0).max(24.0));
 
         let painter = ui.painter();
-        if fill != Color32::TRANSPARENT {
-            painter.rect_filled(rect, dock.item_radius, fill);
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, border_col), StrokeKind::Inside);
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                radius,
+                widgets::focus_stroke(&p, &resp),
+                StrokeKind::Outside,
+            );
         }
-        if border != Color32::TRANSPARENT {
-            painter.rect_stroke(rect, dock.item_radius, Stroke::new(1.0, border), StrokeKind::Inside);
-        }
-        painter.rect_stroke(
-            rect.expand(1.0),
-            dock.item_radius,
-            widgets::focus_stroke(&p, &resp),
-            StrokeKind::Outside,
-        );
 
         match (self.account.mode, &self.account.active_offline) {
             (AccountMode::Offline, Some(prof)) => {
@@ -1507,9 +1084,15 @@ impl StarTrailApp {
         let sub_y = theme::snap_to_pixel(rect.center().y + 9.0, ppp);
         painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, p.text);
         painter.circle_filled(pos2(text_left + 3.0, sub_y), 3.0, dot_color);
-        painter.text(pos2(text_left + 10.0, sub_y), Align2::LEFT_CENTER, &shown_sub, sub_font, p.muted);
+        painter.text(
+            pos2(text_left + 10.0, sub_y),
+            Align2::LEFT_CENTER,
+            &shown_sub,
+            sub_font,
+            p.muted,
+        );
 
-        let cx = theme::snap_to_pixel(rect.right() - 10.0, ppp);
+        let cx = theme::snap_to_pixel(rect.right() - 12.0, ppp);
         let cy = theme::snap_to_pixel(rect.center().y, ppp);
         let chev_col = if hovered || pressed { p.accent } else { p.faint };
         painter.line_segment([pos2(cx - 2.5, cy - 4.0), pos2(cx + 2.0, cy)], Stroke::new(1.4, chev_col));
@@ -1526,52 +1109,145 @@ impl StarTrailApp {
         }
     }
 
+    fn draw_panel_empty_instance_card(
+        &self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        compact: bool,
+        reduced_motion: bool,
+    ) -> Option<PanelEmptyAction> {
+        let p = self.palette;
+        let mut action = None;
+        let pad = if compact { 10 } else { 12 };
+        Frame::default()
+            .fill(panel_inset_fill(&p))
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(p.card_radius())
+            .inner_margin(Margin::same(pad))
+            .show(ui, |ui| {
+                let inner_w = (width - pad as f32 * 2.0).max(120.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (br, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(br, p.control_radius(), p.accent_soft);
+                    icons::paint(
+                        ui.painter(),
+                        br.shrink(7.0),
+                        Icon::Cube,
+                        theme::readable_on(p.accent_soft, p.accent),
+                    );
+                    let text_w = (inner_w - 42.0).max(64.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(TextToken::BodyStrong.layout_job(ctx, "还没有游戏实例", p.text, text_w));
+                        ui.label(
+                            TextToken::Caption.layout_job(
+                                ctx,
+                                "新建实例或导入整合包后即可开始",
+                                p.muted,
+                                text_w,
+                            ),
+                        );
+                    });
+                });
+
+                ui.add_space(if compact { 10.0 } else { 12.0 });
+
+                let gap = 6.0_f32;
+                let btn_w = ((inner_w - gap) * 0.5).floor().max(64.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if draw_panel_secondary_btn(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-left-empty-import"),
+                        Icon::Import,
+                        "导入整合包",
+                        "前往下载中心导入整合包",
+                        true,
+                        reduced_motion,
+                        btn_w,
+                        30.0,
+                    ) {
+                        action = Some(PanelEmptyAction::Import);
+                    }
+                    if draw_panel_secondary_btn(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-left-empty-versions"),
+                        Icon::Versions,
+                        "官方版本",
+                        "浏览与安装官方版本",
+                        true,
+                        reduced_motion,
+                        btn_w,
+                        30.0,
+                    ) {
+                        action = Some(PanelEmptyAction::Versions);
+                    }
+                });
+            });
+        action
+    }
+
     #[allow(deprecated)]
-    fn draw_dock_instance_selector(
+    fn draw_panel_instance_selector(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
-        dock: &DockStyle,
         inst: &Instance,
         width: f32,
         height: f32,
         reduced_motion: bool,
     ) {
         let p = self.palette;
-        let state_id = Id::new(DOCK_INSTANCE_POPUP_KEY);
+        let state_id = Id::new(HOME_INSTANCE_POPUP_KEY);
         let this_id = Id::new("startrail-home-instance-dropdown");
-        let is_open = ctx.memory(|m| m.data.get_temp::<Option<Id>>(state_id).flatten() == Some(this_id));
+        let is_open =
+            ctx.memory(|m| m.data.get_temp::<Option<Id>>(state_id).flatten() == Some(this_id));
 
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         let hovered = resp.hovered();
         let pressed = resp.is_pointer_button_down_on();
-        let hover_t = dock_anim(
+        let hover_t = home_anim(
             ctx,
-            resp.id.with("sel-hover"),
+            this_id.with("sel-hover"),
             hovered || is_open,
             reduced_motion,
-            DOCK_HOVER_ANIM_S,
+            ANIM_HOVER_S,
         );
-        let press_t = dock_anim(ctx, resp.id.with("sel-press"), pressed, reduced_motion, DOCK_PRESS_ANIM_S);
+        let press_t = home_anim(
+            ctx,
+            this_id.with("sel-press"),
+            pressed,
+            reduced_motion,
+            ANIM_PRESS_S,
+        );
 
         let running = self.is_running(&inst.id);
         let installed = instance_installed(&self.installed_versions, inst);
         let custom_accent = theme::parse_hex_accent(&inst.accent);
 
         let fill = lerp_color(
-            lerp_color(dock.item_bg, dock.item_hover, hover_t),
-            dock.item_pressed,
+            lerp_color(panel_inset_fill(&p), panel_inset_hover(&p), hover_t),
+            panel_inset_pressed(&p),
             press_t,
         );
         let border = if is_open {
             Stroke::new(1.2, p.accent)
-        } else if hovered || pressed {
-            Stroke::new(1.0, p.border)
         } else {
-            Stroke::new(1.0, dock.item_border)
+            Stroke::new(1.0, lerp_color(p.border_subtle, p.border, hover_t.max(press_t)))
         };
-
+        let radius = p.control_radius();
         let ppp = ctx.pixels_per_point();
+
         let emb_side = 30.0_f32;
         let emb_rect = Rect::from_min_size(
             pos2(
@@ -1581,63 +1257,69 @@ impl StarTrailApp {
             vec2(emb_side, emb_side),
         );
         let text_left = emb_rect.right() + 10.0;
-        let chev_reserve = 28.0_f32;
+        let chev_reserve = 26.0_f32;
         let text_budget = (rect.right() - text_left - chev_reserve).max(40.0);
 
         let title_font = TextToken::CardTitle.font_id(ctx);
         let spec_font = TextToken::Caption.font_id(ctx);
         let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_budget);
-        let status_word = if running {
-            "运行中"
-        } else if !installed {
-            "未安装"
-        } else {
-            "已就绪"
-        };
         let status_dot = if running {
             p.ok
         } else if !installed {
             p.warn
         } else {
-            theme::blend(p.faint, p.ok, 0.55)
+            theme::blend(p.faint, p.ok, 0.65)
         };
-        let spec = format!(
-            "MC {} · {} · {} · {}",
-            inst.version_id,
-            loader_label(inst.loader),
-            format_memory_short(inst.memory_mb),
-            status_word,
+        let sub_line = format!("MC {} · {}", inst.version_id, loader_label(inst.loader));
+        let shown_sub = widgets::elide_string(
+            ui,
+            &sub_line,
+            spec_font.clone(),
+            (text_budget - 10.0).max(28.0),
         );
-        let shown_spec = widgets::elide_string(ui, &spec, spec_font.clone(), (text_budget - 10.0).max(28.0));
 
         let painter = ui.painter();
-        painter.rect_filled(rect, dock.item_radius, fill);
-        painter.rect_stroke(rect, dock.item_radius, border, StrokeKind::Inside);
-        painter.rect_stroke(
-            rect.expand(1.0),
-            dock.item_radius,
-            widgets::focus_stroke(&p, &resp),
-            StrokeKind::Outside,
-        );
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                radius,
+                widgets::focus_stroke(&p, &resp),
+                StrokeKind::Outside,
+            );
+        }
 
         icons::loader_emblem(painter, emb_rect, inst.loader, custom_accent, &p);
 
         let name_y = theme::snap_to_pixel(rect.center().y - 8.5, ppp);
-        let spec_y = theme::snap_to_pixel(rect.center().y + 9.0, ppp);
+        let sub_y = theme::snap_to_pixel(rect.center().y + 9.0, ppp);
         painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, title_font, p.text);
-        painter.circle_filled(pos2(text_left + 3.0, spec_y), 2.8, status_dot);
-        painter.text(pos2(text_left + 10.0, spec_y), Align2::LEFT_CENTER, &shown_spec, spec_font, p.muted);
+        painter.circle_filled(pos2(text_left + 3.0, sub_y), 2.8, status_dot);
+        painter.text(
+            pos2(text_left + 10.0, sub_y),
+            Align2::LEFT_CENTER,
+            &shown_sub,
+            spec_font,
+            p.muted,
+        );
 
-        let chev_col = if is_open { p.accent } else if hovered { p.text } else { p.muted };
-        paint_dock_chevron(painter, pos2(rect.right() - 14.0, rect.center().y), is_open, chev_col, ppp);
+        let chev_col = if is_open {
+            p.accent
+        } else if hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        paint_panel_chevron(painter, pos2(rect.right() - 14.0, rect.center().y), is_open, chev_col, ppp);
 
-        let accessible = format!("切换游戏实例：{}（{}）", inst.name, spec);
+        let accessible = format!("切换游戏实例：{}（{}）", inst.name, sub_line);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.clone()));
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
         let key_open = resp.has_focus()
             && !is_open
-            && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown));
+            && ctx.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown));
         if resp.clicked() || key_open {
             ctx.memory_mut(|m| {
                 if is_open {
@@ -1646,32 +1328,44 @@ impl StarTrailApp {
                     m.data.insert_temp::<Option<Id>>(state_id, Some(this_id));
                 }
             });
+            ctx.request_repaint();
             return;
         }
         if !is_open {
-            if shown_name != inst.name || shown_spec != spec {
-                let _ = resp.on_hover_text(format!("{}\n{}", inst.name, spec));
+            if shown_name != inst.name || shown_sub != sub_line {
+                let _ = resp.on_hover_text(format!("{}\n{}", inst.name, sub_line));
             }
             return;
         }
 
-        // 向上展开的悬浮实例选择菜单（显示全部当前实例、加载器纹章、状态与新建入口）
+        // 弹出全部实例选择菜单（优先向下展开，矮窗自动贴合安全视口边界）
         let screen = ctx.content_rect();
         let menu_w = rect
             .width()
-            .clamp(260.0, 420.0)
-            .min((screen.width() - 16.0).max(200.0));
-        let header_h = 32.0_f32;
+            .clamp(244.0, 320.0)
+            .min((screen.width() - 16.0).max(180.0));
+        let header_h = 30.0_f32;
         let row_h = 44.0_f32;
-        let max_list_h = (rect.top() - screen.top() - header_h - 36.0).clamp(96.0, 308.0);
         let raw_list_h = self.instances.len() as f32 * row_h
             + self.instances.len().saturating_sub(1) as f32 * 4.0;
-        let est_h = 16.0 + header_h + 24.0 + raw_list_h.min(max_list_h);
-        let x = rect.left().clamp(
-            screen.left() + 8.0,
-            (screen.right() - menu_w - 8.0).max(screen.left() + 8.0),
-        );
-        let y = (rect.top() - 8.0 - est_h).max(screen.top() + 8.0);
+        let space_below = (screen.bottom() - rect.bottom() - 14.0).max(0.0);
+        let (x, y, max_list_h) = if space_below >= 132.0 {
+            let max_lh = (space_below - header_h - 32.0).clamp(80.0, 280.0);
+            let px = rect.left().clamp(
+                screen.left() + 8.0,
+                (screen.right() - menu_w - 8.0).max(screen.left() + 8.0),
+            );
+            (px, rect.bottom() + 6.0, max_lh)
+        } else {
+            let max_lh = (screen.height() - header_h - 56.0).clamp(80.0, 260.0);
+            let est_h = 16.0 + header_h + 16.0 + raw_list_h.min(max_lh);
+            let px = (rect.right() + 10.0).min((screen.right() - menu_w - 8.0).max(screen.left() + 8.0));
+            let py = rect.top().clamp(
+                screen.top() + 8.0,
+                (screen.bottom() - est_h - 8.0).max(screen.top() + 8.0),
+            );
+            (px, py, max_lh)
+        };
 
         let mut chosen_id: Option<String> = None;
         let mut create_new = false;
@@ -1687,19 +1381,18 @@ impl StarTrailApp {
                 Frame::default()
                     .fill(p.surface)
                     .stroke(Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle }))
-                    .corner_radius(dock.item_radius)
+                    .corner_radius(p.card_radius())
                     .inner_margin(Margin::same(8))
                     .shadow(Shadow {
-                        offset: [0, 10],
-                        blur: 24,
+                        offset: [0, 8],
+                        blur: 22,
                         spread: 0,
-                        color: Color32::from_black_alpha(if p.is_dark { 116 } else { 44 }),
+                        color: Color32::from_black_alpha(if p.is_dark { 108 } else { 36 }),
                     })
                     .show(ui, |ui| {
                         let content_w = (menu_w - 16.0).max(160.0);
                         ui.set_width(content_w);
 
-                        // 菜单头：实例总数 + 快捷新建按钮
                         ui.allocate_ui_with_layout(
                             vec2(content_w, header_h),
                             Layout::left_to_right(Align::Center),
@@ -1798,7 +1491,7 @@ impl StarTrailApp {
                                     } else if !item_installed {
                                         p.warn
                                     } else {
-                                        theme::blend(p.faint, p.ok, 0.55)
+                                        theme::blend(p.faint, p.ok, 0.60)
                                     };
                                     let sub_str = format!(
                                         "{} · {} · {}",
@@ -1817,7 +1510,14 @@ impl StarTrailApp {
                                     if row_fill != Color32::TRANSPARENT {
                                         pnt.rect_filled(r, inner_r, row_fill);
                                     }
-                                    pnt.rect_stroke(r, inner_r, widgets::focus_stroke(&p, &b), StrokeKind::Inside);
+                                    if b.has_focus() {
+                                        pnt.rect_stroke(
+                                            r,
+                                            inner_r,
+                                            widgets::focus_stroke(&p, &b),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                     icons::loader_emblem(pnt, er, item.loader, item_accent, &p);
                                     pnt.text(
                                         pos2(tx, theme::snap_to_pixel(r.center().y - 7.5, ppp)),
@@ -1831,7 +1531,10 @@ impl StarTrailApp {
                                     pnt.text(pos2(tx + 9.0, sy), Align2::LEFT_CENTER, shown_s, sf, sub_col);
                                     if is_selected {
                                         let cr = Rect::from_min_size(
-                                            pos2(r.right() - 20.0, theme::snap_to_pixel(r.center().y - 6.0, ppp)),
+                                            pos2(
+                                                r.right() - 20.0,
+                                                theme::snap_to_pixel(r.center().y - 6.0, ppp),
+                                            ),
                                             vec2(12.0, 12.0),
                                         );
                                         icons::paint(pnt, cr, Icon::Check, name_col);
@@ -1858,7 +1561,7 @@ impl StarTrailApp {
             }
         }
 
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
         let clicked_outside = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer.interact_pos().is_some_and(|pos| {
@@ -1879,277 +1582,255 @@ impl StarTrailApp {
         }
     }
 
-    fn draw_dock_quick_actions(
+    fn draw_panel_instance_specs(
+        &self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        inst: &Instance,
+        width: f32,
+        compact: bool,
+    ) {
+        let p = self.palette;
+        let running = self.is_running(&inst.id);
+        let installed = instance_installed(&self.installed_versions, inst);
+        let missing_lv = needs_loader_version_for_install(inst);
+
+        let sheet_fill = if p.is_dark {
+            theme::blend(p.surface, p.bg, 0.42)
+        } else {
+            p.bg
+        };
+        let pad_x: i8 = if compact { 10 } else { 12 };
+        let pad_y: i8 = if compact { 8 } else { 10 };
+        let row_h = if compact { 20.0 } else { 22.0 };
+        let row_gap = if compact { 2.0 } else { 4.0 };
+
+        let loader_text = if inst.loader == LoaderType::Vanilla {
+            "官方原版".to_owned()
+        } else if let Some(lv) = inst.loader_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            format!("{} {lv}", loader_label(inst.loader))
+        } else {
+            format!("{} · 待指定版本", loader_label(inst.loader))
+        };
+        let (status_text, status_dot, status_fg) = if running {
+            ("运行中", p.ok, theme::readable_on(sheet_fill, p.ok))
+        } else if !installed {
+            ("未安装", p.warn, theme::readable_on(sheet_fill, p.warn))
+        } else {
+            ("已就绪", p.ok, theme::readable_on(sheet_fill, p.ok))
+        };
+
+        Frame::default()
+            .fill(sheet_fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(p.control_radius())
+            .inner_margin(Margin::symmetric(pad_x, pad_y))
+            .show(ui, |ui| {
+                let inner_w = (width - pad_x as f32 * 2.0).max(120.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = row_gap;
+
+                draw_spec_kv_row(
+                    ctx,
+                    ui,
+                    &p,
+                    inner_w,
+                    row_h,
+                    "游戏版本",
+                    &inst.version_id,
+                    TextToken::Numeric,
+                    p.text,
+                    None,
+                );
+                draw_spec_kv_row(
+                    ctx,
+                    ui,
+                    &p,
+                    inner_w,
+                    row_h,
+                    "加载器",
+                    &loader_text,
+                    TextToken::Aux,
+                    if missing_lv {
+                        theme::readable_on(sheet_fill, p.warn)
+                    } else {
+                        p.text
+                    },
+                    None,
+                );
+                draw_spec_kv_row(
+                    ctx,
+                    ui,
+                    &p,
+                    inner_w,
+                    row_h,
+                    "分配内存",
+                    &format_memory_short(inst.memory_mb),
+                    TextToken::TabularNumeric,
+                    p.text,
+                    None,
+                );
+                draw_spec_kv_row(
+                    ctx,
+                    ui,
+                    &p,
+                    inner_w,
+                    row_h,
+                    "实例状态",
+                    status_text,
+                    TextToken::Aux,
+                    status_fg,
+                    Some(status_dot),
+                );
+                if !compact {
+                    let dir_label = if inst.game_dir_mode == "shared" {
+                        "共享 .minecraft"
+                    } else {
+                        "独立版本目录"
+                    };
+                    draw_spec_kv_row(
+                        ctx,
+                        ui,
+                        &p,
+                        inner_w,
+                        row_h,
+                        "游戏目录",
+                        dir_label,
+                        TextToken::Aux,
+                        p.muted,
+                        None,
+                    );
+                }
+            });
+    }
+
+    fn draw_panel_instance_actions(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
-        dock: &DockStyle,
         inst: &Instance,
         width: f32,
-        height: f32,
         reduced_motion: bool,
     ) {
         let p = self.palette;
         let installed = instance_installed(&self.installed_versions, inst);
-        ui.allocate_ui_with_layout(
-            vec2(width, height),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if self.draw_dock_icon_btn(
-                    ctx,
-                    ui,
-                    dock,
-                    Icon::Edit,
-                    "编辑实例",
-                    true,
-                    reduced_motion,
-                ) {
-                    self.dialogs.open_instance_editor(Some(inst));
-                }
-                if self.draw_dock_icon_btn(
-                    ctx,
-                    ui,
-                    dock,
-                    Icon::Folder,
-                    "打开游戏目录",
-                    !self.busy(RequestKind::OpenLocal),
-                    reduced_motion,
-                ) {
-                    self.open_instance_dir(ctx, &inst.id);
-                }
+        let more_h = widgets::control_size_for_ui(ui).height();
+        let gap = 6.0_f32;
+        let btn_w = ((width - more_h - gap * 2.0) * 0.5).floor().max(56.0);
 
-                let mut menu_items = vec![
-                    MenuAction {
-                        id: "new",
-                        icon: Icon::Plus,
-                        label: "新建实例",
-                        danger: false,
-                        enabled: true,
-                    },
-                    MenuAction {
-                        id: "clone",
-                        icon: Icon::CloneIcon,
-                        label: "克隆实例",
-                        danger: false,
-                        enabled: true,
-                    },
-                ];
-                if !installed {
-                    menu_items.push(MenuAction {
-                        id: "install",
-                        icon: Icon::Download,
-                        label: "安装游戏与加载器",
-                        danger: false,
-                        enabled: !self.busy(RequestKind::VersionInstall),
-                    });
-                }
-                menu_items.push(MenuAction {
-                    id: "versions",
-                    icon: Icon::Versions,
-                    label: "浏览官方版本",
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = gap;
+
+            if draw_panel_secondary_btn(
+                ctx,
+                ui,
+                &p,
+                Id::new("home-left-edit-inst"),
+                Icon::Edit,
+                "编辑",
+                "编辑当前实例设置",
+                true,
+                reduced_motion,
+                btn_w,
+                more_h,
+            ) {
+                self.dialogs.open_instance_editor(Some(inst));
+            }
+            if draw_panel_secondary_btn(
+                ctx,
+                ui,
+                &p,
+                Id::new("home-left-open-dir"),
+                Icon::Folder,
+                "目录",
+                "打开实例游戏目录",
+                !self.busy(RequestKind::OpenLocal),
+                reduced_motion,
+                btn_w,
+                more_h,
+            ) {
+                self.open_instance_dir(ctx, &inst.id);
+            }
+
+            let mut menu_items = vec![
+                MenuAction {
+                    id: "new",
+                    icon: Icon::Plus,
+                    label: "新建实例",
                     danger: false,
                     enabled: true,
-                });
+                },
+                MenuAction {
+                    id: "clone",
+                    icon: Icon::CloneIcon,
+                    label: "克隆实例",
+                    danger: false,
+                    enabled: true,
+                },
+            ];
+            if !installed {
                 menu_items.push(MenuAction {
-                    id: "download",
+                    id: "install",
                     icon: Icon::Download,
-                    label: "前往下载中心",
+                    label: "安装游戏与加载器",
                     danger: false,
-                    enabled: true,
+                    enabled: !self.busy(RequestKind::VersionInstall),
                 });
-                menu_items.push(MenuAction {
-                    id: "delete",
-                    icon: Icon::Trash,
-                    label: "删除实例",
-                    danger: true,
-                    enabled: true,
-                });
+            }
+            menu_items.push(MenuAction {
+                id: "instances",
+                icon: Icon::Cube,
+                label: "管理全部实例",
+                danger: false,
+                enabled: true,
+            });
+            menu_items.push(MenuAction {
+                id: "versions",
+                icon: Icon::Versions,
+                label: "浏览官方版本",
+                danger: false,
+                enabled: true,
+            });
+            menu_items.push(MenuAction {
+                id: "delete",
+                icon: Icon::Trash,
+                label: "删除实例",
+                danger: true,
+                enabled: true,
+            });
 
-                if let Some(action) = widgets::overflow_menu_accessible(
-                    ui,
-                    &p,
-                    "home-dock-more-menu",
-                    "",
-                    "更多实例操作",
-                    &menu_items,
-                ) {
-                    match action {
-                        "new" => self.dialogs.open_instance_editor(None),
-                        "clone" => self.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
-                        "install" => self.install_for_instance(ctx, inst),
-                        "versions" => self.page = super::Page::Versions,
-                        "download" => self.page = super::Page::Download,
-                        "delete" => {
-                            self.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone())
-                        }
-                        _ => {}
+            if let Some(action) = widgets::overflow_menu_accessible(
+                ui,
+                &p,
+                "home-panel-more-menu",
+                "",
+                "更多实例操作",
+                &menu_items,
+            ) {
+                match action {
+                    "new" => self.dialogs.open_instance_editor(None),
+                    "clone" => self.dialogs.open_clone(inst.id.clone(), inst.name.clone()),
+                    "install" => self.install_for_instance(ctx, inst),
+                    "instances" => self.page = super::Page::Instances,
+                    "versions" => self.page = super::Page::Versions,
+                    "delete" => {
+                        self.dialogs.open_delete_instance(inst.id.clone(), inst.name.clone())
                     }
+                    _ => {}
                 }
-            },
-        );
+            }
+        });
     }
 
-    fn draw_dock_icon_btn(
-        &self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        dock: &DockStyle,
-        icon: Icon,
-        label: &str,
-        enabled: bool,
-        reduced_motion: bool,
-    ) -> bool {
-        let p = self.palette;
-        let effective = enabled && ui.is_enabled();
-        let side = 36.0_f32;
-        let sense = if effective { Sense::click() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(vec2(side, side), sense);
-        let hovered = effective && resp.hovered();
-        let pressed = effective && resp.is_pointer_button_down_on();
-        let hover_t = dock_anim(ctx, resp.id.with("icon-hover"), hovered, reduced_motion, DOCK_HOVER_ANIM_S);
-        let press_t = dock_anim(ctx, resp.id.with("icon-press"), pressed, reduced_motion, DOCK_PRESS_ANIM_S);
-
-        let fill = if !effective {
-            Color32::TRANSPARENT
-        } else {
-            lerp_color(
-                lerp_color(dock.item_bg, dock.item_hover, hover_t),
-                dock.item_pressed,
-                press_t,
-            )
-        };
-        let border = if !effective {
-            Stroke::new(1.0, p.control_disabled_border())
-        } else if hovered || pressed {
-            Stroke::new(1.0, p.border)
-        } else {
-            Stroke::new(1.0, dock.item_border)
-        };
-        let fg = if !effective {
-            p.faint
-        } else if hovered || pressed {
-            p.text
-        } else {
-            p.muted
-        };
-
-        let ppp = ctx.pixels_per_point();
-        let painter = ui.painter();
-        if fill != Color32::TRANSPARENT {
-            painter.rect_filled(rect, dock.item_radius, fill);
-        }
-        painter.rect_stroke(rect, dock.item_radius, border, StrokeKind::Inside);
-        painter.rect_stroke(
-            rect.expand(1.0),
-            dock.item_radius,
-            widgets::focus_stroke(&p, &resp),
-            StrokeKind::Outside,
-        );
-        let icon_s = 15.0_f32;
-        let ir = Rect::from_min_size(
-            pos2(
-                theme::snap_to_pixel(rect.center().x - icon_s * 0.5, ppp),
-                theme::snap_to_pixel(rect.center().y - icon_s * 0.5, ppp),
-            ),
-            vec2(icon_s, icon_s),
-        );
-        icons::paint(painter, ir, icon, fg);
-
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective, label.to_owned()));
-        let resp = if effective {
-            resp.on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            resp
-        };
-        let clicked = effective && resp.clicked();
-        let _ = resp.on_hover_text(label);
-        clicked
-    }
-
-    fn draw_dock_pill_btn(
-        &self,
-        ctx: &egui::Context,
-        ui: &mut Ui,
-        dock: &DockStyle,
-        icon: Icon,
-        label: &str,
-        enabled: bool,
-        reduced_motion: bool,
-    ) -> bool {
-        let p = self.palette;
-        let effective = enabled && ui.is_enabled();
-        let font_id = TextToken::Aux.font_id(ctx);
-        let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE).size().x);
-        let icon_s = 13.0_f32;
-        let gap = 5.0_f32;
-        let pad_x = 9.0_f32;
-        let h = 28.0_f32;
-        let w = (pad_x * 2.0 + icon_s + gap + text_w).ceil();
-        let sense = if effective { Sense::click() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
-        let hovered = effective && resp.hovered();
-        let pressed = effective && resp.is_pointer_button_down_on();
-        let hover_t = dock_anim(ctx, resp.id.with("pill-hover"), hovered, reduced_motion, DOCK_HOVER_ANIM_S);
-        let press_t = dock_anim(ctx, resp.id.with("pill-press"), pressed, reduced_motion, DOCK_PRESS_ANIM_S);
-
-        let fill = if !effective {
-            p.control_disabled_bg()
-        } else {
-            lerp_color(
-                lerp_color(dock.item_bg, dock.item_hover, hover_t),
-                dock.item_pressed,
-                press_t,
-            )
-        };
-        let border = if !effective {
-            p.control_disabled_border()
-        } else if hovered || pressed {
-            p.border
-        } else {
-            dock.item_border
-        };
-        let fg = if !effective {
-            p.faint
-        } else if hovered || pressed {
-            p.text
-        } else {
-            p.muted
-        };
-        let r = p.control_radius();
-        let ppp = ctx.pixels_per_point();
-        let cy = theme::snap_to_pixel(rect.center().y, ppp);
-        let painter = ui.painter();
-        painter.rect_filled(rect, r, fill);
-        painter.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
-        painter.rect_stroke(rect.expand(1.0), r, widgets::focus_stroke(&p, &resp), StrokeKind::Outside);
-        let ir = Rect::from_min_size(
-            pos2(
-                theme::snap_to_pixel(rect.left() + pad_x, ppp),
-                theme::snap_to_pixel(cy - icon_s * 0.5, ppp),
-            ),
-            vec2(icon_s, icon_s),
-        );
-        icons::paint(painter, ir, icon, fg);
-        painter.text(pos2(ir.right() + gap, cy), Align2::LEFT_CENTER, label, font_id, fg);
-
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective, label.to_owned()));
-        let resp = if effective {
-            resp.on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            resp
-        };
-        effective && resp.clicked()
-    }
-
-    fn draw_dock_hero_cta(
+    fn draw_panel_hero_cta(
         &mut self,
         ctx: &egui::Context,
         ui: &mut Ui,
-        dock: &DockStyle,
         inst: &Instance,
         width: f32,
-        height: f32,
+        cta_h: f32,
         reduced_motion: bool,
     ) {
         let p = self.palette;
@@ -2171,7 +1852,8 @@ impl StarTrailApp {
         let subtitle = if busy {
             "正在执行操作…".to_owned()
         } else {
-            step.dock_subtitle(
+            step.panel_subtitle(
+                inst,
                 self.account.mode,
                 ready,
                 client_id_ok,
@@ -2179,11 +1861,11 @@ impl StarTrailApp {
             )
         };
 
-        if self.draw_dock_cta(
+        if self.draw_panel_cta(
             ctx,
             ui,
             &p,
-            dock,
+            Id::new("home-left-cta-primary"),
             step.icon(),
             step.label(),
             &subtitle,
@@ -2193,7 +1875,7 @@ impl StarTrailApp {
             enabled,
             reduced_motion,
             width,
-            height,
+            cta_h,
         ) {
             match step {
                 HeroAction::Stop => self.stop_instance(ctx, &inst.id),
@@ -2207,15 +1889,17 @@ impl StarTrailApp {
                 HeroAction::Launch => self.launch_instance(ctx, inst),
             }
         }
+
+
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_dock_cta(
+    fn draw_panel_cta(
         &self,
         ctx: &egui::Context,
         ui: &mut Ui,
         p: &Palette,
-        dock: &DockStyle,
+        anim_id: Id,
         kind: Icon,
         heading: &str,
         subtitle: &str,
@@ -2232,8 +1916,8 @@ impl StarTrailApp {
         let (rect, resp) = ui.allocate_exact_size(vec2(width, height), sense);
         let hovered = effective && resp.hovered();
         let pressed = effective && resp.is_pointer_button_down_on();
-        let hover_t = dock_anim(ctx, resp.id.with("cta-hover"), hovered, reduced_motion, DOCK_CTA_ANIM_S);
-        let press_t = dock_anim(ctx, resp.id.with("cta-press"), pressed, reduced_motion, DOCK_PRESS_ANIM_S);
+        let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_CTA_S);
+        let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
 
         let (base_fill, hover_fill, press_fill) = if danger_mode {
             (p.danger, p.danger_hover(), p.danger_pressed())
@@ -2253,18 +1937,26 @@ impl StarTrailApp {
         let sub_fg = if !effective {
             p.faint
         } else {
-            theme::blend(fg, fill, 0.20)
+            theme::blend(fg, fill, 0.22)
         };
 
-        let radius = dock.item_radius;
-        let icon_s = 17.0_f32;
+        let radius = if p.radius <= 0.5 {
+            CornerRadius::same(0)
+        } else {
+            CornerRadius::same(p.radius.clamp(6.0, 12.0).round() as u8)
+        };
+        let icon_s = 16.0_f32;
         let gap = 10.0_f32;
         let pad_x = 14.0_f32;
         let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(24.0);
         let head_font = TextToken::CardTitle.font_id(ctx);
         let sub_font = TextToken::Caption.font_id(ctx);
         let head_shown = widgets::elide_string(ui, heading, head_font.clone(), text_budget);
-        let head_w = ui.fonts_mut(|f| f.layout_no_wrap(head_shown.clone(), head_font.clone(), fg).size().x);
+        let head_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(head_shown.clone(), head_font.clone(), fg)
+                .size()
+                .x
+        });
         let sub_shown = if subtitle.is_empty() {
             String::new()
         } else {
@@ -2273,7 +1965,11 @@ impl StarTrailApp {
         let sub_w = if sub_shown.is_empty() {
             0.0
         } else {
-            ui.fonts_mut(|f| f.layout_no_wrap(sub_shown.clone(), sub_font.clone(), sub_fg).size().x)
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(sub_shown.clone(), sub_font.clone(), sub_fg)
+                    .size()
+                    .x
+            })
         };
         let content_w = icon_s + gap + head_w.max(sub_w);
         let ppp = ctx.pixels_per_point();
@@ -2298,38 +1994,42 @@ impl StarTrailApp {
                 StrokeKind::Inside,
             );
         } else {
-            // 顶部极细高光线，强化主按钮作为全屏唯一核心视觉锚点的层次
             let inset = (radius.nw as f32).max(4.0).min(rect.width() * 0.25);
             let hy = theme::snap_stroke_center(rect.top() + 1.0, ppp);
             painter.line_segment(
                 [pos2(rect.left() + inset, hy), pos2(rect.right() - inset, hy)],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 48)),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if p.is_dark { 38 } else { 52 }),
+                ),
             );
             if attention_mode {
                 let dot_c = pos2(rect.right() - 10.0, rect.top() + 10.0);
-                painter.circle_filled(dot_c, 3.2, theme::readable_on(fill, p.warn));
+                painter.circle_filled(dot_c, 3.0, theme::readable_on(fill, p.warn));
             }
         }
-        painter.rect_stroke(
-            rect.expand(1.5),
-            radius,
-            widgets::focus_stroke(p, &resp),
-            StrokeKind::Outside,
-        );
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                radius,
+                widgets::focus_stroke(p, &resp),
+                StrokeKind::Outside,
+            );
+        }
 
         icons::paint(painter, icon_r, kind, fg);
         if sub_shown.is_empty() {
             painter.text(pos2(text_x, cy), Align2::LEFT_CENTER, &head_shown, head_font, fg);
         } else {
             painter.text(
-                pos2(text_x, theme::snap_to_pixel(cy - 8.5, ppp)),
+                pos2(text_x, theme::snap_to_pixel(cy - 9.0, ppp)),
                 Align2::LEFT_CENTER,
                 &head_shown,
                 head_font,
                 fg,
             );
             painter.text(
-                pos2(text_x, theme::snap_to_pixel(cy + 9.0, ppp)),
+                pos2(text_x, theme::snap_to_pixel(cy + 9.5, ppp)),
                 Align2::LEFT_CENTER,
                 &sub_shown,
                 sub_font,
@@ -2351,6 +2051,1822 @@ impl StarTrailApp {
         }
         clicked
     }
+
+    // ------------------------------------------------------------------------
+    // 右侧独立滚动自定义主页（页眉 + 自定义菜单 + 快捷入口 + 最近实例 + 任务动态）
+    // ------------------------------------------------------------------------
+
+    fn draw_home_right_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        right_rect: Rect,
+        split: HomeSplitLayout,
+        reduced_motion: bool,
+    ) {
+        let has_wallpaper = self.paint_right_panel_backdrop(ctx, ui.painter(), right_rect);
+
+        let mut right_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+
+        let mut customize_btn_rect = Rect::NOTHING;
+        let mut toggled_customize_this_frame = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("home-right-scroll")
+            .max_height(right_rect.height().max(40.0))
+            .auto_shrink([false, false])
+            .show(&mut right_ui, |ui| {
+                Frame::default()
+                    .inner_margin(Margin::symmetric(
+                        split.right_pad_x as i8,
+                        split.right_pad_y as i8,
+                    ))
+                    .show(ui, |ui| {
+                        let net_w = ui.available_width().max(180.0);
+                        let content_w = net_w.min(MAX_HOME_RIGHT_CONTENT_W);
+                        let extra_left = ((net_w - content_w) * 0.5).floor().max(0.0);
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if extra_left > 0.5 {
+                                ui.add_space(extra_left);
+                            }
+                            ui.allocate_ui_with_layout(
+                                vec2(content_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(content_w);
+                                    ui.set_max_width(content_w);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                                    let (btn_rect, clicked) = self.draw_right_header(
+                                        ctx,
+                                        ui,
+                                        content_w,
+                                        has_wallpaper,
+                                        reduced_motion,
+                                    );
+                                    customize_btn_rect = btn_rect;
+                                    toggled_customize_this_frame = clicked;
+
+                                    let section_gap = if split.compact_height { 16.0 } else { 20.0 };
+                                    ui.add_space(section_gap);
+
+                                    let sections = self.settings.home_sections;
+                                    let mut shown_any = false;
+
+                                    if sections.shortcuts {
+                                        self.draw_right_shortcuts_section(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        shown_any = true;
+                                    }
+
+                                    if sections.recent_instances {
+                                        if shown_any {
+                                            ui.add_space(section_gap);
+                                        }
+                                        self.draw_right_recent_instances_section(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        shown_any = true;
+                                    }
+
+                                    if sections.tasks {
+                                        if shown_any {
+                                            ui.add_space(section_gap);
+                                        }
+                                        self.draw_right_tasks_section(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        shown_any = true;
+                                    }
+
+                                    if !shown_any {
+                                        let open_pop = self.draw_right_all_hidden_empty(
+                                            ctx,
+                                            ui,
+                                            content_w,
+                                            reduced_motion,
+                                        );
+                                        if open_pop {
+                                            self.home.customize_open = true;
+                                            self.home.sections_draft =
+                                                Some(self.settings.home_sections);
+                                            toggled_customize_this_frame = true;
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if self.home.customize_open && !toggled_customize_this_frame {
+            self.draw_home_customize_popover(ctx, customize_btn_rect, reduced_motion);
+        }
+    }
+
+    fn draw_right_header(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        has_wallpaper: bool,
+        reduced_motion: bool,
+    ) -> (Rect, bool) {
+        let p = self.palette;
+        let running_n = self.active_running_count();
+        let inst_n = self.instances.len();
+        let ver_n = self.installed_versions.len();
+        let summary = if running_n > 0 {
+            format!("{running_n} 个实例运行中 · 共 {inst_n} 个本地实例")
+        } else if inst_n > 0 {
+            format!("共 {inst_n} 个本地实例 · {ver_n} 个已安装版本")
+        } else {
+            "本地工作区就绪 · 创建实例即可开始游玩".to_owned()
+        };
+        let saving_sections =
+            self.home.sections_pending.is_some() && self.busy(RequestKind::SettingsSave);
+        let is_open = self.home.customize_open;
+
+        let mut btn_rect = Rect::NOTHING;
+        let mut clicked = false;
+
+        let draw_inner = |ui: &mut Ui, inner_w: f32, btn_rect: &mut Rect, clicked: &mut bool| {
+            let btn_reserve = if saving_sections { 164.0 } else { 112.0 };
+            let title_w = (inner_w - btn_reserve - 12.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(
+                    vec2(title_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(title_w);
+                        ui.set_max_width(title_w);
+                        ui.label(TextToken::PageTitle.rich_text(ctx, "主页").color(p.text));
+                        ui.add_space(2.0);
+                        let aux_font = TextToken::Aux.font_id(ctx);
+                        let shown = widgets::elide_string(ui, &summary, aux_font, title_w);
+                        let lbl = ui.label(TextToken::Aux.rich_text(ctx, &shown).color(p.muted));
+                        if shown != summary {
+                            let _ = lbl.on_hover_text(&summary);
+                        }
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, c) = draw_customize_trigger_btn(
+                        ctx,
+                        ui,
+                        &p,
+                        is_open,
+                        reduced_motion,
+                    );
+                    *btn_rect = r;
+                    *clicked = c;
+                    if saving_sections {
+                        ui.label(TextToken::Caption.rich_text(ctx, "保存中…").color(p.accent));
+                    }
+                });
+            });
+        };
+
+        if has_wallpaper {
+            right_card_frame(&p)
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    let inner_w = (width - 32.0).max(140.0);
+                    ui.set_width(inner_w);
+                    draw_inner(ui, inner_w, &mut btn_rect, &mut clicked);
+                });
+        } else {
+            draw_inner(ui, width, &mut btn_rect, &mut clicked);
+        }
+
+        if clicked {
+            self.home.customize_open = !self.home.customize_open;
+            if self.home.customize_open {
+                self.home.sections_draft = Some(self.settings.home_sections);
+            }
+            ctx.request_repaint();
+        }
+        (btn_rect, clicked)
+    }
+
+    fn draw_home_customize_popover(
+        &mut self,
+        ctx: &egui::Context,
+        anchor_rect: Rect,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let saved = self.settings.home_sections;
+        let mut draft = self.home.sections_draft.unwrap_or(saved);
+        let save_busy = self.busy(RequestKind::SettingsSave);
+        let defaults = HomeSections::default();
+
+        let screen = ctx.content_rect();
+        let pop_w = 288.0_f32.min((screen.width() - 16.0).max(210.0));
+        let est_h = 256.0_f32;
+        let anchor_right = if anchor_rect.is_positive() && anchor_rect.max.x.is_finite() {
+            anchor_rect.right()
+        } else {
+            screen.right() - 16.0
+        };
+        let anchor_bottom = if anchor_rect.is_positive() && anchor_rect.max.y.is_finite() {
+            anchor_rect.bottom()
+        } else {
+            screen.top() + 56.0
+        };
+        let x = (anchor_right - pop_w).clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        );
+        let y = (anchor_bottom + 6.0).clamp(
+            screen.top() + 8.0,
+            (screen.bottom() - est_h - 8.0).max(screen.top() + 8.0),
+        );
+
+        let mut action: Option<CustomizeAction> = None;
+
+        let area_resp = egui::Area::new(Id::new("startrail-home-customize-popup"))
+            .fixed_pos(pos2(x, y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle }))
+                    .corner_radius(p.card_radius())
+                    .inner_margin(Margin::same(14))
+                    .shadow(Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.is_dark { 112 } else { 36 }),
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = (pop_w - 28.0).max(160.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        ui.label(TextToken::CardTitle.rich_text(ctx, "自定义主页").color(p.text));
+                        ui.add_space(2.0);
+                        ui.label(
+                            TextToken::Caption.layout_job(
+                                ctx,
+                                "显示或隐藏右侧本地内容区块，点击「应用」后持久化保存。",
+                                p.muted,
+                                inner_w,
+                            ),
+                        );
+                        ui.add_space(10.0);
+                        widgets::hairline(ui, &p);
+                        ui.add_space(6.0);
+
+                        draw_customize_toggle_row(
+                            ctx,
+                            ui,
+                            &p,
+                            Id::new("home-sec-shortcuts"),
+                            "快捷入口",
+                            "实例、下载、版本与设置直达",
+                            &mut draft.shortcuts,
+                            !save_busy,
+                            reduced_motion,
+                            inner_w,
+                        );
+                        ui.add_space(4.0);
+                        draw_customize_toggle_row(
+                            ctx,
+                            ui,
+                            &p,
+                            Id::new("home-sec-recent"),
+                            "最近实例",
+                            "当前与近期游玩的实例摘要",
+                            &mut draft.recent_instances,
+                            !save_busy,
+                            reduced_motion,
+                            inner_w,
+                        );
+                        ui.add_space(4.0);
+                        draw_customize_toggle_row(
+                            ctx,
+                            ui,
+                            &p,
+                            Id::new("home-sec-tasks"),
+                            "任务动态",
+                            "安装、下载与整合包导入进度",
+                            &mut draft.tasks,
+                            !save_busy,
+                            reduced_motion,
+                            inner_w,
+                        );
+
+                        ui.add_space(8.0);
+                        widgets::hairline(ui, &p);
+                        ui.add_space(8.0);
+
+                        let status_text = if save_busy {
+                            "正在保存主页配置…"
+                        } else if draft != saved {
+                            "有未应用的更改"
+                        } else {
+                            "已与本地配置同步"
+                        };
+                        let status_col = if save_busy {
+                            p.accent
+                        } else if draft != saved {
+                            p.muted
+                        } else {
+                            p.faint
+                        };
+                        ui.label(TextToken::Caption.rich_text(ctx, status_text).color(status_col));
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            ui.set_width(inner_w);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if widgets::primary_btn(
+                                    ui,
+                                    &p,
+                                    "应用",
+                                    !save_busy && draft != saved,
+                                ) {
+                                    action = Some(CustomizeAction::Apply(draft));
+                                }
+                                if widgets::ghost_btn(
+                                    ui,
+                                    &p,
+                                    "恢复默认",
+                                    !save_busy && (draft != defaults || saved != defaults),
+                                ) {
+                                    action = Some(CustomizeAction::Reset);
+                                }
+                            });
+                        });
+                    });
+            });
+
+        self.home.sections_draft = Some(draft);
+
+        match action {
+            Some(CustomizeAction::Apply(next)) => {
+                self.save_home_sections(ctx, next);
+            }
+            Some(CustomizeAction::Reset) => {
+                self.home.sections_draft = Some(defaults);
+                if saved != defaults {
+                    self.save_home_sections(ctx, defaults);
+                }
+            }
+            None => {}
+        }
+
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|pos| {
+                    !area_resp.response.rect.contains(pos) && !anchor_rect.contains(pos)
+                })
+        });
+        if esc || clicked_outside {
+            self.home.customize_open = false;
+        }
+    }
+
+    fn draw_right_shortcuts_section(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        ui.label(TextToken::Badge.rich_text(ctx, "快捷入口").color(p.muted));
+        ui.add_space(8.0);
+
+        let inst_sub = if self.instances.is_empty() {
+            "新建与管理实例".to_owned()
+        } else {
+            format!("共 {} 个实例", self.instances.len())
+        };
+        let ver_sub = if self.installed_versions.is_empty() {
+            "浏览官方版本".to_owned()
+        } else {
+            format!("已装 {} 个版本", self.installed_versions.len())
+        };
+        let items: [(Icon, &str, String, super::Page); 4] = [
+            (Icon::Cube, "实例管理", inst_sub, super::Page::Instances),
+            (
+                Icon::Download,
+                "下载中心",
+                "模组、光影与整合包".to_owned(),
+                super::Page::Download,
+            ),
+            (Icon::Versions, "版本管理", ver_sub, super::Page::Versions),
+            (
+                Icon::Settings,
+                "启动器设置",
+                "外观、Java 与账号".to_owned(),
+                super::Page::Settings,
+            ),
+        ];
+
+        let cols = if width >= 620.0 { 4 } else { 2 };
+        let gap = if cols == 4 { 12.0 } else { 10.0 };
+        let tile_w = ((width - gap * (cols - 1) as f32) / cols as f32)
+            .floor()
+            .max(110.0);
+        let tile_h = if cols == 4 { 66.0 } else { 62.0 };
+
+        let mut nav_target: Option<super::Page> = None;
+        for (row_idx, chunk) in items.chunks(cols).enumerate() {
+            if row_idx > 0 {
+                ui.add_space(gap);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (col_idx, (icon, title, subtitle, page)) in chunk.iter().enumerate() {
+                    let idx = row_idx * cols + col_idx;
+                    if draw_shortcut_tile(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-shortcut-tile").with(idx),
+                        *icon,
+                        title,
+                        subtitle,
+                        tile_w,
+                        tile_h,
+                        reduced_motion,
+                    ) {
+                        nav_target = Some(*page);
+                    }
+                }
+            });
+        }
+        if let Some(target) = nav_target {
+            self.page = target;
+        }
+    }
+
+    fn draw_right_recent_instances_section(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let total = self.instances.len();
+        let mut open_all = false;
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.label(TextToken::Badge.rich_text(ctx, "最近实例").color(p.muted));
+            if total > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let all_label = format!("查看全部 ({total})");
+                    if draw_quiet_inline_link(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-recent-view-all"),
+                        Some(Icon::ChevronRight),
+                        &all_label,
+                        "前往实例管理查看全部实例",
+                        true,
+                        reduced_motion,
+                    ) {
+                        open_all = true;
+                    }
+                });
+            }
+        });
+        if open_all {
+            self.page = super::Page::Instances;
+        }
+        ui.add_space(8.0);
+
+        let recent = recent_home_instances(&self.instances, self.selected_instance.as_deref(), 3);
+        let selected_id = self.selected_instance.clone();
+        let dir_summary_for = self.home.dir_summary_for.clone();
+        let dir_summary = self.home.dir_summary.clone();
+        let mut action: Option<RecentInstanceAction> = None;
+
+        right_card_frame(&p).show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            if recent.is_empty() {
+                Frame::default()
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        let inner_w = (width - 32.0).max(140.0);
+                        ui.set_width(inner_w);
+                        let stacked = inner_w < 420.0;
+                        let draw_copy = |ui: &mut Ui, copy_w: f32| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let (br, _) =
+                                    ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                                ui.painter().rect_filled(br, p.control_radius(), p.surface_alt);
+                                icons::paint(ui.painter(), br.shrink(8.0), Icon::Cube, p.muted);
+                                let tw = (copy_w - 48.0).max(80.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        TextToken::BodyStrong
+                                            .layout_job(ctx, "暂无实例记录", p.text, tw),
+                                    );
+                                    ui.label(
+                                        TextToken::Caption.layout_job(
+                                            ctx,
+                                            "新建游戏实例或前往下载中心导入整合包，完成后会在此展示最近使用摘要。",
+                                            p.muted,
+                                            tw,
+                                        ),
+                                    );
+                                });
+                            });
+                        };
+                        let draw_btns = |ui: &mut Ui, act: &mut Option<RecentInstanceAction>| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                if icons::quiet_button(ui, Icon::Plus, "新建实例", &p, true) {
+                                    *act = Some(RecentInstanceAction::OpenNew);
+                                }
+                                if icons::quiet_button(ui, Icon::Download, "下载中心", &p, true) {
+                                    *act = Some(RecentInstanceAction::OpenDownload);
+                                }
+                            });
+                        };
+                        if stacked {
+                            draw_copy(ui, inner_w);
+                            ui.add_space(10.0);
+                            draw_btns(ui, &mut action);
+                        } else {
+                            let btn_reserve = 196.0_f32;
+                            let copy_w = (inner_w - btn_reserve - 12.0).max(140.0);
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                ui.allocate_ui_with_layout(
+                                    vec2(copy_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(copy_w);
+                                        draw_copy(ui, copy_w);
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    draw_btns(ui, &mut action);
+                                });
+                            });
+                        }
+                    });
+                return;
+            }
+
+            let recent_len = recent.len();
+            for (idx, item) in recent.iter().enumerate() {
+                if idx > 0 {
+                    paint_inset_hairline(ui, &p, 12.0);
+                }
+                let is_selected = selected_id.as_deref() == Some(item.id.as_str());
+                let running = self.is_running(&item.id);
+                let installed = instance_installed(&self.installed_versions, item);
+                let mod_count = if is_selected
+                    && dir_summary_for.as_deref() == Some(item.id.as_str())
+                {
+                    dir_summary
+                        .as_ref()
+                        .filter(|s| s.exists && s.mod_count > 0)
+                        .map(|s| s.mod_count)
+                } else {
+                    None
+                };
+                if let Some(row_act) = draw_recent_instance_row(
+                    ctx,
+                    ui,
+                    &p,
+                    item,
+                    is_selected,
+                    idx == 0,
+                    idx + 1 == recent_len,
+                    running,
+                    installed,
+                    mod_count,
+                    width,
+                    reduced_motion,
+                ) {
+                    action = Some(row_act);
+                }
+            }
+        });
+
+        match action {
+            Some(RecentInstanceAction::Select(id)) => self.select_instance(ctx, &id),
+            Some(RecentInstanceAction::Edit(inst)) => {
+                self.select_instance(ctx, &inst.id);
+                self.dialogs.open_instance_editor(Some(&inst));
+            }
+            Some(RecentInstanceAction::OpenNew) => self.dialogs.open_instance_editor(None),
+            Some(RecentInstanceAction::OpenDownload) => self.page = super::Page::Download,
+            None => {}
+        }
+    }
+
+    fn draw_right_tasks_section(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        reduced_motion: bool,
+    ) {
+        let p = self.palette;
+        let active_n = self.active_task_count();
+        let has_finished = self.tasks.iter().any(|t| {
+            matches!(
+                t.status,
+                TaskStatus::Done | TaskStatus::Error | TaskStatus::Cancelled
+            )
+        });
+        let total_tasks = self.tasks.len();
+
+        let mut clear_finished = false;
+        let mut open_download = false;
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(TextToken::Badge.rich_text(ctx, "任务动态").color(p.muted));
+            if active_n > 0 {
+                widgets::badge(ui, &p, format!("{active_n} 进行中"), Some(p.accent));
+            }
+            if total_tasks > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if draw_quiet_inline_link(
+                        ctx,
+                        ui,
+                        &p,
+                        Id::new("home-tasks-view-all"),
+                        Some(Icon::ChevronRight),
+                        "下载中心",
+                        "在下载中心查看全部任务",
+                        true,
+                        reduced_motion,
+                    ) {
+                        open_download = true;
+                    }
+                    if has_finished
+                        && draw_quiet_inline_link(
+                            ctx,
+                            ui,
+                            &p,
+                            Id::new("home-tasks-clear-finished"),
+                            None,
+                            "清除已完成",
+                            "清除已完成或失败的任务记录",
+                            true,
+                            reduced_motion,
+                        )
+                    {
+                        clear_finished = true;
+                    }
+                });
+            }
+        });
+        if open_download {
+            self.page = super::Page::Download;
+        }
+        if clear_finished {
+            self.service.tasks.clear_finished();
+            self.tasks = self.service.tasks.list();
+        }
+        ui.add_space(8.0);
+
+        let top_tasks = headline_tasks(&self.tasks, 3);
+        let remaining = self.tasks.len().saturating_sub(top_tasks.len());
+        let mut task_action: Option<HomeTaskAction> = None;
+
+        right_card_frame(&p).show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            if top_tasks.is_empty() {
+                Frame::default()
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        let inner_w = (width - 32.0).max(140.0);
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let (br, _) =
+                                ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            ui.painter().rect_filled(br, p.control_radius(), p.surface_alt);
+                            icons::paint(ui.painter(), br.shrink(8.0), Icon::Check, p.faint);
+                            let tw = (inner_w - 44.0).max(80.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    TextToken::BodyStrong.layout_job(
+                                        ctx,
+                                        "当前无进行中的后台任务",
+                                        p.text,
+                                        tw,
+                                    ),
+                                );
+                                ui.label(
+                                    TextToken::Caption.layout_job(
+                                        ctx,
+                                        "安装版本、下载模组或导入整合包时，实时进度与错误会显示在这里。",
+                                        p.muted,
+                                        tw,
+                                    ),
+                                );
+                            });
+                        });
+                    });
+                return;
+            }
+
+            for (idx, task) in top_tasks.iter().enumerate() {
+                if idx > 0 {
+                    paint_inset_hairline(ui, &p, 14.0);
+                }
+                if let Some(act) = draw_home_task_row(ctx, ui, &p, task, width) {
+                    task_action = Some(act);
+                }
+            }
+
+            if remaining > 0 {
+                paint_inset_hairline(ui, &p, 14.0);
+                Frame::default()
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            TextToken::Caption
+                                .rich_text(
+                                    ctx,
+                                    format!("另有 {remaining} 项任务记录，可在下载中心查看完整列表"),
+                                )
+                                .color(p.faint),
+                        );
+                    });
+            }
+        });
+
+        match task_action {
+            Some(HomeTaskAction::Cancel(id)) => {
+                if !self.service.tasks.cancel(&id) {
+                    self.notify_err("该任务当前无法取消（core 拒绝）");
+                }
+            }
+            Some(HomeTaskAction::Retry(id)) => {
+                if self.service.tasks.retry(&id).is_none() {
+                    self.notify_err("该任务当前无法重试（core 拒绝）");
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn draw_right_all_hidden_empty(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        width: f32,
+        _reduced_motion: bool,
+    ) -> bool {
+        let p = self.palette;
+        let save_busy = self.busy(RequestKind::SettingsSave);
+        let mut open_customize = false;
+        let mut restore_defaults = false;
+
+        right_card_frame(&p)
+            .inner_margin(Margin::symmetric(20, 24))
+            .show(ui, |ui| {
+                let inner_w = (width - 40.0).max(160.0);
+                ui.set_width(inner_w);
+                ui.vertical_centered(|ui| {
+                    let (br, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    ui.painter().rect_filled(br, p.card_radius(), p.surface_alt);
+                    icons::paint(ui.painter(), br.shrink(11.0), Icon::Sliders, p.muted);
+                    ui.add_space(12.0);
+                    ui.label(
+                        TextToken::CardTitle
+                            .rich_text(ctx, "主页内容区块已全部隐藏")
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        TextToken::Aux
+                            .rich_text(ctx, "点击右上角「自定义主页」可按需重新显示本地模块。")
+                            .color(p.muted),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if icons::compact_button(ui, Icon::Sliders, "打开自定义", &p, false, true) {
+                            open_customize = true;
+                        }
+                        if widgets::primary_btn(ui, &p, "恢复默认", !save_busy) {
+                            restore_defaults = true;
+                        }
+                    });
+                });
+            });
+
+        if restore_defaults {
+            let defaults = HomeSections::default();
+            self.home.sections_draft = Some(defaults);
+            self.save_home_sections(ctx, defaults);
+        }
+        open_customize
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 首页精炼本地基础绘图辅助（统一 4px 栅格、色板驱动、150–200ms 过渡、完整焦点与无障碍）
+// ----------------------------------------------------------------------------
+
+fn draw_spec_kv_row(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    width: f32,
+    height: f32,
+    label: &str,
+    value: &str,
+    value_token: TextToken,
+    value_color: Color32,
+    dot_color: Option<Color32>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let ppp = ctx.pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let key_font = TextToken::Caption.font_id(ctx);
+    let val_font = value_token.font_id(ctx);
+    let key_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), key_font.clone(), p.muted)
+            .size()
+            .x
+    });
+    let dot_space = if dot_color.is_some() { 10.0 } else { 0.0 };
+    let val_budget = (width - key_w - 12.0 - dot_space).max(36.0);
+    let shown_val = widgets::elide_string(ui, value, val_font.clone(), val_budget);
+    let val_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(shown_val.clone(), val_font.clone(), value_color)
+            .size()
+            .x
+    });
+
+    let painter = ui.painter();
+    painter.text(pos2(rect.left(), cy), Align2::LEFT_CENTER, label, key_font, p.muted);
+    painter.text(
+        pos2(rect.right(), cy),
+        Align2::RIGHT_CENTER,
+        &shown_val,
+        val_font,
+        value_color,
+    );
+    if let Some(dot) = dot_color {
+        let dot_x = theme::snap_to_pixel(rect.right() - val_w - 7.0, ppp);
+        if dot_x > rect.left() + key_w + 4.0 {
+            painter.circle_filled(pos2(dot_x, cy), 2.8, dot);
+        }
+    }
+    if shown_val != value {
+        let _ = resp.on_hover_text(format!("{label}：{value}"));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_secondary_btn(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    anim_id: Id,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+    reduced_motion: bool,
+    width: f32,
+    height: f32,
+) -> bool {
+    let effective = enabled && ui.is_enabled();
+    let sense = if effective { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), sense);
+    let hovered = effective && resp.hovered();
+    let pressed = effective && resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
+
+    let fill = if !effective {
+        p.control_disabled_bg()
+    } else {
+        lerp_color(
+            lerp_color(panel_inset_fill(p), panel_inset_hover(p), hover_t),
+            panel_inset_pressed(p),
+            press_t,
+        )
+    };
+    let border = if !effective {
+        p.control_disabled_border()
+    } else {
+        lerp_color(p.border_subtle, p.border, hover_t.max(press_t))
+    };
+    let fg = if !effective {
+        p.faint
+    } else if hovered || pressed {
+        p.text
+    } else {
+        p.muted
+    };
+
+    let radius = p.control_radius();
+    let icon_s = 13.5_f32;
+    let gap = 5.0_f32;
+    let pad_x = 8.0_f32;
+    let font_id = TextToken::Aux.font_id(ctx);
+    let text_budget = (rect.width() - pad_x * 2.0 - icon_s - gap).max(16.0);
+    let shown = widgets::elide_string(ui, label, font_id.clone(), text_budget);
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), font_id.clone(), fg).size().x);
+    let content_w = icon_s + gap + text_w;
+    let ppp = ctx.pixels_per_point();
+    let start_x = theme::snap_to_pixel(
+        (rect.center().x - content_w * 0.5).max(rect.left() + pad_x),
+        ppp,
+    );
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.0),
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Outside,
+        );
+    }
+    let ir = Rect::from_min_size(
+        pos2(start_x, theme::snap_to_pixel(cy - icon_s * 0.5, ppp)),
+        vec2(icon_s, icon_s),
+    );
+    icons::paint(painter, ir, icon, fg);
+    painter.text(pos2(ir.right() + gap, cy), Align2::LEFT_CENTER, &shown, font_id, fg);
+
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective, label.to_owned()));
+    let resp = if effective {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let clicked = effective && resp.clicked();
+    if !tooltip.is_empty() {
+        let _ = resp.on_hover_text(tooltip);
+    }
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quiet_inline_link(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    anim_id: Id,
+    icon: Option<Icon>,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+    reduced_motion: bool,
+) -> bool {
+    let effective = enabled && ui.is_enabled();
+    let font_id = TextToken::Caption.font_id(ctx);
+    let text_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let icon_s = 12.0_f32;
+    let gap = if icon.is_some() { 4.0 } else { 0.0 };
+    let pad_x = 6.0_f32;
+    let h = 22.0_f32;
+    let w = (pad_x * 2.0 + if icon.is_some() { icon_s } else { 0.0 } + gap + text_w).ceil();
+    let sense = if effective { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
+    let hovered = effective && resp.hovered();
+    let pressed = effective && resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+
+    let fill = if !effective {
+        Color32::TRANSPARENT
+    } else if pressed {
+        p.control_pressed()
+    } else if hover_t > 0.01 {
+        lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !effective {
+        p.faint
+    } else if hovered || pressed {
+        p.accent
+    } else {
+        p.muted
+    };
+
+    let radius = p.compact_radius();
+    let ppp = ctx.pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.0),
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Outside,
+        );
+    }
+
+    let trailing_chevron = icon == Some(Icon::ChevronRight);
+    if let Some(kind) = icon {
+        if trailing_chevron {
+            painter.text(pos2(rect.left() + pad_x, cy), Align2::LEFT_CENTER, label, font_id, fg);
+            let ir = Rect::from_min_size(
+                pos2(
+                    theme::snap_to_pixel(rect.right() - pad_x - icon_s, ppp),
+                    theme::snap_to_pixel(cy - icon_s * 0.5, ppp),
+                ),
+                vec2(icon_s, icon_s),
+            );
+            icons::paint(painter, ir, kind, fg);
+        } else {
+            let ir = Rect::from_min_size(
+                pos2(
+                    theme::snap_to_pixel(rect.left() + pad_x, ppp),
+                    theme::snap_to_pixel(cy - icon_s * 0.5, ppp),
+                ),
+                vec2(icon_s, icon_s),
+            );
+            icons::paint(painter, ir, kind, fg);
+            painter.text(pos2(ir.right() + gap, cy), Align2::LEFT_CENTER, label, font_id, fg);
+        }
+    } else {
+        painter.text(pos2(rect.center().x, cy), Align2::CENTER_CENTER, label, font_id, fg);
+    }
+
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, effective, label.to_owned()));
+    let resp = if effective {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    let clicked = effective && resp.clicked();
+    if !tooltip.is_empty() {
+        let _ = resp.on_hover_text(tooltip);
+    }
+    clicked
+}
+
+fn draw_customize_trigger_btn(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    is_open: bool,
+    reduced_motion: bool,
+) -> (Rect, bool) {
+    let label = "自定义主页";
+    let font_id = TextToken::Aux.font_id(ctx);
+    let text_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let icon_s = 13.5_f32;
+    let gap = 6.0_f32;
+    let pad_x = 10.0_f32;
+    let h = 30.0_f32;
+    let w = (pad_x * 2.0 + icon_s + gap + text_w).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_t = home_anim(
+        ctx,
+        Id::new("home-customize-btn-hover"),
+        hovered || is_open,
+        reduced_motion,
+        ANIM_HOVER_S,
+    );
+    let press_t = home_anim(
+        ctx,
+        Id::new("home-customize-btn-press"),
+        pressed,
+        reduced_motion,
+        ANIM_PRESS_S,
+    );
+
+    let fill = if is_open {
+        lerp_color(p.accent_soft, p.accent_soft_pressed(), press_t)
+    } else {
+        lerp_color(
+            lerp_color(p.surface, p.control_hover(), hover_t),
+            p.control_pressed(),
+            press_t,
+        )
+    };
+    let border = if is_open {
+        p.control_border_selected()
+    } else {
+        lerp_color(p.border_subtle, p.border, hover_t.max(press_t))
+    };
+    let fg = if is_open {
+        p.accent_soft_text
+    } else if hovered || pressed {
+        p.text
+    } else {
+        p.muted
+    };
+    let icon_col = if is_open {
+        theme::readable_on(fill, p.accent)
+    } else {
+        fg
+    };
+
+    let radius = p.control_radius();
+    let ppp = ctx.pixels_per_point();
+    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Outside,
+        );
+    }
+    let ir = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(rect.left() + pad_x, ppp),
+            theme::snap_to_pixel(cy - icon_s * 0.5, ppp),
+        ),
+        vec2(icon_s, icon_s),
+    );
+    icons::paint(painter, ir, Icon::Sliders, icon_col);
+    painter.text(pos2(ir.right() + gap, cy), Align2::LEFT_CENTER, label, font_id, fg);
+
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label.to_owned()));
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("显示或隐藏右侧主页内容区块");
+    (rect, resp.clicked())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_customize_toggle_row(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    id: Id,
+    title: &str,
+    desc: &str,
+    on: &mut bool,
+    enabled: bool,
+    reduced_motion: bool,
+    width: f32,
+) {
+    let row_h = 44.0_f32;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), sense);
+    if enabled && resp.clicked() {
+        *on = !*on;
+    }
+
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, id.with("row-hover"), hovered, reduced_motion, ANIM_HOVER_S);
+    let toggle_t = home_anim(ctx, id.with("toggle-on"), *on, reduced_motion, ANIM_TOGGLE_S);
+
+    let row_fill = if !enabled {
+        Color32::TRANSPARENT
+    } else if pressed {
+        p.control_pressed()
+    } else if hover_t > 0.01 {
+        lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let radius = p.compact_radius();
+    let ppp = ctx.pixels_per_point();
+
+    let track_w = 38.0_f32;
+    let track_h = 20.0_f32;
+    let track_rect = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(rect.right() - 6.0 - track_w, ppp),
+            theme::snap_to_pixel(rect.center().y - track_h * 0.5, ppp),
+        ),
+        vec2(track_w, track_h),
+    );
+    let text_x = rect.left() + 6.0;
+    let text_budget = (track_rect.left() - text_x - 10.0).max(40.0);
+    let title_font = TextToken::BodyStrong.font_id(ctx);
+    let desc_font = TextToken::Caption.font_id(ctx);
+    let shown_title = widgets::elide_string(ui, title, title_font.clone(), text_budget);
+    let shown_desc = widgets::elide_string(ui, desc, desc_font.clone(), text_budget);
+
+    let painter = ui.painter();
+    if row_fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, row_fill);
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Inside,
+        );
+    }
+
+    let title_col = if enabled { p.text } else { p.faint };
+    let desc_col = if enabled { p.muted } else { p.faint };
+    painter.text(
+        pos2(text_x, theme::snap_to_pixel(rect.center().y - 8.0, ppp)),
+        Align2::LEFT_CENTER,
+        &shown_title,
+        title_font,
+        title_col,
+    );
+    painter.text(
+        pos2(text_x, theme::snap_to_pixel(rect.center().y + 8.5, ppp)),
+        Align2::LEFT_CENTER,
+        &shown_desc,
+        desc_font,
+        desc_col,
+    );
+
+    let track_r = p.pill_radius(track_h);
+    let off_fill = if enabled {
+        p.control_bg()
+    } else {
+        p.control_disabled_bg()
+    };
+    let on_fill = if enabled {
+        p.accent
+    } else {
+        theme::blend(p.control_disabled_bg(), p.accent, 0.35)
+    };
+    let track_fill = theme::blend(off_fill, on_fill, toggle_t);
+    painter.rect_filled(track_rect, track_r, track_fill);
+    if toggle_t < 0.5 {
+        painter.rect_stroke(
+            track_rect,
+            track_r,
+            Stroke::new(
+                1.0,
+                if enabled {
+                    p.border
+                } else {
+                    p.control_disabled_border()
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
+    let travel_min = track_rect.left() + track_h * 0.5;
+    let travel_max = track_rect.right() - track_h * 0.5;
+    let thumb_x = theme::snap_to_pixel(travel_min + (travel_max - travel_min) * toggle_t, ppp);
+    let thumb_y = theme::snap_to_pixel(track_rect.center().y, ppp);
+    let thumb_col = if !enabled {
+        p.faint
+    } else if toggle_t >= 0.5 {
+        p.accent_text
+    } else if p.is_dark {
+        p.muted
+    } else {
+        p.surface
+    };
+    painter.circle_filled(pos2(thumb_x, thumb_y), 6.8, thumb_col);
+
+    let state_word = if *on { "开启" } else { "关闭" };
+    resp.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, enabled, format!("{title}：{state_word}"))
+    });
+    if enabled {
+        let _ = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shortcut_tile(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    anim_id: Id,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    width: f32,
+    height: f32,
+    reduced_motion: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
+    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
+
+    let hover_surface = if p.is_dark {
+        p.surface_elevated
+    } else {
+        theme::blend(p.surface, p.accent, 0.03)
+    };
+    let press_surface = if p.is_dark {
+        theme::blend(p.surface_alt, p.bg, 0.25)
+    } else {
+        p.surface_alt
+    };
+    let fill = lerp_color(lerp_color(p.surface, hover_surface, hover_t), press_surface, press_t);
+    let border = lerp_color(
+        p.border_subtle,
+        theme::blend(p.border, p.accent, 0.28),
+        hover_t.max(press_t),
+    );
+    let radius = p.card_radius();
+    let ppp = ctx.pixels_per_point();
+
+    let badge_s = 32.0_f32;
+    let badge_rect = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(rect.left() + 12.0, ppp),
+            theme::snap_to_pixel(rect.center().y - badge_s * 0.5, ppp),
+        ),
+        vec2(badge_s, badge_s),
+    );
+    let text_left = badge_rect.right() + 10.0;
+    let text_budget = (rect.right() - text_left - 10.0).max(32.0);
+    let title_font = TextToken::BodyStrong.font_id(ctx);
+    let sub_font = TextToken::Caption.font_id(ctx);
+    let shown_title = widgets::elide_string(ui, title, title_font.clone(), text_budget);
+    let shown_sub = widgets::elide_string(ui, subtitle, sub_font.clone(), text_budget);
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            radius,
+            widgets::focus_stroke(p, &resp),
+            StrokeKind::Outside,
+        );
+    }
+
+    let badge_bg = lerp_color(p.surface_alt, p.accent_soft, hover_t);
+    let icon_col = lerp_color(
+        p.muted,
+        theme::readable_on(badge_bg, p.accent),
+        hover_t.max(0.45),
+    );
+    painter.rect_filled(badge_rect, p.control_radius(), badge_bg);
+    icons::paint(painter, badge_rect.shrink(7.5), icon, icon_col);
+
+    painter.text(
+        pos2(text_left, theme::snap_to_pixel(rect.center().y - 8.5, ppp)),
+        Align2::LEFT_CENTER,
+        &shown_title,
+        title_font,
+        p.text,
+    );
+    painter.text(
+        pos2(text_left, theme::snap_to_pixel(rect.center().y + 9.0, ppp)),
+        Align2::LEFT_CENTER,
+        &shown_sub,
+        sub_font,
+        p.muted,
+    );
+
+    let accessible = format!("{title}（{subtitle}）");
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, accessible.clone()));
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if shown_title != title || shown_sub != subtitle {
+        let _ = resp.clone().on_hover_text(format!("{title}\n{subtitle}"));
+    }
+    resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_recent_instance_row(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    inst: &Instance,
+    is_selected: bool,
+    is_first: bool,
+    is_last: bool,
+    running: bool,
+    installed: bool,
+    mod_count: Option<u64>,
+    width: f32,
+    reduced_motion: bool,
+) -> Option<RecentInstanceAction> {
+    let row_h = 58.0_f32;
+    let action_btn_w = 30.0_f32;
+    let action_right_pad = 12.0_f32;
+    let main_w = (width - action_btn_w - action_right_pad - 6.0).max(120.0);
+    let ppp = ctx.pixels_per_point();
+
+    let mut out = None;
+    let row_id = Id::new("home-recent-inst-row").with(&inst.id);
+    let (row_rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+
+    let main_rect = Rect::from_min_size(row_rect.min, vec2(main_w, row_h));
+    let edit_rect = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(row_rect.right() - action_right_pad - action_btn_w, ppp),
+            theme::snap_to_pixel(row_rect.center().y - action_btn_w * 0.5, ppp),
+        ),
+        vec2(action_btn_w, action_btn_w),
+    );
+
+    let main_resp = ui.interact(main_rect, row_id.with("select"), Sense::click());
+    let edit_resp = ui.interact(edit_rect, row_id.with("edit"), Sense::click());
+
+    let row_hovered = main_resp.hovered() || edit_resp.hovered();
+    let row_pressed = main_resp.is_pointer_button_down_on();
+    let hover_t = home_anim(ctx, row_id.with("hover"), row_hovered, reduced_motion, ANIM_HOVER_S);
+    let press_t = home_anim(ctx, row_id.with("press"), row_pressed, reduced_motion, ANIM_PRESS_S);
+
+    let rest_fill = if is_selected {
+        theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.04 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let hover_fill = if p.is_dark {
+        p.surface_elevated
+    } else {
+        theme::blend(p.surface, p.surface_alt, 0.72)
+    };
+    let row_fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), p.control_pressed(), press_t);
+
+    let emb_side = 30.0_f32;
+    let emb_rect = Rect::from_min_size(
+        pos2(
+            theme::snap_to_pixel(row_rect.left() + 14.0, ppp),
+            theme::snap_to_pixel(row_rect.center().y - emb_side * 0.5, ppp),
+        ),
+        vec2(emb_side, emb_side),
+    );
+
+    let (status_word, status_dot, status_fg) = if running {
+        ("运行中", p.ok, p.ok)
+    } else if !installed {
+        ("未安装", p.warn, p.muted)
+    } else {
+        ("已就绪", theme::blend(p.faint, p.ok, 0.60), p.muted)
+    };
+    let status_font = TextToken::Caption.font_id(ctx);
+    let status_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(status_word.to_owned(), status_font.clone(), status_fg)
+            .size()
+            .x
+    });
+    let status_block_w = status_w + 14.0;
+    let status_right = edit_rect.left() - 10.0;
+
+    let text_left = emb_rect.right() + 12.0;
+    let text_budget = (status_right - status_block_w - text_left - 8.0).max(48.0);
+
+    let name_font = TextToken::BodyStrong.font_id(ctx);
+    let sub_font = TextToken::Caption.font_id(ctx);
+    let badge_reserve = if is_selected { 38.0 } else { 0.0 };
+    let shown_name = widgets::elide_string(
+        ui,
+        &inst.name,
+        name_font.clone(),
+        (text_budget - badge_reserve).max(36.0),
+    );
+    let shown_name_w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(shown_name.clone(), name_font.clone(), p.text)
+            .size()
+            .x
+    });
+
+    let mut meta = format!(
+        "MC {} · {} · {}",
+        inst.version_id,
+        loader_label(inst.loader),
+        format_memory_short(inst.memory_mb),
+    );
+    if let Some(date) = inst.last_played.and_then(short_date_ms) {
+        meta.push_str(&format!(" · 最近 {date}"));
+    } else if let Some(mods) = mod_count {
+        meta.push_str(&format!(" · {mods} 个模组"));
+    }
+    let shown_meta = widgets::elide_string(ui, &meta, sub_font.clone(), text_budget);
+
+    let painter = ui.painter();
+    if row_fill != Color32::TRANSPARENT {
+        let cr = p.card_radius().nw.saturating_sub(1);
+        let row_r = CornerRadius {
+            nw: if is_first { cr } else { 0 },
+            ne: if is_first { cr } else { 0 },
+            sw: if is_last { cr } else { 0 },
+            se: if is_last { cr } else { 0 },
+        };
+        let fill_rect = Rect::from_min_max(
+            pos2(row_rect.left() + 1.0, row_rect.top() + if is_first { 1.0 } else { 0.0 }),
+            pos2(row_rect.right() - 1.0, row_rect.bottom() - if is_last { 1.0 } else { 0.0 }),
+        );
+        painter.rect_filled(fill_rect, row_r, row_fill);
+    }
+    if is_selected {
+        let bar = Rect::from_min_max(
+            pos2(row_rect.left() + 2.0, row_rect.top() + 11.0),
+            pos2(row_rect.left() + 5.0, row_rect.bottom() - 11.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+    if main_resp.has_focus() {
+        painter.rect_stroke(
+            main_rect.shrink(1.0),
+            p.compact_radius(),
+            widgets::focus_stroke(p, &main_resp),
+            StrokeKind::Inside,
+        );
+    }
+
+    let custom_accent = theme::parse_hex_accent(&inst.accent);
+    icons::loader_emblem(painter, emb_rect, inst.loader, custom_accent, p);
+
+    let name_y = theme::snap_to_pixel(row_rect.center().y - 9.0, ppp);
+    let meta_y = theme::snap_to_pixel(row_rect.center().y + 9.0, ppp);
+    painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, p.text);
+
+    if is_selected {
+        let tag_x = text_left + shown_name_w + 6.0;
+        let tag_r = Rect::from_min_size(
+            pos2(tag_x, theme::snap_to_pixel(name_y - 8.5, ppp)),
+            vec2(32.0, 17.0),
+        );
+        if tag_r.right() <= status_right - status_block_w {
+            painter.rect_filled(tag_r, p.compact_radius(), p.accent_soft);
+            painter.text(
+                tag_r.center(),
+                Align2::CENTER_CENTER,
+                "当前",
+                TextToken::Caption.font_id(ctx),
+                p.accent_soft_text,
+            );
+        }
+    }
+
+    painter.text(pos2(text_left, meta_y), Align2::LEFT_CENTER, &shown_meta, sub_font, p.muted);
+
+    // 右侧状态点 + 文字
+    let cy = theme::snap_to_pixel(row_rect.center().y, ppp);
+    painter.text(
+        pos2(status_right, cy),
+        Align2::RIGHT_CENTER,
+        status_word,
+        status_font,
+        status_fg,
+    );
+    painter.circle_filled(pos2(status_right - status_w - 6.0, cy), 2.8, status_dot);
+
+    // 右侧编辑快捷图标按钮
+    let edit_hov = edit_resp.hovered();
+    let edit_prs = edit_resp.is_pointer_button_down_on();
+    let edit_fill = if edit_prs {
+        p.control_pressed()
+    } else if edit_hov {
+        p.control_hover()
+    } else {
+        Color32::TRANSPARENT
+    };
+    let edit_fg = if edit_hov || edit_prs { p.text } else { p.faint };
+    let btn_r = p.compact_radius();
+    if edit_fill != Color32::TRANSPARENT {
+        painter.rect_filled(edit_rect, btn_r, edit_fill);
+    }
+    if edit_resp.has_focus() {
+        painter.rect_stroke(
+            edit_rect.expand(1.0),
+            btn_r,
+            widgets::focus_stroke(p, &edit_resp),
+            StrokeKind::Outside,
+        );
+    }
+    icons::paint(painter, edit_rect.shrink(7.5), Icon::Edit, edit_fg);
+
+    main_resp.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, true, format!("选择实例 {}", inst.name))
+    });
+    let main_resp = main_resp.on_hover_cursor(CursorIcon::PointingHand);
+    if shown_name != inst.name || shown_meta != meta {
+        let _ = main_resp.clone().on_hover_text(format!("{}\n{}", inst.name, meta));
+    }
+    if main_resp.clicked() {
+        out = Some(RecentInstanceAction::Select(inst.id.clone()));
+    }
+
+    let edit_label = format!("编辑 {}", inst.name);
+    edit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, edit_label.clone()));
+    if edit_resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("编辑实例")
+        .clicked()
+    {
+        out = Some(RecentInstanceAction::Edit(inst.clone()));
+    }
+
+    out
+}
+
+fn draw_home_task_row(
+    ctx: &egui::Context,
+    ui: &mut Ui,
+    p: &Palette,
+    task: &TaskInfo,
+    width: f32,
+) -> Option<HomeTaskAction> {
+    let mut out = None;
+    let tone = match task.status {
+        TaskStatus::Running | TaskStatus::Queued => p.accent,
+        TaskStatus::Done => p.ok,
+        TaskStatus::Error => p.danger,
+        TaskStatus::Cancelled => p.muted,
+    };
+    let icon_kind = match task.status {
+        TaskStatus::Done => Icon::Check,
+        TaskStatus::Error => Icon::Error,
+        TaskStatus::Cancelled => Icon::Info,
+        TaskStatus::Running | TaskStatus::Queued => Icon::Download,
+    };
+    let cancelable =
+        matches!(task.status, TaskStatus::Queued | TaskStatus::Running) && task.cancellable;
+    let retryable =
+        matches!(task.status, TaskStatus::Error | TaskStatus::Cancelled) && task.retryable;
+
+    Frame::default()
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            let inner_w = (width - 28.0).max(140.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal(|ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                icons::icon(ui, icon_kind, 14.0, theme::readable_on(p.surface, tone));
+                let kind_text = task_kind_label(task.kind);
+                widgets::badge(ui, p, kind_text, Some(tone));
+
+                let right_reserve = 74.0 + if cancelable || retryable { 66.0 } else { 0.0 };
+                let title_budget = (inner_w - right_reserve - 84.0).max(60.0);
+                let title_font = TextToken::BodyStrong.font_id(ctx);
+                let shown_title = widgets::elide_string(ui, &task.title, title_font, title_budget);
+                let lbl = ui.label(TextToken::BodyStrong.rich_text(ctx, &shown_title).color(p.text));
+                if shown_title != task.title {
+                    let _ = lbl.on_hover_text(&task.title);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if cancelable
+                        && widgets::action_btn(
+                            ui,
+                            p,
+                            widgets::ButtonVariant::Secondary,
+                            widgets::ControlSize::Sm,
+                            None,
+                            "取消",
+                            false,
+                            true,
+                        )
+                    {
+                        out = Some(HomeTaskAction::Cancel(task.id.clone()));
+                    } else if retryable
+                        && widgets::action_btn(
+                            ui,
+                            p,
+                            widgets::ButtonVariant::Secondary,
+                            widgets::ControlSize::Sm,
+                            None,
+                            "重试",
+                            false,
+                            true,
+                        )
+                    {
+                        out = Some(HomeTaskAction::Retry(task.id.clone()));
+                    }
+                    widgets::badge(ui, p, task_status_label(task.status), Some(tone));
+                });
+            });
+
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
+                let pct = task.progress.clamp(0.0, 100.0);
+                ui.horizontal(|ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let bar_w = (inner_w - 46.0).max(64.0);
+                    let (slot_r, _) = ui.allocate_exact_size(vec2(bar_w, 16.0), Sense::hover());
+                    let bar_cy = theme::snap_to_pixel(slot_r.center().y, ctx.pixels_per_point());
+                    let bar_r = Rect::from_min_max(
+                        pos2(slot_r.left(), bar_cy - 2.5),
+                        pos2(slot_r.right(), bar_cy + 2.5),
+                    );
+                    let br = CornerRadius::same(3);
+                    ui.painter().rect_filled(bar_r, br, p.surface_alt);
+                    let fill_w = (bar_r.width() * (pct / 100.0)).max(0.0);
+                    if fill_w > 0.5 {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar_r.min, vec2(fill_w, bar_r.height())),
+                            br,
+                            tone,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            TextToken::TabularNumeric
+                                .rich_text(ctx, format!("{pct:.0}%"))
+                                .color(p.muted),
+                        );
+                    });
+                });
+            }
+
+            let detail = if task.total_bytes > 0 {
+                if task.message.is_empty() {
+                    format!(
+                        "{} / {}",
+                        format_bytes(task.done_bytes),
+                        format_bytes(task.total_bytes)
+                    )
+                } else {
+                    format!(
+                        "{} · {} / {}",
+                        task.message,
+                        format_bytes(task.done_bytes),
+                        format_bytes(task.total_bytes)
+                    )
+                }
+            } else {
+                task.message.clone()
+            };
+            if !detail.is_empty() {
+                let cap_font = TextToken::Caption.font_id(ctx);
+                let shown = widgets::elide_string(ui, &detail, cap_font, inner_w);
+                let lbl = ui.label(TextToken::Caption.rich_text(ctx, &shown).color(p.muted));
+                if shown != detail {
+                    let _ = lbl.on_hover_text(detail);
+                }
+            }
+            if let Some(err) = task.error.as_deref() {
+                ui.label(
+                    TextToken::Caption.layout_job(
+                        ctx,
+                        err,
+                        theme::readable_on(p.surface, p.danger),
+                        inner_w,
+                    ),
+                );
+            }
+        });
+    out
+}
+
+impl StarTrailApp {
 
     /// 独立 `Page::Instances` 实例管理页：完整迁移 R8 实例卡片网格、筛选、
     /// 新建/编辑/打开目录/克隆/删除/上下文菜单、当前实例快捷动作与任务面板。
@@ -2780,7 +4296,7 @@ impl StarTrailApp {
 
         // 1) 稳定交互区域（default / hover / pressed / selected / keyboard focus），不移动几何坐标
         let radius = CornerRadius::same(p.radius.clamp(6.0, 12.0) as u8);
-        let hover = dock_anim(ctx, tile_id.with("hover-tone"), tile_hovered, reduced_motion, DOCK_HOVER_ANIM_S);
+        let hover = home_anim(ctx, tile_id.with("hover-tone"), tile_hovered, reduced_motion, ANIM_HOVER_S);
         let resting_fill = if selected {
             theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.045 })
         } else {
@@ -3178,26 +4694,45 @@ mod tests {
     }
 
     #[test]
-    fn dock_layout_switches_between_single_and_two_rows_without_overflow() {
-        let compact = dock_layout_metrics(768.0);
-        assert!(compact.two_rows, "800x520 内容区应切换双行启动坞");
-        assert!(compact.selector_w + compact.item_gap + compact.actions_w <= compact.inner_w + 0.5);
-        assert!(compact.account_w + compact.item_gap + compact.cta_w <= compact.inner_w + 0.5);
+    fn home_split_layout_keeps_left_panel_bounded_and_right_spacious() {
+        for (w, h, expect_compact) in [
+            (800.0_f32, 472.0_f32, true),
+            (1160.0_f32, 712.0_f32, false),
+            (1600.0_f32, 852.0_f32, false),
+        ] {
+            let split = home_split_layout(w, h);
+            assert_eq!(split.compact_height, expect_compact);
+            assert!(
+                (250.0..=300.0).contains(&split.left_width),
+                "left panel width out of 250..=300 at {w}x{h}: {}",
+                split.left_width
+            );
+            assert!(
+                split.left_width + split.divider_width + split.right_width <= w + 0.01,
+                "split overflow at {w}x{h}: {split:?}"
+            );
+            assert!(split.right_width >= 480.0);
+        }
 
-        let desktop = dock_layout_metrics(1112.0);
-        assert!(!desktop.two_rows, "桌面宽窗应使用单行悬浮启动坞");
-        let single_sum = desktop.account_w
-            + desktop.divider_w
-            + desktop.selector_w
-            + desktop.item_gap
-            + desktop.actions_w
-            + desktop.divider_w
-            + desktop.cta_w;
-        assert!(
-            (single_sum - desktop.inner_w).abs() <= 1.0,
-            "single row sum {single_sum} vs inner_w {}",
-            desktop.inner_w
-        );
+        let narrow = home_split_layout(640.0, 420.0);
+        assert!(narrow.left_width + narrow.divider_width + narrow.right_width <= 640.01);
+
+        let mut list = Vec::new();
+        for i in 0..5u64 {
+            list.push(Instance {
+                id: format!("inst-{i}"),
+                name: format!("实例 {i}"),
+                version_id: "1.21.4".into(),
+                last_played: if i == 3 { Some(9000) } else if i == 1 { Some(5000) } else { None },
+                updated_at: i * 100,
+                ..Default::default()
+            });
+        }
+        let recent = recent_home_instances(&list, Some("inst-0"), 3);
+        assert_eq!(recent.len(), 3, "首页最近实例不得复制完整实例网格");
+        assert_eq!(recent[0].id, "inst-0", "当前选中实例应置顶");
+        assert_eq!(recent[1].id, "inst-3", "其余按最近游玩时间降序");
+        assert_eq!(recent[2].id, "inst-1");
     }
 
     #[test]
@@ -3375,93 +4910,69 @@ mod tests {
     }
 
     #[test]
-    fn paint_home_scene_caches_builtin_wallpaper_honors_modes_and_reduced_motion() {
-        let root = std::env::temp_dir().join(format!("startrail-home-scene-{}", std::process::id()));
+    fn right_panel_optional_backdrop_defaults_off_and_honors_modes() {
+        let root = std::env::temp_dir().join(format!("startrail-home-backdrop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = Arc::new(Store::open(&root).unwrap());
         let ctx = egui::Context::default();
         theme::install_system_font(&ctx);
-        theme::apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        theme::apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
         let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
-        assert!(app.home.builtin_wallpaper.is_none(), "内置壁纸应懒加载缓存");
+        assert_eq!(app.settings.theme, ThemeMode::Light);
+        assert_eq!(app.settings.appearance.background, BackgroundKind::None);
+        assert!(app.home.builtin_wallpaper.is_none(), "默认无背景不得提前解码内置壁纸");
 
+        let right_rect = Rect::from_min_max(pos2(277.0, 48.0), pos2(1160.0, 760.0));
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 760.0));
-        // 1) Reduced motion 下：首次绘制解码并缓存纹理；不同时刻渲染结果完全静态一致
-        app.settings.appearance.motion = MotionPreference::Reduced;
+
+        // 1) 默认 BackgroundKind::None：仅绘制平坦底色，不解码也不绘制壁纸纹理
+        let mut drew_none = true;
+        let mut out_none = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                drew_none = app.paint_right_panel_backdrop(&ctx, ui.painter(), right_rect);
+            },
+        );
+        out_none.textures_delta.clear();
+        assert!(!drew_none);
+        assert!(app.home.builtin_wallpaper.is_none());
+        assert!(out_none.shapes.iter().all(|cs| matches!(cs.shape, Shape::Rect(_))));
+
+        // 2) 显式启用 BackgroundKind::Procedural：仅在 right_rect 内绘制并懒缓存内置壁纸
         app.settings.appearance.background = BackgroundKind::Procedural;
         app.sync_visuals(&ctx);
-
-        let mut out1 = ctx.run_ui(
-            RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
+        let mut drew_proc = false;
+        let mut out_proc = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+            |ui| {
+                drew_proc = app.paint_right_panel_backdrop(&ctx, ui.painter(), right_rect);
+            },
         );
-        out1.textures_delta.clear();
+        out_proc.textures_delta.clear();
+        assert!(drew_proc);
         let tex_id = app
             .home
             .builtin_wallpaper
             .as_ref()
-            .expect("paint_home_scene 必须懒缓存内置山谷壁纸")
+            .expect("Procedural 应懒缓存内置壁纸")
             .id();
-        assert_eq!(app.home.parallax_offset, Vec2::ZERO);
-        let fp1 = tessellated_fingerprint(&ctx, out1.shapes);
-        assert!(
-            fp1.iter().any(|(id, _)| *id == tex_id),
-            "默认首页场景应渲染已缓存的原创山谷壁纸纹理"
-        );
+        let fp_proc = tessellated_fingerprint(&ctx, out_proc.shapes);
+        assert!(fp_proc.iter().any(|(id, _)| *id == tex_id));
 
-        let mut out2 = ctx.run_ui(
-            RawInput { screen_rect: Some(screen), time: Some(25.0), ..Default::default() },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
-        );
-        out2.textures_delta.clear();
-        assert_eq!(app.home.builtin_wallpaper.as_ref().unwrap().id(), tex_id, "必须复用已缓存纹理句柄");
-        let fp2 = tessellated_fingerprint(&ctx, out2.shapes);
-        assert_eq!(fp1, fp2, "减少动效模式下不同时刻应完全静止一致");
-
-        // 2) Full motion 下：时间推进与指针移动带来粒子漂移与柔和视差
-        app.settings.appearance.motion = MotionPreference::Full;
-        let mut out_full1 = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                time: Some(26.0),
-                events: vec![egui::Event::PointerMoved(pos2(200.0, 180.0))],
-                ..Default::default()
+        // 3) 显式启用 BackgroundKind::Image 且未选图时：保持纯色底，返回 false
+        app.settings.appearance.background = BackgroundKind::Image;
+        app.settings_ui.background_texture = None;
+        let mut drew_empty_img = true;
+        let mut out_empty_img = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), time: Some(3.0), ..Default::default() },
+            |ui| {
+                drew_empty_img = app.paint_right_panel_backdrop(&ctx, ui.painter(), right_rect);
             },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
         );
-        out_full1.textures_delta.clear();
-        let fp_full1 = tessellated_fingerprint(&ctx, out_full1.shapes);
-        let mut out_full2 = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                time: Some(31.0),
-                events: vec![egui::Event::PointerMoved(pos2(960.0, 520.0))],
-                ..Default::default()
-            },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
-        );
-        out_full2.textures_delta.clear();
-        let fp_full2 = tessellated_fingerprint(&ctx, out_full2.shapes);
-        assert_ne!(fp_full1, fp_full2, "标准动效下粒子与视差应平滑演化");
+        out_empty_img.textures_delta.clear();
+        assert!(!drew_empty_img);
 
-        // 3) BackgroundKind::None 仅绘制平坦底色，不含壁纸纹理或漂浮粒子
-        app.settings.appearance.background = BackgroundKind::None;
-        let mut out_none = ctx.run_ui(
-            RawInput { screen_rect: Some(screen), time: Some(32.0), ..Default::default() },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
-        );
-        out_none.textures_delta.clear();
-        assert!(
-            out_none.shapes.iter().all(|cs| matches!(cs.shape, Shape::Rect(_))),
-            "无背景模式应只绘制平坦底色矩形"
-        );
-        let fp_none = tessellated_fingerprint(&ctx, out_none.shapes);
-        assert!(
-            !fp_none.iter().any(|(id, _)| *id == tex_id),
-            "无背景模式不得绘制壁纸纹理"
-        );
-
-        // 4) BackgroundKind::Image 优先使用用户自选 settings_ui.background_texture，支持亮度/不透明度
+        // 4) 显式启用 BackgroundKind::Image 并提供自选纹理：严格按亮度和显现度绘制在 right_rect 内
         let custom_img = egui::ImageData::Color(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             [4, 2],
             &[
@@ -3472,66 +4983,74 @@ mod tests {
         let custom_tex = ctx.load_texture("custom-test-bg", custom_img, egui::TextureOptions::LINEAR);
         let custom_id = custom_tex.id();
         app.settings_ui.background_texture = Some(custom_tex);
-        app.settings.appearance.background = BackgroundKind::Image;
         app.settings.appearance.background_brightness = 1.25;
         app.settings.appearance.background_opacity = 0.75;
-        app.settings.appearance.motion = MotionPreference::Full;
 
+        let mut drew_custom = false;
         let mut out_custom = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                time: Some(33.0),
-                events: vec![egui::Event::PointerMoved(pos2(900.0, 220.0))],
-                ..Default::default()
+            RawInput { screen_rect: Some(screen), time: Some(4.0), ..Default::default() },
+            |ui| {
+                drew_custom = app.paint_right_panel_backdrop(&ctx, ui.painter(), right_rect);
             },
-            |ui| app.paint_home_scene(&ctx, ui.painter(), screen),
         );
         out_custom.textures_delta.clear();
+        assert!(drew_custom);
         let fp_custom = tessellated_fingerprint(&ctx, out_custom.shapes);
-        assert!(
-            fp_custom.iter().any(|(id, _)| *id == custom_id),
-            "Image 背景应使用 settings_ui.background_texture"
-        );
+        assert!(fp_custom.iter().any(|(id, _)| *id == custom_id));
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn home_dock_empty_populated_and_compact_two_row_are_reachable_without_clipping() {
-        let root = std::env::temp_dir().join(format!("startrail-home-dock-{}", std::process::id()));
+    fn home_two_pane_empty_populated_and_interactions_fit_without_clipping() {
+        let root = std::env::temp_dir().join(format!("startrail-home-two-pane-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = Arc::new(Store::open(&root).unwrap());
         let ctx = egui::Context::default();
         theme::install_system_font(&ctx);
-        theme::apply_visuals(&ctx, ThemeMode::Dark, &AppearanceSettings::default());
+        theme::apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
         let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store.clone())));
         app.settings.appearance.motion = MotionPreference::Reduced;
 
-        // 1) 空态：创建实例 / 官方版本 / 下载中心全部可达，不出现卡片网格标题
-        for size in [[800.0_f32, 520.0], [1160.0, 760.0]] {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]));
-            let mut out = ctx.run_ui(
-                RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
-                |ui| {
-                    app.paint_home_scene(&ctx, ui.painter(), screen);
-                    app.draw_home(&ctx, ui);
-                },
-            );
-            out.textures_delta.clear();
-            let texts: Vec<String> = out
-                .shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    Shape::Text(t) => Some(t.galley.job.text.clone()),
-                    _ => None,
-                })
-                .collect();
-            assert!(texts.iter().any(|t| t == "创建第一个实例"), "空态缺少创建实例 CTA: {texts:?}");
-            assert!(texts.iter().any(|t| t == "官方版本"), "空态缺少官方版本入口: {texts:?}");
-            assert!(texts.iter().any(|t| t == "下载中心"), "空态缺少下载中心入口: {texts:?}");
-            assert!(!texts.iter().any(|t| t.starts_with("我的实例")), "首页不得渲染旧实例卡片网格");
+        // 1) 空态：左侧创建/导入/官方版本 + 右侧主页页眉、自定义入口、快捷入口与静谧空态
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            app.settings.theme = mode;
+            app.sync_visuals(&ctx);
+            for size in [[800.0_f32, 472.0], [1160.0, 712.0]] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]));
+                let mut out = ctx.run_ui(
+                    RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let mut stage = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(screen)
+                                .layout(Layout::top_down(Align::LEFT)),
+                        );
+                        app.draw_home(&ctx, &mut stage);
+                    },
+                );
+                out.textures_delta.clear();
+                let texts: Vec<String> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        Shape::Text(t) => Some(t.galley.job.text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(texts.iter().any(|t| t == "创建第一个实例"), "空态缺少主 CTA: {texts:?}");
+                assert!(texts.iter().any(|t| t == "导入整合包"), "空态缺少导入入口: {texts:?}");
+                assert!(texts.iter().any(|t| t == "官方版本"), "空态缺少官方版本入口: {texts:?}");
+                assert!(texts.iter().any(|t| t == "自定义主页"), "右侧缺少自定义入口: {texts:?}");
+                assert!(texts.iter().any(|t| t == "快捷入口"), "右侧缺少快捷入口: {texts:?}");
+                assert!(texts.iter().any(|t| t == "最近实例"), "右侧缺少最近实例: {texts:?}");
+                assert!(texts.iter().any(|t| t == "任务动态"), "右侧缺少任务动态: {texts:?}");
+                assert!(texts.iter().any(|t| t.contains("当前无进行中的后台任务")), "缺少静谧任务空态: {texts:?}");
+                assert!(!texts.iter().any(|t| t.starts_with("我的实例")), "首页不得渲染完整实例卡片网格");
+            }
         }
 
-        // 2) 有实例 + 离线档案 + 后台任务：检验账号显示、下拉、主 CTA 及双行紧凑布局不裁剪
+        // 2) 有实例 + 离线档案 + 后台任务：检验左侧规格/账号/CTA 与右侧摘要及无水平溢出
         let alpha = store
             .create_instance(InstanceCreate {
                 name: "星谷生存 1.21.4".into(),
@@ -3574,15 +5093,14 @@ mod tests {
             ..Default::default()
         });
 
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
             app.settings.theme = mode;
             app.sync_visuals(&ctx);
-            for size in [[800.0_f32, 520.0], [1160.0, 760.0]] {
+            for size in [[800.0_f32, 472.0], [1160.0, 712.0]] {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0], size[1]));
                 let mut out = ctx.run_ui(
-                    RawInput { screen_rect: Some(screen), time: Some(2.0), ..Default::default() },
+                    RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| {
-                        app.paint_home_scene(&ctx, ui.painter(), screen);
                         let mut stage = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(screen)
@@ -3600,36 +5118,50 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                assert!(texts.iter().any(|t| t.contains("StarPlayer")), "启动坞缺少离线昵称: {texts:?}");
+                assert!(texts.iter().any(|t| t.contains("StarPlayer")), "左侧缺少离线昵称: {texts:?}");
+                assert!(texts.iter().any(|t| t.contains("仅单人/离线服")), "左侧缺少离线限制提示: {texts:?}");
                 assert!(!texts.iter().any(|t| t.contains("正版已登录")), "离线模式不得显示正版已登录");
-                assert!(texts.iter().any(|t| t.contains("星谷生存")), "启动坞缺少当前选中实例: {texts:?}");
-                assert!(texts.iter().any(|t| t == "安装游戏与加载器"), "启动坞缺少主 CTA: {texts:?}");
-                assert!(texts.iter().any(|t| t.contains("Fabric 1.21.4")), "启动坞上方缺少任务状态条: {texts:?}");
+                assert!(texts.iter().any(|t| t.contains("星谷生存")), "缺少当前选中实例: {texts:?}");
+                assert!(texts.iter().any(|t| t == "安装游戏与加载器"), "左侧缺少主 CTA: {texts:?}");
+                assert!(texts.iter().any(|t| t == "任务动态"), "缺少任务区标题: {texts:?}");
+                if size[0] >= 1000.0 {
+                    assert!(texts.iter().any(|t| t.contains("Fabric 1.21.4")), "宽窗缺少真实任务动态: {texts:?}");
+                } else {
+                    // 紧凑窗口的右侧任务行可滚动进入视口；实际滚轮输入验证，不要求所有内容挤在首屏。
+                    let mut revealed = false;
+                    for _ in 0..8 {
+                        let mut scrolled = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen),
+                            events: vec![egui::Event::PointerMoved(pos2(screen.right()-60.0, screen.center().y)), egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0,-160.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default(),
+                            }], ..Default::default()
+                        }, |ui| {
+                            let mut stage = ui.new_child(egui::UiBuilder::new().max_rect(screen).layout(Layout::top_down(Align::LEFT)));
+                            app.draw_home(&ctx, &mut stage);
+                        });
+                        scrolled.textures_delta.clear();
+                        revealed |= scrolled.shapes.iter().any(|cs| matches!(&cs.shape, Shape::Text(t) if t.galley.job.text.contains("Fabric 1.21.4") && cs.shape.visual_bounding_rect().intersects(cs.clip_rect)));
+                        if revealed { break; }
+                    }
+                    assert!(revealed, "窄窗右侧滚轮应露出真实任务标题");
+                }
                 for cs in &out.shapes {
                     let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
                     if r.width() > 0.0 && r.height() > 0.0 && r.min.x.is_finite() && r.max.x.is_finite() {
                         assert!(
                             r.min.x >= screen.left() - 3.0 && r.max.x <= screen.right() + 3.0,
-                            "home dock horizontal overflow at {size:?} {mode:?}: {r:?} vs {screen:?}"
+                            "home two-pane horizontal overflow at {size:?} {mode:?}: {r:?} vs {screen:?}"
                         );
                     }
                 }
             }
         }
 
-        // 3) 交互验证：点击启动坞账号入口打开账号中心，点击实例选择器展开全部实例列表
-        app.settings.theme = ThemeMode::Dark;
+        // 3) 交互验证：点击左侧账号卡打开账号中心，点击左侧实例选择器展开全部实例列表
+        app.settings.theme = ThemeMode::Light;
         app.sync_visuals(&ctx);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 760.0));
-        let layout = dock_layout_metrics(screen.width());
-        let dock_left = (screen.width() - layout.dock_width) * 0.5;
-        let dock_top = screen.height() - 20.0 - layout.total_height();
-        let row_cy = dock_top + layout.pad_y + layout.row_h * 0.5;
-        let acct_pos = pos2(dock_left + layout.pad_x + layout.account_w * 0.5, row_cy);
-        let sel_pos = pos2(
-            dock_left + layout.pad_x + layout.account_w + layout.divider_w + layout.selector_w * 0.5,
-            row_cy,
-        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 712.0));
+        let split = home_split_layout(screen.width(), screen.height());
         let draw_stage = |app: &mut StarTrailApp, ui: &mut Ui| {
             let mut stage = ui.new_child(
                 egui::UiBuilder::new()
@@ -3638,6 +5170,34 @@ mod tests {
             );
             app.draw_home(&ctx, &mut stage);
         };
+        let mut warm = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+            |ui| draw_stage(&mut app, ui),
+        );
+        warm.textures_delta.clear();
+        let acct_pos = warm
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Text(t) if t.galley.job.text.contains("StarPlayer") => {
+                    let r = cs.shape.visual_bounding_rect();
+                    (r.center().x < split.left_width).then_some(r.center())
+                }
+                _ => None,
+            })
+            .expect("应定位到左侧账号卡文本命中区域");
+        let sel_pos = warm
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                Shape::Text(t) if t.galley.job.text.contains("星谷生存") => {
+                    let r = cs.shape.visual_bounding_rect();
+                    (r.center().x < split.left_width).then_some(r.center())
+                }
+                _ => None,
+            })
+            .expect("应定位到左侧实例选择器文本命中区域");
+
         let click_at = |app: &mut StarTrailApp, pos: Pos2| {
             let mut out = ctx.run_ui(
                 RawInput {
@@ -3677,7 +5237,7 @@ mod tests {
 
         assert!(!app.dialogs.account_center);
         click_at(&mut app, acct_pos);
-        assert!(app.dialogs.account_center, "点击启动坞账号入口应打开账号中心弹窗");
+        assert!(app.dialogs.account_center, "点击左侧账号卡应打开账号中心弹窗");
         app.dialogs.account_center = false;
 
         click_at(&mut app, sel_pos);
@@ -3701,6 +5261,110 @@ mod tests {
             .collect();
         assert!(pop_texts.iter().any(|t| t == "选择实例 (2)"), "实例下拉菜单未展开: {pop_texts:?}");
         assert!(pop_texts.iter().any(|t| t.contains("红石工坊")), "实例下拉菜单应列出全部实例: {pop_texts:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn home_sections_customization_applies_via_patch_settings_and_handles_all_hidden() {
+        let root = std::env::temp_dir().join(format!("startrail-home-sections-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        let ctx = egui::Context::default();
+        theme::install_system_font(&ctx);
+        theme::apply_visuals(&ctx, ThemeMode::Light, &AppearanceSettings::default());
+        let mut app = StarTrailApp::from_ctx(&ctx, Arc::new(mock_service(store)));
+        app.settings.appearance.motion = MotionPreference::Reduced;
+
+        let drain_worker = |app: &mut StarTrailApp| {
+            for _ in 0..300 {
+                app.tick(&ctx);
+                if !app.worker.busy.values().any(|_| true) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!app.worker.busy.values().any(|_| true), "worker drain timeout");
+        };
+        drain_worker(&mut app);
+
+        assert_eq!(app.settings.home_sections, HomeSections::default());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 712.0));
+        let render_texts = |app: &mut StarTrailApp| -> Vec<String> {
+            let mut out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+                |ui| {
+                    let mut stage = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(screen)
+                            .layout(Layout::top_down(Align::LEFT)),
+                    );
+                    app.draw_home(&ctx, &mut stage);
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1) 应用部分隐藏配置并持久化
+        let custom = HomeSections {
+            shortcuts: false,
+            recent_instances: true,
+            tasks: false,
+        };
+        app.save_home_sections(&ctx, custom);
+        drain_worker(&mut app);
+        assert_eq!(app.settings.home_sections, custom);
+        assert_eq!(Store::open(&root).unwrap().settings().home_sections, custom);
+        let texts = render_texts(&mut app);
+        assert!(!texts.iter().any(|t| t == "快捷入口"), "隐藏快捷入口后不应绘制");
+        assert!(texts.iter().any(|t| t == "最近实例"), "保留最近实例应继续展示");
+        assert!(!texts.iter().any(|t| t == "任务动态"), "隐藏任务动态后不应绘制");
+        assert!(texts.iter().any(|t| t == "自定义主页"), "自定义入口必须始终保留");
+
+        // 2) 全部隐藏时展示静谧空态，并保留自定义与恢复默认入口
+        let all_hidden = HomeSections {
+            shortcuts: false,
+            recent_instances: false,
+            tasks: false,
+        };
+        app.save_home_sections(&ctx, all_hidden);
+        drain_worker(&mut app);
+        let hidden_texts = render_texts(&mut app);
+        assert!(hidden_texts.iter().any(|t| t.contains("主页内容区块已全部隐藏")));
+        assert!(hidden_texts.iter().any(|t| t == "自定义主页"));
+        assert!(hidden_texts.iter().any(|t| t == "打开自定义"));
+        assert!(hidden_texts.iter().any(|t| t == "恢复默认"));
+
+        // 3) 显式忙态处理：SettingsSave 在途时拒绝并发覆盖并反馈提示
+        app.worker.busy.insert(RequestKind::SettingsSave, 9999);
+        app.home.customize_open = true;
+        app.home.sections_draft = Some(HomeSections::default());
+        app.save_home_sections(&ctx, HomeSections::default());
+        assert_eq!(app.settings.home_sections, all_hidden);
+        assert!(app.toasts.iter().any(|(_, msg)| msg.contains("保存中")));
+        let _ = render_texts(&mut app); // Area 首帧布局，次帧验证可见文本。
+        let busy_texts = render_texts(&mut app);
+        assert!(busy_texts.iter().any(|t| t.contains("正在保存主页配置")), "忙态弹层内容: {busy_texts:?}");
+        app.worker.busy.remove(&RequestKind::SettingsSave);
+
+        // 4) 恢复默认并持久化
+        app.save_home_sections(&ctx, HomeSections::default());
+        drain_worker(&mut app);
+        assert_eq!(app.settings.home_sections, HomeSections::default());
+        assert_eq!(Store::open(&root).unwrap().settings().home_sections, HomeSections::default());
+        assert!(!app.home.customize_open, "保存成功后应收起自定义弹层");
+        let restored = render_texts(&mut app);
+        assert!(restored.iter().any(|t| t == "快捷入口"));
+        assert!(restored.iter().any(|t| t == "最近实例"));
+        assert!(restored.iter().any(|t| t == "任务动态"));
+
+        app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

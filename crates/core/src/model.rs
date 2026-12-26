@@ -57,7 +57,7 @@ pub enum ThemeMode {
 }
 impl Default for ThemeMode {
     fn default() -> Self {
-        ThemeMode::Dark
+        ThemeMode::Light
     }
 }
 
@@ -266,8 +266,8 @@ pub enum LayoutDensity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BackgroundKind {
-    None,
     #[default]
+    None,
     Procedural,
     Image,
 }
@@ -308,7 +308,7 @@ impl Default for AppearanceSettings {
             accent: None,
             corner_radius: 10.0,
             density: LayoutDensity::Comfortable,
-            background: BackgroundKind::Procedural,
+            background: BackgroundKind::None,
             background_image: None,
             background_brightness: 1.0,
             background_opacity: 0.85,
@@ -507,6 +507,21 @@ impl AccountSnapshot {
     }
 }
 
+/// 本地主页区块偏好：仅声明显示开关，不执行任意远程代码或加载网页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HomeSections {
+    pub shortcuts: bool,
+    pub recent_instances: bool,
+    pub tasks: bool,
+}
+
+impl Default for HomeSections {
+    fn default() -> Self {
+        Self { shortcuts: true, recent_instances: true, tasks: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -525,6 +540,8 @@ pub struct Settings {
     /// R4 外观设置；旧版无此字段的 config.json 自动使用默认值。
     #[serde(default)]
     pub appearance: AppearanceSettings,
+    #[serde(default)]
+    pub home_sections: HomeSections,
     /// 账号模式；旧版配置缺省为 Microsoft（正版在线）。
     #[serde(default)]
     pub account_mode: AccountMode,
@@ -536,7 +553,7 @@ pub struct Settings {
 impl Settings {
     pub fn with_defaults(data_dir: String) -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Light,
             data_dir,
             download_concurrency: 4,
             max_retries: 2,
@@ -549,6 +566,7 @@ impl Settings {
             cf_key_stored: false,
             cf_key_encrypted: false,
             appearance: AppearanceSettings::default(),
+            home_sections: HomeSections::default(),
             account_mode: AccountMode::Microsoft,
             selected_offline_id: None,
         }
@@ -575,6 +593,7 @@ pub struct SettingsPatch {
     pub microsoft_client_id: Option<String>,
     pub demo_mode: Option<bool>,
     pub appearance: Option<AppearanceSettings>,
+    pub home_sections: Option<HomeSections>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -850,7 +869,7 @@ mod tests {
         assert_eq!(d.accent, None);
         assert_eq!(d.corner_radius, 10.0);
         assert_eq!(d.density, LayoutDensity::Comfortable);
-        assert_eq!(d.background, BackgroundKind::Procedural);
+        assert_eq!(d.background, BackgroundKind::None);
         assert_eq!(d.background_image, None);
         assert_eq!(d.background_brightness, 1.0);
         assert_eq!(d.background_opacity, 0.85);
@@ -866,6 +885,9 @@ mod tests {
         assert_eq!(partial.motion, MotionPreference::Reduced);
         assert_eq!(partial.corner_radius, 10.0);
         assert_eq!(partial.background_opacity, 0.85);
+        assert_eq!(partial.background, BackgroundKind::None);
+        let explicit: AppearanceSettings = serde_json::from_str(r#"{"background":"procedural"}"#).unwrap();
+        assert_eq!(explicit.background, BackgroundKind::Procedural);
 
         // camelCase 字段序列化兼容旧版 JSON 契约。
         let s = Settings::with_defaults("data".into());

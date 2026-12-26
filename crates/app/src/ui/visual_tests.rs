@@ -110,7 +110,7 @@ fn assert_page_labels(frame: &FrameCapture, page: Page) {
         Page::Home => {
             assert!(
                 ["安装游戏与加载器", "选择离线档案", "登录微软账号", "前往配置", "启动游戏", "停止游戏", "创建第一个实例", "新建实例"].iter().any(|s| text.contains(s)),
-                "{label}: 缺少悬浮启动栏的实际主操作"
+                "{label}: 缺少左侧启动面板的实际主操作"
             );
             assert!(!text.contains("我的实例 ("), "{label}: 首页不应再绘制实例卡片网格");
         }
@@ -547,8 +547,8 @@ fn hero_primary_cta_is_visible_and_unoccluded_at_target_viewports() {
                     && cta.1.max.y <= frame.screen.max.y - 2.0,
                 "{label}: 主按钮 `{}` 越出视口 {:?}", cta.0, cta.1
             );
-            assert!(cta.1.center().y >= frame.screen.height() * 0.60,
-                "{label}: 主启动按钮必须在底部启动栏内，而非原顶部横幅");
+            assert!(cta.1.center().x <= frame.screen.width() * 0.46 && cta.1.center().y >= 48.0,
+                "{label}: 主启动按钮必须位于左侧启动面板，而非顶部导航或底部悬浮栏");
             let area = cta.1.area();
             for (text, r) in &frame.text_entries {
                 if text == &cta.0 || !r.is_positive() || !r.intersects(cta.1) {
@@ -642,30 +642,39 @@ fn download_wheel_scroll_reveals_import_without_visible_overflow() {
     }
 }
 
-/// 原创场景必须由实际图片纹理覆盖首页，而不是程序化横幅或小插画。
+/// R10：默认无全窗壁纸；可选背景仅能出现在右侧主页，实例库仍为独立页面。
 #[test]
-fn immersive_home_has_full_window_wallpaper_and_independent_instance_grid() {
+fn classic_home_omits_full_window_wallpaper_and_keeps_independent_instance_grid() {
     let c = ctx();
-    let (root, _store, mut app) = fixture("r9-wallpaper", 3, false, ThemeMode::Dark, &c);
+    let (root, _store, mut app) = fixture("r10-classic-home", 3, false, ThemeMode::Light, &c);
     app.page = Page::Home;
     let size = VIEWPORTS[1];
-    let first = capture(&c, size, &mut app, "r9-wallpaper-home-warmup");
+    let first = capture(&c, size, &mut app, "r10-home-warmup");
     first.assert_geometry();
-    let frame = capture(&c, size, &mut app, "r9-wallpaper-home");
-    frame.assert_geometry();
-    frame.assert_layout();
-    let textured_cover = frame.primitives.iter().any(|primitive| {
+    let frame = capture(&c, size, &mut app, "r10-default-home");
+    assert_frame(&frame, Page::Home);
+    assert_eq!(app.settings.appearance.background, BackgroundKind::None);
+    assert!(!frame.text.contains("我的实例 (3)"), "首页不能重新出现完整实例网格");
+    let custom_tex = c.load_texture("r10-optional-bg", egui::ColorImage::filled([8, 8], egui::Color32::from_rgb(72, 110, 145)), egui::TextureOptions::LINEAR);
+    let custom_id = custom_tex.id();
+    app.settings_ui.background_texture = Some(custom_tex);
+    app.settings.appearance.background = BackgroundKind::Image;
+    app.settings.appearance.background_opacity = 0.75;
+    let _ = capture(&c, size, &mut app, "r10-optional-background-warmup");
+    let frame = capture(&c, size, &mut app, "r10-optional-background");
+    assert_frame(&frame, Page::Home);
+    let image_bounds: Vec<_> = frame.primitives.iter().filter_map(|primitive| {
         if let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive {
-            if mesh.texture_id == egui::TextureId::default() || mesh.vertices.is_empty() { return false; }
+            if mesh.texture_id != custom_id || mesh.vertices.is_empty() { return None; }
             let mut bounds = egui::Rect::NOTHING;
             for vertex in &mesh.vertices { bounds.extend_with(vertex.pos); }
-            bounds.intersect(frame.screen).area() >= frame.screen.area() * 0.85
-        } else { false }
-    });
-    assert!(textured_cover, "首页必须使用覆盖窗口的原创图像纹理");
-    assert!(!frame.text.contains("我的实例 (3)"), "首页不能重新出现实例网格");
+            Some(bounds.intersect(primitive.clip_rect).intersect(frame.screen))
+        } else { None }
+    }).collect();
+    assert!(!image_bounds.is_empty(), "可选自定义背景必须实际绘制纹理");
+    assert!(image_bounds.iter().all(|b| b.left() >= frame.screen.width() * 0.20 && b.top() >= 42.0 && b.area() < frame.screen.area()*0.80), "背景不得覆盖左侧启动区或顶栏: {image_bounds:?}");
     app.page = Page::Instances;
-    let instances = capture(&c, size, &mut app, "r9-instance-grid");
+    let instances = capture(&c, size, &mut app, "r10-instance-grid");
     assert_frame(&instances, Page::Instances);
     for name in ["实例 00", "实例 01", "实例 02"] {
         assert!(instances.text.contains(name), "独立实例页缺少 {name}");
@@ -720,5 +729,52 @@ fn r9_top_navigation_clicks_and_window_controls_emit_native_commands() {
         }), "窗口控制命令缺失: idx={idx}, maximized={maximized}, {commands:?}");
         time += 0.1;
     }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn r10_home_customization_real_clicks_persist_and_restore_sections() {
+    let c = ctx();
+    let size = VIEWPORTS[1];
+    let (root, store, mut app) = fixture("r10-custom-click", 2, false, ThemeMode::Light, &c);
+    app.page = Page::Home;
+    let mut t = 1.0;
+    let mut render = |app: &mut StarTrailApp, events: Vec<Event>| {
+        t += 0.1;
+        capture_with_scale_at_time(&c, size, 1.0, app, "r10-custom-click", events, t)
+    };
+    let click = |pos: Pos2| vec![Event::PointerMoved(pos), Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}, Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+    let first = render(&mut app, vec![]);
+    let btn = first.text_entries.iter().find(|(s,_)| s == "自定义主页").unwrap().1.center();
+    let _ = render(&mut app, click(btn));
+    let _ = render(&mut app, vec![]);
+    let opened = render(&mut app, vec![]);
+    assert!(opened.text.contains("已与本地配置同步"), "点击应打开真实自定义弹出层: {}", opened.text);
+    let toggle = opened.text_entries.iter().filter(|(s,_)| s == "快捷入口").max_by(|a,b| a.1.center().x.total_cmp(&b.1.center().x)).unwrap().1.center();
+    let _ = render(&mut app, click(toggle));
+    let draft = render(&mut app, vec![]);
+    assert!(draft.text.contains("有未应用的更改"));
+    let apply = draft.text_entries.iter().find(|(s,_)| s == "应用").unwrap().1.center();
+    let _ = render(&mut app, click(apply));
+    drain(&c, &mut app);
+    let _ = render(&mut app, vec![]); // 等上一轮弹层结束布局。
+    let applied = render(&mut app, vec![]);
+    assert!(!app.settings.home_sections.shortcuts);
+    assert!(!store.settings().home_sections.shortcuts);
+    assert!(!applied.text_entries.iter().any(|(s,_)| s == "快捷入口"));
+    assert!(applied.text.contains("最近实例"));
+    let btn = applied.text_entries.iter().find(|(s,_)| s == "自定义主页").unwrap().1.center();
+    let _ = render(&mut app, vec![Event::PointerMoved(btn)]);
+    let _ = render(&mut app, click(btn));
+    let _ = render(&mut app, vec![]);
+    let opened = render(&mut app, vec![]);
+    let reset = opened.text_entries.iter().find(|(s,_)| s == "恢复默认").unwrap_or_else(|| panic!("重新打开自定义弹层失败: {}",opened.text)).1.center();
+    let _ = render(&mut app, click(reset));
+    drain(&c, &mut app);
+    let restored = render(&mut app, vec![]);
+    assert_eq!(store.settings().home_sections, startrail_core::model::HomeSections::default());
+    assert!(restored.text_entries.iter().any(|(s,_)| s == "快捷入口"));
+    restored.assert_geometry();
+    restored.assert_layout();
     std::fs::remove_dir_all(&root).unwrap();
 }

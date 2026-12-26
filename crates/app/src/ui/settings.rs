@@ -797,12 +797,37 @@ fn draw_preset_ui_preview(
         );
     }
 
-    // 2) 主内容区悬浮卡片 + 主色 CTA 示意
-    let body = Rect::from_min_max(
-        pos2(snap_px(rect.left() + 5.0, ppp), snap_px(top_rect.bottom() + 4.0, ppp)),
-        pos2(snap_px(rect.right() - 5.0, ppp), snap_px(rect.bottom() - 4.0, ppp)),
+    // 2) R10 左侧启动面板 + 右侧内容卡片迷你示意
+    let split_x = snap_px(rect.left() + (rect.width() * 0.30).clamp(16.0, 32.0), ppp);
+    let left_pane = Rect::from_min_max(
+        pos2(rect.left(), top_rect.bottom()),
+        pos2(split_x, rect.bottom()),
     );
-    if body.width() >= 28.0 && body.height() >= 14.0 {
+    let left_r = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: radius.sw,
+        se: 0,
+    };
+    clipped.rect_filled(left_pane, left_r, pal.surface);
+    clipped.line_segment(
+        [pos2(split_x, top_rect.bottom()), pos2(split_x, rect.bottom())],
+        Stroke::new(0.8, pal.border_subtle),
+    );
+    let cta_h = 6.0_f32.min((left_pane.height() - 8.0).max(3.0));
+    let cta_rect = Rect::from_min_max(
+        pos2(snap_px(left_pane.left() + 3.0, ppp), snap_px(left_pane.bottom() - cta_h - 3.0, ppp)),
+        pos2(snap_px(left_pane.right() - 3.0, ppp), snap_px(left_pane.bottom() - 3.0, ppp)),
+    );
+    if cta_rect.is_positive() {
+        clipped.rect_filled(cta_rect, CornerRadius::same(2), pal.accent);
+    }
+
+    let body = Rect::from_min_max(
+        pos2(snap_px(split_x + 4.0, ppp), snap_px(top_rect.bottom() + 4.0, ppp)),
+        pos2(snap_px(rect.right() - 4.0, ppp), snap_px(rect.bottom() - 4.0, ppp)),
+    );
+    if body.width() >= 20.0 && body.height() >= 14.0 {
         clipped.rect_filled(body, CornerRadius::same(3), pal.surface);
         clipped.rect_stroke(
             body,
@@ -810,20 +835,9 @@ fn draw_preset_ui_preview(
             Stroke::new(0.8, pal.border_subtle),
             StrokeKind::Inside,
         );
-        let btn_w = 18.0_f32.min(body.width() * 0.28);
-        let btn_h = 8.0_f32.min(body.height() - 6.0).max(4.0);
-        let btn_rect = Rect::from_min_size(
-            pos2(
-                snap_px(body.right() - btn_w - 4.0, ppp),
-                snap_px(body.center().y - btn_h * 0.5, ppp),
-            ),
-            vec2(btn_w, btn_h),
-        );
-        clipped.rect_filled(btn_rect, CornerRadius::same(2), pal.accent);
-
-        let text_max = (btn_rect.left() - body.left() - 9.0).max(8.0);
-        let line1_w = (text_max * 0.85).clamp(8.0, 46.0);
-        let line2_w = (text_max * 0.58).clamp(6.0, 32.0);
+        let text_max = (body.width() - 10.0).max(8.0);
+        let line1_w = (text_max * 0.78).clamp(8.0, 44.0);
+        let line2_w = (text_max * 0.54).clamp(6.0, 30.0);
         let l1 = Rect::from_min_size(
             pos2(snap_px(body.left() + 5.0, ppp), snap_px(body.center().y - 4.5, ppp)),
             vec2(line1_w, 3.0),
@@ -894,7 +908,7 @@ impl SettingsCategory {
 
     pub fn rail_subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "主题、壁纸与排版",
+            Self::Appearance => "主题、排版与可选背景",
             Self::GameJava => "运行时检测与安装",
             Self::DownloadLaunch => "并发、内存与窗口行为",
             Self::IntegrationsAccounts => "正版 / 离线 · API 密钥",
@@ -904,7 +918,7 @@ impl SettingsCategory {
 
     pub fn page_description(self) -> &'static str {
         match self {
-            Self::Appearance => "自定义主题配色、壁纸与界面细节，改动实时预览。",
+            Self::Appearance => "自定义主题配色、排版密度与可选主页背景，改动实时预览。",
             Self::GameJava => "配置默认 Java 路径，或按游戏版本安装托管运行时。",
             Self::DownloadLaunch => "调整资源下载策略、默认内存与游戏启停窗口行为。",
             Self::IntegrationsAccounts => "管理微软正版与本地离线档案，配置登录及模组源密钥。",
@@ -2477,7 +2491,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "界面动效",
-                "控制交互过渡与内置星轨景观的细微星光动效",
+                "控制交互过渡动画及可选主页背景的细微动效",
                 172.0,
                 |ui, _| {
                     let opts = [
@@ -2495,8 +2509,8 @@ impl StarTrailApp {
 
         ui.add_space(SPACE_LG);
 
-        // 3) 背景与壁纸（真实内置星轨山谷原画 + 自定义本地壁纸 + 关闭态实时预览与清晰说明）
-        settings_group_header(ui, ctx, &p, "背景与壁纸", |ui| {
+        // 3) 可选主页背景（默认关闭，仅作用于首页右侧主页区，绝不覆盖顶栏或左侧启动面板）
+        settings_group_header(ui, ctx, &p, "可选主页背景", |ui| {
             let mode_badge = match draft.background {
                 BackgroundKind::Procedural if draft.motion == MotionPreference::Reduced => {
                     "内置景观 · 静止"
@@ -2509,19 +2523,27 @@ impl StarTrailApp {
         });
         settings_group(ui, &p, |ui| {
             let bg_mode_desc = match draft.background {
-                BackgroundKind::Procedural => "星轨内置蓝调山谷原画，叠加受动效开关控制的柔和星光",
-                BackgroundKind::Image => "使用本地导入的 PNG / JPEG 作为全窗口壁纸",
-                BackgroundKind::None => "关闭壁纸显示，仅保留纯净主题底色",
+                BackgroundKind::Procedural => {
+                    "仅在首页右侧自定义主页区叠加内置山谷景观（默认关闭，不影响顶栏与启动面板）"
+                }
+                BackgroundKind::Image => {
+                    "使用本地导入的 PNG / JPEG 作为首页右侧主页区的可选背景"
+                }
+                BackgroundKind::None => "默认关闭背景图，仅保留清爽主题表面与排版层次",
             };
             setting_row(
                 ui,
                 ctx,
                 &p,
-                "壁纸来源",
+                "主页背景（可选）",
                 bg_mode_desc,
                 292.0,
                 |ui, _| {
                     let opts = [
+                        SegmentOption::text(
+                            BackgroundKind::None,
+                            background_mode_label(BackgroundKind::None),
+                        ),
                         SegmentOption::with_icon(
                             BackgroundKind::Procedural,
                             background_mode_label(BackgroundKind::Procedural),
@@ -2532,13 +2554,9 @@ impl StarTrailApp {
                             background_mode_label(BackgroundKind::Image),
                             Icon::Image,
                         ),
-                        SegmentOption::text(
-                            BackgroundKind::None,
-                            background_mode_label(BackgroundKind::None),
-                        ),
                     ];
                     if let Some(next_bg) =
-                        segmented_control(ui, ctx, &p, "壁纸来源", &opts, draft.background, true)
+                        segmented_control(ui, ctx, &p, "主页背景", &opts, draft.background, true)
                     {
                         self.edit_appearance(ctx, |a| a.background = next_bg);
                     }
@@ -2559,7 +2577,7 @@ impl StarTrailApp {
             let wallpaper_enabled = draft.background != BackgroundKind::None;
             // 背景亮度（百分比：100% 替代 1.000）
             let br_desc = if wallpaper_enabled {
-                "调节壁纸明暗比例（默认 100%）"
+                "调节可选主页背景的明暗比例（默认 100%）"
             } else {
                 "关闭壁纸时暂不生效；开启内置景观或自定义壁纸后可调"
             };
@@ -2594,7 +2612,7 @@ impl StarTrailApp {
 
             // 背景显现度（百分比：85% 替代 0.850）
             let op_desc = if wallpaper_enabled {
-                "控制壁纸与主题底色的融合强度（默认 85%）"
+                "控制可选主页背景与主题底色的融合强度（默认 85%）"
             } else {
                 "关闭壁纸时暂不生效；开启内置景观或自定义壁纸后可调"
             };
@@ -2907,23 +2925,24 @@ impl StarTrailApp {
         let (mode_title, mode_detail): (&str, String) = match draft.background {
             BackgroundKind::Procedural => {
                 let detail = if draft.motion == MotionPreference::Reduced {
-                    "星轨内置蓝调山谷原画，当前已开启「减少动效」，画面保持静谧静止。".to_owned()
-                } else {
-                    "星轨内置蓝调山谷原画，叠加柔和星光动效（受上方「界面动效」开关控制）。"
+                    "仅作为首页右侧区域可选背景展示；当前已开启「减少动效」，画面保持静谧静止。"
                         .to_owned()
+                } else {
+                    "仅作为首页右侧区域可选背景展示，不影响顶栏与左侧启动面板。".to_owned()
                 };
                 ("内置星轨景观", detail)
             }
             BackgroundKind::Image => match &bg_image_existing {
-                Some(rel) => ("自定义本地壁纸", format!("当前图片：{rel}")),
+                Some(rel) => ("自定义本地壁纸", format!("仅用于首页右侧区域 · 当前图片：{rel}")),
                 None => (
                     "自定义本地壁纸",
-                    "尚未选择本地图片，点击下方按钮导入 PNG / JPEG 壁纸。".to_owned(),
+                    "尚未选择本地图片，点击下方按钮导入 PNG / JPEG 作为首页右侧可选背景。"
+                        .to_owned(),
                 ),
             },
             BackgroundKind::None => (
                 "壁纸已关闭",
-                "仅使用主题纯色画布，呈现更安静的界面与更低渲染开销。".to_owned(),
+                "默认不显示背景图，以清爽主题表面与排版层次呈现桌面界面。".to_owned(),
             ),
         };
 
@@ -3020,7 +3039,7 @@ impl StarTrailApp {
             self.edit_appearance(ctx, |a| {
                 a.background_image = None;
                 if a.background == BackgroundKind::Image {
-                    a.background = BackgroundKind::Procedural;
+                    a.background = BackgroundKind::None;
                 }
             });
             self.settings_ui.background_error = None;
@@ -3110,24 +3129,33 @@ impl StarTrailApp {
                 }
             }
             BackgroundKind::None => {
-                // 纯色画布示意：极简顶部条 + 中性小卡，直观体现关闭壁纸后的静谧界面
+                // 纯色画布示意：顶部导航 + 左侧启动面板 + 右侧卡片，直观体现清爽无壁纸默认态
                 let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 14.0));
-                clipped.rect_filled(top, CornerRadius::ZERO, p.sidebar_bg);
+                clipped.rect_filled(top, CornerRadius::ZERO, p.surface);
                 clipped.line_segment(
                     [pos2(rect.left(), top.bottom()), pos2(rect.right(), top.bottom())],
                     Stroke::new(0.8, p.border_subtle),
                 );
-                let mock_card = Rect::from_min_max(
-                    pos2(rect.left() + 12.0, top.bottom() + 10.0),
-                    pos2(rect.right() - 12.0, rect.bottom() - 24.0),
-                );
-                clipped.rect_filled(mock_card, CornerRadius::same(4), p.surface);
-                clipped.rect_stroke(
-                    mock_card,
-                    CornerRadius::same(4),
+                let left_split = rect.left() + (rect.width() * 0.30).clamp(32.0, 52.0);
+                let left_pane = Rect::from_min_max(pos2(rect.left(), top.bottom()), pos2(left_split, rect.bottom()));
+                clipped.rect_filled(left_pane, CornerRadius::ZERO, p.surface);
+                clipped.line_segment(
+                    [pos2(left_split, top.bottom()), pos2(left_split, rect.bottom())],
                     Stroke::new(0.8, p.border_subtle),
-                    StrokeKind::Inside,
                 );
+                let mock_card = Rect::from_min_max(
+                    pos2(left_split + 8.0, top.bottom() + 8.0),
+                    pos2(rect.right() - 8.0, rect.bottom() - 24.0),
+                );
+                if mock_card.is_positive() {
+                    clipped.rect_filled(mock_card, CornerRadius::same(4), p.surface);
+                    clipped.rect_stroke(
+                        mock_card,
+                        CornerRadius::same(4),
+                        Stroke::new(0.8, p.border_subtle),
+                        StrokeKind::Inside,
+                    );
+                }
                 "壁纸已关闭"
             }
         };
