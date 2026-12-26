@@ -345,6 +345,15 @@ impl Default for HttpClient {
 impl HttpClient {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder()
+            // ureq defaults to Rustls even when only native-tls-no-default is
+            // compiled in. Explicitly select the platform TLS stack and OS
+            // trust store; otherwise the first HTTPS request panics on startup.
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .max_redirects(0) // 全部交由 resolve_safe_redirect 手工控制
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
@@ -917,6 +926,15 @@ fn unique_part_path(dest: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn production_https_uses_enabled_native_tls_and_platform_roots() {
+        let client = super::HttpClient::new();
+        let tls = client.agent.config().tls_config();
+        assert!(matches!(tls.provider(), ureq::tls::TlsProvider::NativeTls));
+        assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::PlatformVerifier));
+        assert!(!tls.disable_verification());
+    }
+
     use super::*;
     use crate::hash::sha1_bytes;
 
