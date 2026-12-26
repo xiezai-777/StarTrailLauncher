@@ -79,6 +79,7 @@ fn parse_cases() -> Result<Vec<Case>, String> {
                     let page = if page.eq_ignore_ascii_case("all") { "all" } else { page.as_str() };
                     let pages: &[&'static str] = match page {
                         "Home" | "home" => &["Home"],
+                        "Instances" | "instances" => &["Instances"],
                         "Account" | "account" => &["Account"],
                         "Download" | "download" => &["Download"],
                         "Versions" | "versions" => &["Versions"],
@@ -89,7 +90,7 @@ fn parse_cases() -> Result<Vec<Case>, String> {
                         "SettingsAccounts" => &["SettingsAccounts"],
                         "SettingsAbout" => &["SettingsAbout"],
                         "SettingsAll" => &["Settings", "SettingsJava", "SettingsLaunch", "SettingsAccounts", "SettingsAbout"],
-                        "all" => &["Home", "Download", "Versions", "Logs", "Settings"],
+                        "all" => &["Home", "Instances", "Download", "Versions", "Logs", "Settings"],
                         other => return Err(format!("非法页面: {other}")),
                     };
                     for &p in pages {
@@ -201,6 +202,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     let mut app = ui::StarTrailApp::from_ctx(&ctx, service);
     app.page = match case.page {
         "Home" | "Account" => ui::Page::Home,
+        "Instances" => ui::Page::Instances,
         "Download" => ui::Page::Download,
         "Versions" => ui::Page::Versions,
         "Logs" => ui::Page::Logs,

@@ -19,7 +19,22 @@ fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 760.0])
-            .with_min_inner_size([800.0, 520.0]),
+            .with_min_inner_size([800.0, 520.0])
+            .with_decorations(false)
+            .with_resizable(true),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    }
+}
+
+/// 数据目录错误窗口保留系统原生标题栏与边框，确保无需主壳层也能正常移动和关闭。
+fn error_native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([560.0, 260.0])
+            .with_min_inner_size([420.0, 220.0])
+            .with_decorations(true)
+            .with_resizable(true),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     }
@@ -91,7 +106,7 @@ fn main() -> eframe::Result {
             let message = err.to_string();
             eframe::run_native(
                 LAUNCHER_NAME,
-                native_options(),
+                error_native_options(),
                 Box::new(move |_| Ok(Box::new(StoreErrorApp(message)))),
             )
         }
@@ -127,5 +142,17 @@ mod tests {
             Err(CoreError::Auth(_))
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn main_window_is_undecorated_while_error_window_keeps_native_decorations() {
+        let main_opts = native_options();
+        assert_eq!(main_opts.viewport.decorations, Some(false));
+        assert_eq!(main_opts.viewport.resizable, Some(true));
+        assert_eq!(main_opts.viewport.inner_size, Some(egui::vec2(1160.0, 760.0)));
+        assert_eq!(main_opts.viewport.min_inner_size, Some(egui::vec2(800.0, 520.0)));
+
+        let err_opts = error_native_options();
+        assert_eq!(err_opts.viewport.decorations, Some(true));
     }
 }

@@ -97,7 +97,7 @@ fn assert_page_labels(frame: &FrameCapture, page: Page) {
     let label = &frame.label;
     let text = &frame.text;
     assert!(
-        text.contains("星轨 StarTrail") || text.contains("星轨启动器"),
+        text.contains("星轨 StarTrail") || text.contains("星轨启动器") || frame.text_entries.iter().any(|(t, _)| t == "星轨"),
         "{label}: 缺少品牌标题"
     );
     assert!(text.contains(page.label()), "{label}: 缺少页面标题 {}", page.label());
@@ -109,8 +109,15 @@ fn assert_page_labels(frame: &FrameCapture, page: Page) {
     match page {
         Page::Home => {
             assert!(
-                text.contains("我的实例") || text.contains("还没有游戏实例") || text.contains("开始使用星轨"),
-                "{label}: 缺少实例列表或空态"
+                ["安装游戏与加载器", "选择离线档案", "登录微软账号", "前往配置", "启动游戏", "停止游戏", "创建第一个实例", "新建实例"].iter().any(|s| text.contains(s)),
+                "{label}: 缺少悬浮启动栏的实际主操作"
+            );
+            assert!(!text.contains("我的实例 ("), "{label}: 首页不应再绘制实例卡片网格");
+        }
+        Page::Instances => {
+            assert!(
+                text.contains("我的实例") || text.contains("还没有游戏实例") || text.contains("新建实例"),
+                "{label}: 实例管理页缺少实例列表或创建入口"
             );
         }
         Page::Download => {
@@ -194,7 +201,7 @@ fn viewport_matrix_real_meshes_are_finite_clipped_and_labeled() {
                     let frame = capture(c, size, &mut app, &label);
                     scroll_shapes += assert_frame(&frame, page);
                     assert!(frame.stats.meshes > 0 && frame.stats.visible_triangles > 0);
-                    if long_names && page == Page::Home {
+                    if long_names && page == Page::Instances {
                         assert!(frame.text.contains("超长实例名称"), "{label}: 长名称未渲染");
                     }
                 }
@@ -202,10 +209,12 @@ fn viewport_matrix_real_meshes_are_finite_clipped_and_labeled() {
             std::fs::remove_dir_all(&root).unwrap();
         }
     }
+    // Per-page budget stays at 6 s; the sixth independent Instances page increases the matrix by 20%.
+    let budget = Duration::from_secs(6 * Page::ALL.len() as u64);
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "矩阵耗时超过 30s: {:?}",
-        started.elapsed()
+        started.elapsed() < budget,
+        "矩阵耗时超过每页预算 {:?}: {:?}",
+        budget, started.elapsed()
     );
     assert!(scroll_shapes > 0, "矩阵中应存在被有效滚动裁剪的离屏形状");
 }
@@ -291,10 +300,11 @@ fn interaction_and_geometry_smoke() {
 
     // 真实快捷键输入驱动页面切换，并逐页检查实际 mesh 与布局。
     for (key, page) in [
-        (Key::Num2, Page::Download),
-        (Key::Num3, Page::Versions),
-        (Key::Num4, Page::Logs),
-        (Key::Num5, Page::Settings),
+        (Key::Num2, Page::Instances),
+        (Key::Num3, Page::Download),
+        (Key::Num4, Page::Versions),
+        (Key::Num5, Page::Logs),
+        (Key::Num6, Page::Settings),
         (Key::Num1, Page::Home),
     ] {
         let events = vec![
@@ -318,10 +328,9 @@ fn interaction_and_geometry_smoke() {
     assert_eq!(a.mesh_signature(), b.mesh_signature(), "同状态帧几何必须确定性一致");
 
     // 用实际 theme 按钮文本包围盒中心点击，验证浅色主题切换与真实绘制。
-    let toggle = a.text_entries.iter()
-        .find(|(t, _)| t == "浅色主题")
-        .map(|(_, r)| r.center())
-        .expect("缺少浅色主题按钮");
+    let toggle = c.memory(|m| m.data.get_temp::<egui::Rect>(egui::Id::new("startrail-test-top-theme-rect")))
+        .expect("缺少顶部主题按钮的真实命中矩形")
+        .center();
     let events = vec![
         Event::ModifiersChanged(Modifiers::NONE),
         Event::PointerMoved(toggle),
@@ -538,6 +547,8 @@ fn hero_primary_cta_is_visible_and_unoccluded_at_target_viewports() {
                     && cta.1.max.y <= frame.screen.max.y - 2.0,
                 "{label}: 主按钮 `{}` 越出视口 {:?}", cta.0, cta.1
             );
+            assert!(cta.1.center().y >= frame.screen.height() * 0.60,
+                "{label}: 主启动按钮必须在底部启动栏内，而非原顶部横幅");
             let area = cta.1.area();
             for (text, r) in &frame.text_entries {
                 if text == &cta.0 || !r.is_positive() || !r.intersects(cta.1) {
@@ -629,4 +640,85 @@ fn download_wheel_scroll_reveals_import_without_visible_overflow() {
         assert!(revealed, "{label}: 鼠标滚轮未把整合包导入标题滚入可视区");
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+/// 原创场景必须由实际图片纹理覆盖首页，而不是程序化横幅或小插画。
+#[test]
+fn immersive_home_has_full_window_wallpaper_and_independent_instance_grid() {
+    let c = ctx();
+    let (root, _store, mut app) = fixture("r9-wallpaper", 3, false, ThemeMode::Dark, &c);
+    app.page = Page::Home;
+    let size = VIEWPORTS[1];
+    let first = capture(&c, size, &mut app, "r9-wallpaper-home-warmup");
+    first.assert_geometry();
+    let frame = capture(&c, size, &mut app, "r9-wallpaper-home");
+    frame.assert_geometry();
+    frame.assert_layout();
+    let textured_cover = frame.primitives.iter().any(|primitive| {
+        if let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive {
+            if mesh.texture_id == egui::TextureId::default() || mesh.vertices.is_empty() { return false; }
+            let mut bounds = egui::Rect::NOTHING;
+            for vertex in &mesh.vertices { bounds.extend_with(vertex.pos); }
+            bounds.intersect(frame.screen).area() >= frame.screen.area() * 0.85
+        } else { false }
+    });
+    assert!(textured_cover, "首页必须使用覆盖窗口的原创图像纹理");
+    assert!(!frame.text.contains("我的实例 (3)"), "首页不能重新出现实例网格");
+    app.page = Page::Instances;
+    let instances = capture(&c, size, &mut app, "r9-instance-grid");
+    assert_frame(&instances, Page::Instances);
+    for name in ["实例 00", "实例 01", "实例 02"] {
+        assert!(instances.text.contains(name), "独立实例页缺少 {name}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 点击真实顶栏导航与窗口控制图标；验证导航切换稳定、原生 viewport 命令正确发出。
+#[test]
+fn r9_top_navigation_clicks_and_window_controls_emit_native_commands() {
+    let c = ctx();
+    let size = VIEWPORTS[1];
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
+    let (root, _store, mut app) = fixture("r9-titlebar", 1, false, ThemeMode::Dark, &c);
+    let mut time = 1.0;
+    for (label, expected) in [("实例管理", Page::Instances), ("首页", Page::Home), ("设置", Page::Settings)] {
+        let f = capture_with_scale_at_time(&c, size, 1.0, &mut app, "nav-click-warmup", vec![], time);
+        let r = f.text_entries.iter().find(|(t, rect)| t == label && rect.center().y < 50.0)
+            .map(|(_, r)| *r).expect("顶栏真实标签");
+        let pos = r.center();
+        time += 0.1;
+        let mut input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+        input.events = vec![Event::PointerMoved(pos), Event::PointerButton {pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE},
+            Event::PointerButton {pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+        let mut out = c.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        assert_eq!(app.page, expected, "点击 {label} 应切换页面");
+        time += 0.1;
+    }
+    // Commands are tested through real egui input/output; actual OS chrome is verified by Windows build + manual smoke.
+    for (idx, maximized) in [(0usize,false),(1,false),(1,true),(2,false)] {
+        let mut input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(maximized);
+        let mut out = c.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let r = c.memory(|m| m.data.get_temp::<egui::Rect>(egui::Id::new(("startrail-test-window-control", idx)))).expect("实际窗口按钮命中区域");
+        let pos = r.center();
+        time += 0.1;
+        let mut input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(maximized);
+        input.events = vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE},
+            Event::PointerButton{pos,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+        let mut out = c.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let commands = &out.viewport_output.get(&egui::ViewportId::ROOT).expect("根视口输出").commands;
+        assert!(commands.iter().any(|cmd| match (idx,maximized,cmd) {
+            (0,_,egui::ViewportCommand::Minimized(true)) => true,
+            (1,false,egui::ViewportCommand::Maximized(true)) => true,
+            (1,true,egui::ViewportCommand::Maximized(false)) => true,
+            (2,_,egui::ViewportCommand::Close) => true,
+            _ => false,
+        }), "窗口控制命令缺失: idx={idx}, maximized={maximized}, {commands:?}");
+        time += 0.1;
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

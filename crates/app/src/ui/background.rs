@@ -387,6 +387,12 @@ pub fn load_stored_image(root: &std::path::Path, rel: &str) -> Result<ImageData,
 pub const BUILTIN_WALLPAPER_JPEG: &[u8] = include_bytes!("../../assets/startrail-valley.jpg");
 
 pub fn load_builtin_wallpaper() -> Result<ImageData, String> {
+    // ImageData shares decoded pixels through Arc; at most one bounded process decode.
+    static BUILTIN_CACHE: std::sync::OnceLock<Result<ImageData, String>> = std::sync::OnceLock::new();
+    BUILTIN_CACHE.get_or_init(decode_builtin_wallpaper).clone()
+}
+
+fn decode_builtin_wallpaper() -> Result<ImageData, String> {
     if BUILTIN_WALLPAPER_JPEG.len() as u64 > MAX_IMAGE_BYTES {
         return Err("内置壁纸超过大小限制".into());
     }
@@ -401,6 +407,19 @@ pub fn load_builtin_wallpaper() -> Result<ImageData, String> {
             rgba.as_raw(),
         ),
     )))
+}
+
+/// Home and Settings use one GPU texture per context instead of separately
+/// decoding/uploading the same original image. No database or device state.
+pub fn load_builtin_wallpaper_texture(ctx: &egui::Context) -> Result<TextureHandle, String> {
+    let id = egui::Id::new("startrail-shared-builtin-valley");
+    if let Some(tex) = ctx.memory(|m| m.data.get_temp::<TextureHandle>(id)) {
+        return Ok(tex);
+    }
+    let tex = ctx.load_texture("startrail-builtin-valley-wallpaper",
+        load_builtin_wallpaper()?, egui::TextureOptions::LINEAR);
+    ctx.memory_mut(|m| m.data.insert_temp(id, tex.clone()));
+    Ok(tex)
 }
 
 fn premul_alpha(c: Color32, factor: f32) -> Color32 {

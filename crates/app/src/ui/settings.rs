@@ -1,9 +1,8 @@
-//! 设置页：Windows 11 / macOS 风格分类导航（状态驻留于本地 egui memory，零核心结构侵入）、
-//! 4px 基准间距与冷灰中性层次、统一「左标题/说明 + 右现代控件 + 窄宽自动堆叠」设置行、
-//! 分段切换 / 拨动开关 / 百分比滑块与易懂圆角档位、外观预设本地安全 JSON 导入/导出
-//! （纯数据、无路径/凭据、有界读取、先预览再应用）、Java 管理、下载与启动、账号与密钥及关于信息。
+//! 设置页：适配顶部全局导航的 R9 左侧粘性分类导航 + 独立内容滚动区（分类状态驻留于本地 egui memory），
+//! 4px 栅格中性层次、统一「左标题/说明 + 右现代控件 + 窄宽自动堆叠」设置行、
+//! 内置星轨原画壁纸实时预览（含受动效开关控制的细微星光动效）、自定义本地壁纸与关闭态、
+//! 外观预设本地安全 JSON 导入/导出、Java 管理、下载与启动、账号集成及存储关于。
 
-use super::art;
 use super::background;
 use super::helpers::cf_key_is_placeholder;
 use super::icons::{self, Icon};
@@ -27,7 +26,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 本地外观预设分享 JSON 的严格大小上限（16 KiB）与模式标识。
 pub const MAX_PRESET_JSON_BYTES: u64 = 16 * 1024;
@@ -391,7 +390,7 @@ impl StarTrailApp {
                     self.notify_err(err);
                 }
                 PresetIoEvent::Exported(Ok(file_name)) => {
-                    let msg = format!("已导出纯数据外观预设：{file_name}（不含账号、密钥或本地路径）");
+                    let msg = format!("已导出外观预设：{file_name}（不含账号、密钥或本地壁纸路径）");
                     self.settings_ui.appearance_feedback = Some(msg.clone());
                     self.notify(BannerLevel::Ok, msg);
                 }
@@ -626,20 +625,22 @@ impl StarTrailApp {
     }
 }
 
-/// 4px 基础间距体系（4 / 8 / 12 / 16 / 24 / 32）。
-const SPACE_XS: f32 = 4.0;
-const SPACE_SM: f32 = 8.0;
-const SPACE_MD: f32 = 12.0;
-const SPACE_LG: f32 = 16.0;
-const SPACE_XL: f32 = 24.0;
-const SPACE_2XL: f32 = 32.0;
+/// 4px 基础间距体系（复用 theme 统一常量：4 / 8 / 12 / 16 / 24 / 32）。
+const SPACE_XS: f32 = theme::SPACE_XS;
+const SPACE_SM: f32 = theme::SPACE_SM;
+const SPACE_MD: f32 = theme::SPACE_MD;
+const SPACE_LG: f32 = theme::SPACE_LG;
+const SPACE_XL: f32 = theme::SPACE_XL;
+const SPACE_2XL: f32 = theme::SPACE_2XL;
 
-/// 统一桌面控件尺寸与响应式阈值。
-const CONTROL_H: f32 = 32.0;
+/// 统一桌面控件尺寸、动效时长（150–250ms）与响应式阈值。
+const CONTROL_H: f32 = theme::CONTROL_HEIGHT_MD;
 const SEGMENT_H: f32 = 26.0;
 const TOGGLE_W: f32 = 40.0;
 const TOGGLE_H: f32 = 22.0;
 const SLIDER_H: f32 = 28.0;
+const TRANSITION_HOVER: f32 = 0.16;
+const TRANSITION_STATE: f32 = 0.20;
 const TWO_PANE_MIN_WIDTH: f32 = 780.0;
 const WIDE_RAIL_MIN_WIDTH: f32 = 1040.0;
 const MAX_SETTINGS_CONTENT_WIDTH: f32 = 860.0;
@@ -655,6 +656,201 @@ pub const ROUNDNESS_PRESETS: [(f32, &str); 5] = [
     (14.0, "圆润"),
     (18.0, "全圆"),
 ];
+
+/// 背景模式的清晰中文显示名称（保留底层序列化值 `procedural` / `image` / `none` 不变）。
+pub fn background_mode_label(kind: BackgroundKind) -> &'static str {
+    match kind {
+        BackgroundKind::Procedural => "内置景观",
+        BackgroundKind::Image => "自定义壁纸",
+        BackgroundKind::None => "关闭壁纸",
+    }
+}
+
+/// 共用首页的本地纹理缓存，避免打开设置再次解码上传。
+fn builtin_wallpaper_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    background::load_builtin_wallpaper_texture(ctx).ok()
+}
+
+/// 叠加在内置星轨景观预览上的细微星光动效（严格受「界面动效」开关控制，减少动效时完全静止）。
+fn paint_builtin_scene_motion(
+    painter: &egui::Painter,
+    rect: Rect,
+    time: f32,
+    opacity: f32,
+    p: &Palette,
+) {
+    if !rect.is_positive() || !time.is_finite() || opacity <= 0.01 {
+        return;
+    }
+    let op = opacity.clamp(0.0, 1.0);
+    let painter = painter.with_clip_rect(rect);
+    let w = rect.width();
+    let h = rect.height();
+
+    // 1) 蓝调天际细微星点闪烁
+    const STARS: [(f32, f32, f32, f32, f32); 4] = [
+        (0.18, 0.18, 1.15, 1.4, 0.0),
+        (0.37, 0.14, 1.00, 1.9, 1.7),
+        (0.66, 0.21, 1.25, 1.2, 3.1),
+        (0.82, 0.15, 0.95, 2.2, 4.5),
+    ];
+    for &(ux, uy, r, speed, phase) in &STARS {
+        let wave = 0.5 + 0.5 * (time * speed + phase).sin();
+        let alpha = ((0.18 + 0.52 * wave) * op * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let center = pos2(rect.left() + w * ux, rect.top() + h * uy);
+        painter.circle_filled(
+            center,
+            r,
+            Color32::from_rgba_unmultiplied(236, 245, 255, alpha),
+        );
+    }
+
+    // 2) 柔和流星掠影（约 5.5 秒周期出现一次）
+    let cycle = (time * 0.18).rem_euclid(1.0);
+    if cycle < 0.34 {
+        let prog = cycle / 0.34;
+        let fade = (prog * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+        let head = pos2(
+            rect.left() + w * (0.48 + 0.36 * prog),
+            rect.top() + h * (0.10 + 0.22 * prog),
+        );
+        let tail = pos2(head.x - w * 0.11, head.y - h * 0.068);
+        let tail_col = Color32::from_rgba_unmultiplied(
+            225,
+            242,
+            255,
+            (fade * 0.58 * op * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        painter.line_segment([tail, head], Stroke::new(1.25, tail_col));
+        let head_col = Color32::from_rgba_unmultiplied(
+            255,
+            252,
+            240,
+            (fade * 0.85 * op * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        painter.circle_filled(head, 1.6, head_col);
+    }
+
+    // 3) 山谷小屋暖光呼吸
+    let cabin_wave = 0.5 + 0.5 * (time * 0.9 + 0.8).sin();
+    let warm_alpha = ((0.10 + 0.14 * cabin_wave) * op * if p.is_dark { 1.0 } else { 0.7 } * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let cabin_pos = pos2(rect.left() + w * 0.61, rect.top() + h * 0.64);
+    painter.circle_filled(
+        cabin_pos,
+        (h * 0.075).clamp(4.0, 9.0),
+        Color32::from_rgba_unmultiplied(255, 206, 130, warm_alpha),
+    );
+}
+
+/// 主题预设迷你界面预览：采用 R9 顶部导航 + 卡片骨架示意真实主题色板，不再绘制程序化山体。
+fn draw_preset_ui_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    pal: &Palette,
+    radius: CornerRadius,
+    ppp: f32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, radius, pal.bg);
+
+    // 1) 顶部全局导航栏示意
+    let top_h = 11.0_f32.min(rect.height() * 0.32);
+    let top_rect = Rect::from_min_max(rect.min, pos2(rect.right(), snap_px(rect.top() + top_h, ppp)));
+    let top_r = CornerRadius {
+        nw: radius.nw,
+        ne: radius.ne,
+        sw: 0,
+        se: 0,
+    };
+    clipped.rect_filled(top_rect, top_r, pal.sidebar_bg);
+    clipped.line_segment(
+        [pos2(rect.left(), top_rect.bottom()), pos2(rect.right(), top_rect.bottom())],
+        Stroke::new(0.8, pal.border_subtle),
+    );
+
+    let brand_dot = Rect::from_min_size(
+        pos2(snap_px(rect.left() + 5.0, ppp), snap_px(rect.top() + 3.0, ppp)),
+        vec2(5.0, 5.0),
+    );
+    clipped.rect_filled(brand_dot, CornerRadius::same(2), pal.brand_bg);
+    let active_tab = Rect::from_min_size(
+        pos2(snap_px(brand_dot.right() + 5.0, ppp), snap_px(rect.top() + 4.0, ppp)),
+        vec2(14.0, 3.0),
+    );
+    clipped.rect_filled(active_tab, CornerRadius::same(1), pal.accent);
+    if active_tab.right() + 18.0 < rect.right() {
+        let muted_tab = Rect::from_min_size(
+            pos2(snap_px(active_tab.right() + 4.0, ppp), snap_px(rect.top() + 4.0, ppp)),
+            vec2(11.0, 3.0),
+        );
+        clipped.rect_filled(
+            muted_tab,
+            CornerRadius::same(1),
+            theme::blend(pal.sidebar_bg, pal.muted, 0.55),
+        );
+    }
+
+    // 2) 主内容区悬浮卡片 + 主色 CTA 示意
+    let body = Rect::from_min_max(
+        pos2(snap_px(rect.left() + 5.0, ppp), snap_px(top_rect.bottom() + 4.0, ppp)),
+        pos2(snap_px(rect.right() - 5.0, ppp), snap_px(rect.bottom() - 4.0, ppp)),
+    );
+    if body.width() >= 28.0 && body.height() >= 14.0 {
+        clipped.rect_filled(body, CornerRadius::same(3), pal.surface);
+        clipped.rect_stroke(
+            body,
+            CornerRadius::same(3),
+            Stroke::new(0.8, pal.border_subtle),
+            StrokeKind::Inside,
+        );
+        let btn_w = 18.0_f32.min(body.width() * 0.28);
+        let btn_h = 8.0_f32.min(body.height() - 6.0).max(4.0);
+        let btn_rect = Rect::from_min_size(
+            pos2(
+                snap_px(body.right() - btn_w - 4.0, ppp),
+                snap_px(body.center().y - btn_h * 0.5, ppp),
+            ),
+            vec2(btn_w, btn_h),
+        );
+        clipped.rect_filled(btn_rect, CornerRadius::same(2), pal.accent);
+
+        let text_max = (btn_rect.left() - body.left() - 9.0).max(8.0);
+        let line1_w = (text_max * 0.85).clamp(8.0, 46.0);
+        let line2_w = (text_max * 0.58).clamp(6.0, 32.0);
+        let l1 = Rect::from_min_size(
+            pos2(snap_px(body.left() + 5.0, ppp), snap_px(body.center().y - 4.5, ppp)),
+            vec2(line1_w, 3.0),
+        );
+        let l2 = Rect::from_min_size(
+            pos2(snap_px(body.left() + 5.0, ppp), snap_px(body.center().y + 1.5, ppp)),
+            vec2(line2_w, 2.5),
+        );
+        clipped.rect_filled(
+            l1,
+            CornerRadius::same(1),
+            theme::blend(pal.surface, pal.text, 0.62),
+        );
+        clipped.rect_filled(
+            l2,
+            CornerRadius::same(1),
+            theme::blend(pal.surface, pal.muted, 0.52),
+        );
+    }
+
+    clipped.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(0.8, pal.border_subtle),
+        StrokeKind::Inside,
+    );
+}
 
 /// Windows 11 / macOS 风格设置分类：通过本地 egui memory 保持当前选择，不修改 `ui.rs` 或 core 模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -698,21 +894,21 @@ impl SettingsCategory {
 
     pub fn rail_subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "主题、主色、圆角与背景",
-            Self::GameJava => "Java 检测与显式安装",
-            Self::DownloadLaunch => "并发、内存与退出行为",
-            Self::IntegrationsAccounts => "微软正版账号 · CurseForge API",
-            Self::StorageAbout => "数据目录、版本与字体",
+            Self::Appearance => "主题、壁纸与排版",
+            Self::GameJava => "运行时检测与安装",
+            Self::DownloadLaunch => "并发、内存与窗口行为",
+            Self::IntegrationsAccounts => "正版 / 离线 · API 密钥",
+            Self::StorageAbout => "数据目录、字体与版本",
         }
     }
 
     pub fn page_description(self) -> &'static str {
         match self {
-            Self::Appearance => "调整主题世界、主色强调、界面圆角与背景质感，所有改动实时预览。",
-            Self::GameJava => "配置默认 Java 路径、查看本机与托管运行时，或按需安装 Adoptium Java。",
-            Self::DownloadLaunch => "控制下载并发与失败重试策略，配置默认分配内存及游戏启停后的窗口行为。",
-            Self::IntegrationsAccounts => "管理微软正版与本地离线档案，配置 Microsoft Client ID 与 CurseForge API 密钥。",
-            Self::StorageAbout => "查看启动器本地数据目录、工作区统计、本机字体栈与原生架构信息。",
+            Self::Appearance => "自定义主题配色、壁纸与界面细节，改动实时预览。",
+            Self::GameJava => "配置默认 Java 路径，或按游戏版本安装托管运行时。",
+            Self::DownloadLaunch => "调整资源下载策略、默认内存与游戏启停窗口行为。",
+            Self::IntegrationsAccounts => "管理微软正版与本地离线档案，配置登录及模组源密钥。",
+            Self::StorageAbout => "管理本地数据目录，查看运行环境与版本信息。",
         }
     }
 
@@ -872,22 +1068,18 @@ pub fn snap_slider_value(raw: f32, min: f32, max: f32, step: f32) -> f32 {
 
 fn java_major_description(major: u32) -> &'static str {
     match major {
-        8 => "Java 8 · 适用于 Minecraft 1.16.5 及更早版本",
-        16 => "Java 16 · 适用于 Minecraft 1.17",
-        17 => "Java 17 · 适用于 Minecraft 1.18 – 1.20.4",
-        21 => "Java 21 · 适用于 Minecraft 1.20.5 – 25.x",
-        25 => "Java 25 · 适用于 Minecraft 26.x 及更高版本",
-        _ => "仅在点击安装时向 Adoptium 官方源发起请求",
+        8 => "适用于 Minecraft 1.16.5 及更早版本",
+        16 => "适用于 Minecraft 1.17",
+        17 => "适用于 Minecraft 1.18 – 1.20.4",
+        21 => "适用于 Minecraft 1.20.5 – 25.x",
+        25 => "适用于 Minecraft 26.x 及更高版本",
+        _ => "按需从 Adoptium 官方源下载",
     }
 }
 
 #[inline]
 fn snap_px(v: f32, ppp: f32) -> f32 {
-    if ppp.is_finite() && ppp > 0.0 {
-        (v * ppp).round() / ppp
-    } else {
-        v.round()
-    }
+    theme::snap_to_pixel(v, ppp)
 }
 
 #[inline]
@@ -900,17 +1092,17 @@ fn snap_rect(r: Rect, ppp: f32) -> Rect {
 
 #[inline]
 fn group_radius(p: &Palette) -> CornerRadius {
-    CornerRadius::same(p.radius.clamp(0.0, 14.0).round() as u8)
+    p.card_radius()
 }
 
 #[inline]
 fn control_radius(p: &Palette) -> CornerRadius {
-    CornerRadius::same((p.radius - 2.0).clamp(0.0, 10.0).round() as u8)
+    p.control_radius()
 }
 
 #[inline]
 fn inner_radius(p: &Palette) -> CornerRadius {
-    CornerRadius::same((p.radius - 4.0).clamp(0.0, 8.0).round() as u8)
+    p.compact_radius()
 }
 
 #[derive(Clone, Copy)]
@@ -980,8 +1172,15 @@ fn segmented_control<T: Copy + PartialEq>(
     let fits_one_line = total_inner_w + 8.0 <= avail;
 
     Frame::default()
-        .fill(p.surface_alt)
-        .stroke(Stroke::new(0.8, p.border_subtle))
+        .fill(if enabled { p.control_bg() } else { p.control_disabled_bg() })
+        .stroke(Stroke::new(
+            1.0,
+            if enabled {
+                p.border_subtle
+            } else {
+                p.control_disabled_border()
+            },
+        ))
         .corner_radius(outer_r)
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
@@ -997,25 +1196,26 @@ fn segmented_control<T: Copy + PartialEq>(
 
                     let fill = if !enabled {
                         if active {
-                            theme::blend(p.surface_alt, p.surface, 0.5)
+                            theme::blend(p.control_disabled_bg(), p.surface, 0.5)
                         } else {
                             Color32::TRANSPARENT
                         }
                     } else if active {
-                        if p.is_dark {
-                            p.surface_elevated
+                        let base = if p.is_dark { p.surface_elevated } else { p.surface };
+                        if pressed {
+                            theme::blend(base, p.surface_alt, 0.22)
                         } else {
-                            p.surface
+                            base
                         }
                     } else if pressed {
-                        theme::blend(p.surface_alt, p.border, 0.32)
+                        p.control_pressed()
                     } else if hovered {
-                        theme::blend(p.surface_alt, p.surface_elevated, 0.65)
+                        p.control_hover()
                     } else {
                         Color32::TRANSPARENT
                     };
                     let stroke = if active && enabled {
-                        Stroke::new(0.8, theme::blend(p.border_subtle, p.border, 0.45))
+                        Stroke::new(1.0, if p.is_dark { p.border } else { p.border_subtle })
                     } else {
                         Stroke::NONE
                     };
@@ -1125,33 +1325,33 @@ fn toggle_switch(
     let t = if reduced_motion {
         if *on { 1.0 } else { 0.0 }
     } else {
-        ctx.animate_bool_with_time(resp.id.with("toggle-pos"), *on, 0.14)
+        ctx.animate_bool_with_time(resp.id.with("toggle-pos"), *on, TRANSITION_STATE)
     };
     let pressed = enabled && resp.is_pointer_button_down_on();
     let hovered = enabled && resp.hovered();
 
     let off_fill = if !enabled {
-        p.surface_alt
+        p.control_disabled_bg()
     } else if pressed {
-        theme::blend(p.surface_alt, p.border, 0.5)
+        p.control_pressed()
     } else if hovered {
-        p.surface_elevated
+        p.control_hover()
     } else {
-        p.surface_alt
+        p.control_bg()
     };
     let on_fill = if !enabled {
-        theme::blend(p.surface_alt, p.border, 0.35)
+        theme::blend(p.control_disabled_bg(), p.accent, 0.32)
     } else if pressed {
-        p.accent_deep
+        p.accent_pressed()
     } else if hovered {
         p.accent_hover
     } else {
         p.accent
     };
     let track_fill = theme::blend(off_fill, on_fill, t);
-    let track_r = CornerRadius::same((TOGGLE_H * 0.5).round() as u8);
+    let track_r = p.pill_radius(TOGGLE_H);
     let track_stroke = if !enabled {
-        Stroke::new(0.8, p.border_subtle)
+        Stroke::new(1.0, p.control_disabled_border())
     } else if t < 0.5 {
         Stroke::new(
             1.0,
@@ -1259,6 +1459,16 @@ fn modern_slider(
         }
     }
     if enabled && resp.has_focus() {
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         let mut delta = 0.0_f32;
         let mut jump: Option<f32> = None;
         ctx.input(|i| {
@@ -1294,7 +1504,7 @@ fn modern_slider(
     let accent_col = if !enabled {
         p.faint
     } else if pressed {
-        p.accent_deep
+        p.accent_pressed()
     } else if hovered {
         p.accent_hover
     } else {
@@ -1611,125 +1821,177 @@ fn draw_category_header(
     ui.add_space(SPACE_LG);
 }
 
-/// 桌面宽屏左侧分类导航栏（Windows 11 / macOS System Settings 风格）。
+/// 桌面宽屏左侧粘性分类导航栏（配合顶部全局导航独立承载设置分类与未保存草稿提示）。
 fn draw_settings_category_rail(
     ctx: &egui::Context,
     ui: &mut Ui,
     p: &Palette,
     active: SettingsCategory,
     reduced_motion: bool,
+    appearance_dirty: bool,
     nav_width: f32,
 ) -> Option<SettingsCategory> {
     let mut next = None;
     let ppp = ctx.pixels_per_point();
     let item_r = control_radius(p);
     let icon_size = 16.0_f32;
-    let text_budget = (nav_width - 14.0 - icon_size - 10.0 - 10.0).max(80.0);
+    let rail_fill = theme::blend(p.bg, p.surface, if p.is_dark { 0.72 } else { 0.88 });
+    let inner_w = (nav_width - SPACE_SM * 2.0 - 2.0).max(120.0);
+    let text_budget = (inner_w - 14.0 - icon_size - 10.0 - 16.0).max(80.0);
     let title_lh = TextToken::Button.line_height_for_ctx(ctx);
+    let rail_max_h = (ui.available_height() - SPACE_SM * 2.0 - 2.0).max(120.0);
 
-    ui.vertical(|ui| {
-        ui.set_width(nav_width);
-        ui.set_max_width(nav_width);
-        ui.spacing_mut().item_spacing.y = SPACE_XS;
+    Frame::default()
+        .fill(rail_fill)
+        .stroke(Stroke::new(1.0, p.border_subtle))
+        .corner_radius(group_radius(p))
+        .inner_margin(Margin::same(SPACE_SM as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            egui::ScrollArea::vertical()
+                .id_salt("settings-category-rail")
+                .max_height(rail_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = SPACE_XS;
 
-        for cat in SettingsCategory::ALL {
-            let selected = cat == active;
-            // LayoutJob reads the context for DPI and typography. Build before locking fonts.
-            let measure_job = TextToken::Caption.layout_job(ctx, cat.rail_subtitle(), p.muted, text_budget);
-            let measure_sub = ui.fonts_mut(|f| f.layout_job(measure_job));
-            let item_h = (SPACE_SM * 2.0 + title_lh + 2.0 + measure_sub.size().y)
-                .max(54.0)
-                .ceil();
-            let (raw_rect, resp) = ui.allocate_exact_size(vec2(nav_width, item_h), Sense::click());
-            let rect = snap_rect(raw_rect, ppp);
-            let pressed = resp.is_pointer_button_down_on();
-            let hover_t = if reduced_motion {
-                if resp.hovered() { 1.0 } else { 0.0 }
-            } else {
-                ctx.animate_bool_with_time(resp.id.with("rail-hover"), resp.hovered(), 0.12)
-            };
+                    for cat in SettingsCategory::ALL {
+                        let selected = cat == active;
+                        let show_dirty_dot =
+                            appearance_dirty && cat == SettingsCategory::Appearance;
+                        // LayoutJob reads the context for DPI and typography. Build before locking fonts.
+                        let measure_job = TextToken::Caption.layout_job(
+                            ctx,
+                            cat.rail_subtitle(),
+                            p.muted,
+                            text_budget,
+                        );
+                        let measure_sub = ui.fonts_mut(|f| f.layout_job(measure_job));
+                        let item_h = (SPACE_SM * 2.0 + title_lh + 2.0 + measure_sub.size().y)
+                            .max(52.0)
+                            .ceil();
+                        let (raw_rect, resp) =
+                            ui.allocate_exact_size(vec2(inner_w, item_h), Sense::click());
+                        let rect = snap_rect(raw_rect, ppp);
+                        let pressed = resp.is_pointer_button_down_on();
+                        let hover_t = if reduced_motion {
+                            if resp.hovered() { 1.0 } else { 0.0 }
+                        } else {
+                            ctx.animate_bool_with_time(
+                                resp.id.with("rail-hover"),
+                                resp.hovered(),
+                                TRANSITION_HOVER,
+                            )
+                        };
 
-            let fill = if selected {
-                if p.is_dark { p.surface_elevated } else { p.surface }
-            } else if pressed {
-                theme::blend(p.surface_alt, p.border, 0.25)
-            } else if hover_t > 0.01 {
-                theme::blend(p.bg, p.surface_alt, hover_t)
-            } else {
-                Color32::TRANSPARENT
-            };
-            let stroke = if selected {
-                Stroke::new(0.8, p.border_subtle)
-            } else {
-                Stroke::NONE
-            };
-            let title_fg = if selected || resp.hovered() || pressed {
-                p.text
-            } else {
-                theme::blend(p.text, p.muted, 0.25)
-            };
-            let sub_fg = if selected { p.muted } else { p.faint };
-            let icon_fg = if selected {
-                p.accent
-            } else if resp.hovered() {
-                p.text
-            } else {
-                p.muted
-            };
+                        let selected_fill = theme::blend(
+                            if p.is_dark { p.surface_elevated } else { p.surface },
+                            p.accent,
+                            if p.is_dark { 0.10 } else { 0.06 },
+                        );
+                        let fill = if selected {
+                            selected_fill
+                        } else if pressed {
+                            p.control_pressed()
+                        } else if hover_t > 0.01 {
+                            theme::blend(rail_fill, p.control_hover(), hover_t)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if selected {
+                            Stroke::new(1.0, p.control_border_selected())
+                        } else {
+                            Stroke::NONE
+                        };
+                        let title_fg = if selected || resp.hovered() || pressed {
+                            p.text
+                        } else {
+                            theme::blend(p.text, p.muted, 0.22)
+                        };
+                        let sub_fg = if selected { p.muted } else { p.faint };
+                        let icon_fg = if selected {
+                            p.accent
+                        } else if resp.hovered() {
+                            p.text
+                        } else {
+                            p.muted
+                        };
 
-            let painter = ui.painter();
-            if fill != Color32::TRANSPARENT {
-                painter.rect_filled(rect, item_r, fill);
-            }
-            if stroke != Stroke::NONE {
-                painter.rect_stroke(rect, item_r, stroke, StrokeKind::Inside);
-            }
-            if selected {
-                let bar_h = 20.0_f32;
-                let bar_y = snap_px(rect.center().y - bar_h * 0.5, ppp);
-                let bar = Rect::from_min_size(
-                    pos2(snap_px(rect.left() + 3.0, ppp), bar_y),
-                    vec2(3.0, bar_h),
-                );
-                painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-            }
-            if resp.has_focus() {
-                painter.rect_stroke(
-                    rect.expand(1.0),
-                    item_r,
-                    widgets::focus_stroke(p, &resp),
-                    StrokeKind::Outside,
-                );
-            }
+                        let painter = ui.painter();
+                        if fill != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, item_r, fill);
+                        }
+                        if stroke != Stroke::NONE {
+                            painter.rect_stroke(rect, item_r, stroke, StrokeKind::Inside);
+                        }
+                        if selected {
+                            let bar_h = 20.0_f32;
+                            let bar_y = snap_px(rect.center().y - bar_h * 0.5, ppp);
+                            let bar = Rect::from_min_size(
+                                pos2(snap_px(rect.left() + 3.0, ppp), bar_y),
+                                vec2(3.0, bar_h),
+                            );
+                            painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+                        }
+                        if resp.has_focus() {
+                            painter.rect_stroke(
+                                rect.expand(1.0),
+                                item_r,
+                                widgets::focus_stroke(p, &resp),
+                                StrokeKind::Outside,
+                            );
+                        }
 
-            let icon_rect = Rect::from_min_size(
-                pos2(
-                    snap_px(rect.left() + 14.0, ppp),
-                    snap_px(rect.top() + SPACE_SM + (title_lh - icon_size) * 0.5, ppp),
-                ),
-                vec2(icon_size, icon_size),
-            );
-            icons::paint(painter, icon_rect, cat.icon(), icon_fg);
+                        let icon_rect = Rect::from_min_size(
+                            pos2(
+                                snap_px(rect.left() + 12.0, ppp),
+                                snap_px(rect.top() + SPACE_SM + (title_lh - icon_size) * 0.5, ppp),
+                            ),
+                            vec2(icon_size, icon_size),
+                        );
+                        icons::paint(painter, icon_rect, cat.icon(), icon_fg);
 
-            let text_x = snap_px(icon_rect.right() + 10.0, ppp);
-            let title_y = snap_px(rect.top() + SPACE_SM, ppp);
-            let title_job = TextToken::Button.elided_job(ctx, cat.title(), title_fg, text_budget);
-            let sub_job = TextToken::Caption.layout_job(ctx, cat.rail_subtitle(), sub_fg, text_budget);
-            let title_galley = ui.fonts_mut(|f| f.layout_job(title_job));
-            let sub_galley = ui.fonts_mut(|f| f.layout_job(sub_job));
-            painter.galley(pos2(text_x, title_y), title_galley, title_fg);
-            painter.galley(
-                pos2(text_x, snap_px(title_y + title_lh + 2.0, ppp)),
-                sub_galley,
-                sub_fg,
-            );
+                        let text_x = snap_px(icon_rect.right() + 10.0, ppp);
+                        let title_y = snap_px(rect.top() + SPACE_SM, ppp);
+                        let title_job =
+                            TextToken::Button.elided_job(ctx, cat.title(), title_fg, text_budget);
+                        let sub_job = TextToken::Caption.layout_job(
+                            ctx,
+                            cat.rail_subtitle(),
+                            sub_fg,
+                            text_budget,
+                        );
+                        let title_galley = ui.fonts_mut(|f| f.layout_job(title_job));
+                        let sub_galley = ui.fonts_mut(|f| f.layout_job(sub_job));
+                        painter.galley(pos2(text_x, title_y), title_galley, title_fg);
+                        painter.galley(
+                            pos2(text_x, snap_px(title_y + title_lh + 2.0, ppp)),
+                            sub_galley,
+                            sub_fg,
+                        );
 
-            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, cat.title().to_owned()));
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
-                next = Some(cat);
-            }
-        }
-    });
+                        if show_dirty_dot {
+                            painter.circle_filled(
+                                pos2(
+                                    snap_px(rect.right() - 10.0, ppp),
+                                    snap_px(title_y + title_lh * 0.5, ppp),
+                                ),
+                                3.0,
+                                p.warn,
+                            );
+                        }
+
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, true, cat.title().to_owned())
+                        });
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+                            next = Some(cat);
+                        }
+                    }
+                });
+        });
     next
 }
 
@@ -1739,6 +2001,8 @@ fn draw_settings_category_bar(
     ui: &mut Ui,
     p: &Palette,
     active: SettingsCategory,
+    reduced_motion: bool,
+    appearance_dirty: bool,
 ) -> Option<SettingsCategory> {
     let mut next = None;
     let ppp = ctx.pixels_per_point();
@@ -1748,7 +2012,7 @@ fn draw_settings_category_bar(
 
     Frame::default()
         .fill(p.surface)
-        .stroke(Stroke::new(0.8, p.border_subtle))
+        .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(control_radius(p))
         .inner_margin(Margin::same(SPACE_XS as i8))
         .show(ui, |ui| {
@@ -1758,24 +2022,39 @@ fn draw_settings_category_bar(
                 ui.spacing_mut().item_spacing = vec2(SPACE_XS, SPACE_XS);
                 for cat in SettingsCategory::ALL {
                     let selected = cat == active;
+                    let show_dirty_dot = appearance_dirty && cat == SettingsCategory::Appearance;
                     let tw = ui.fonts_mut(|f| {
                         f.layout_no_wrap(cat.title().to_owned(), font_id.clone(), Color32::WHITE)
                             .size()
                             .x
                     });
-                    let item_w = (10.0 * 2.0 + icon_size + 6.0 + tw).ceil();
+                    let dot_extra = if show_dirty_dot { 10.0 } else { 0.0 };
+                    let item_w = (10.0 * 2.0 + icon_size + 6.0 + tw + dot_extra).ceil();
                     let (raw_rect, resp) =
                         ui.allocate_exact_size(vec2(item_w, CONTROL_H), Sense::click());
                     let rect = snap_rect(raw_rect, ppp);
                     let pressed = resp.is_pointer_button_down_on();
                     let hovered = resp.hovered();
+                    let hover_t = if reduced_motion {
+                        if hovered { 1.0 } else { 0.0 }
+                    } else {
+                        ctx.animate_bool_with_time(
+                            resp.id.with("bar-hover"),
+                            hovered,
+                            TRANSITION_HOVER,
+                        )
+                    };
 
                     let fill = if selected {
-                        if p.is_dark { p.surface_elevated } else { p.surface_alt }
+                        theme::blend(
+                            if p.is_dark { p.surface_elevated } else { p.surface_alt },
+                            p.accent,
+                            if p.is_dark { 0.12 } else { 0.08 },
+                        )
                     } else if pressed {
-                        theme::blend(p.surface_alt, p.border, 0.3)
-                    } else if hovered {
-                        p.surface_alt
+                        p.control_pressed()
+                    } else if hover_t > 0.01 {
+                        theme::blend(p.surface, p.control_hover(), hover_t)
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -1817,8 +2096,17 @@ fn draw_settings_category_bar(
                         font_id.clone(),
                         fg,
                     );
+                    if show_dirty_dot {
+                        painter.circle_filled(
+                            pos2(snap_px(rect.right() - 8.0, ppp), snap_px(rect.center().y, ppp)),
+                            2.8,
+                            p.warn,
+                        );
+                    }
 
-                    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, cat.title().to_owned()));
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, cat.title().to_owned())
+                    });
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
                         next = Some(cat);
                     }
@@ -1839,7 +2127,10 @@ impl StarTrailApp {
         }
 
         let p = self.palette;
-        let reduced_motion = self.active_appearance().motion == MotionPreference::Reduced;
+        let active_appearance = self.active_appearance();
+        let reduced_motion = active_appearance.motion == MotionPreference::Reduced;
+        let appearance_dirty = self.settings_ui.appearance_draft.is_some()
+            && active_appearance != self.settings.appearance;
         let width = ui.available_width();
         let content_height = ui.available_height().max(1.0);
         let active_cat = settings_category(ctx);
@@ -1850,8 +2141,14 @@ impl StarTrailApp {
                 gap,
                 content_width,
             } => {
+                // 全局导航上移至顶栏后，宽屏下将「左侧粘性分类栏 + 右侧定宽内容区」整体居中排布。
+                let total_w = nav_width + gap + content_width;
+                let left_pad = ((width - total_w) * 0.5).floor().max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    if left_pad > 0.5 {
+                        ui.add_space(left_pad);
+                    }
                     if let Some(next_cat) = ui
                         .allocate_ui_with_layout(
                             vec2(nav_width, content_height),
@@ -1863,6 +2160,7 @@ impl StarTrailApp {
                                     &p,
                                     active_cat,
                                     reduced_motion,
+                                    appearance_dirty,
                                     nav_width,
                                 )
                             },
@@ -1898,15 +2196,21 @@ impl StarTrailApp {
                     |ui| {
                         ui.set_width(content_width);
                         ui.set_max_width(content_width);
-                        if let Some(next_cat) = draw_settings_category_bar(ctx, ui, &p, active_cat)
-                        {
+                        if let Some(next_cat) = draw_settings_category_bar(
+                            ctx,
+                            ui,
+                            &p,
+                            active_cat,
+                            reduced_motion,
+                            appearance_dirty,
+                        ) {
                             set_settings_category(ctx, next_cat);
                         }
                         ui.add_space(SPACE_LG);
                         let current = settings_category(ctx);
                         egui::ScrollArea::vertical()
                             .id_salt(("settings-content", current))
-                                .max_height(ui.available_height().max(1.0))
+                            .max_height(ui.available_height().max(1.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 self.draw_settings_category_content(ctx, ui, current);
@@ -1968,7 +2272,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "颜色模式",
-                "切换浅色或深色界面外观",
+                "切换浅色或深色界面",
                 164.0,
                 |ui, _| {
                     let opts = [
@@ -1987,17 +2291,22 @@ impl StarTrailApp {
 
             group_divider(ui, &p);
 
-            // 主题世界预设（保留迷你程序化预览，去除大面积高饱和底色）
+            // 主题预设（展示与顶部导航一致的轻量界面配色预览，取代旧程序化山体缩略图）
             ui.add_space(SPACE_MD);
             let avail = ui.available_width().max(1.0);
             ui.horizontal(|ui| {
-                ui.label(TextToken::BodyStrong.rich_text_colored(ctx, "主题世界预设", p.text));
+                ui.label(TextToken::BodyStrong.rich_text_colored(ctx, "主题预设", p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(TextToken::Caption.rich_text_colored(ctx, "点击即时预览", p.faint));
+                    ui.label(TextToken::Caption.rich_text_colored(
+                        ctx,
+                        format!("当前：{}", draft.preset.label()),
+                        p.faint,
+                    ));
                 });
             });
             ui.add_space(SPACE_SM);
-            self.draw_preset_world_grid(ctx, ui, &p, theme_mode, &draft, avail);
+            let reduced_motion = draft.motion == MotionPreference::Reduced;
+            self.draw_preset_world_grid(ctx, ui, &p, theme_mode, &draft, avail, reduced_motion);
             ui.add_space(SPACE_MD);
 
             group_divider(ui, &p);
@@ -2009,7 +2318,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "自定义主色",
-                "覆盖预设强调色，自动校准文字可读对比度",
+                "覆盖预设强调色，自动保持文字清晰可读",
                 accent_ctrl_w,
                 |ui, _, is_rtl| {
                     let cur_col = draft
@@ -2110,15 +2419,15 @@ impl StarTrailApp {
 
         ui.add_space(SPACE_LG);
 
-        // 2) 界面质感与排版
-        settings_group_header(ui, ctx, &p, "界面质感与排版", |_| {});
+        // 2) 布局与动效
+        settings_group_header(ui, ctx, &p, "布局与动效", |_| {});
         settings_group(ui, &p, |ui| {
             setting_row(
                 ui,
                 ctx,
                 &p,
                 "布局密度",
-                "控制列表项与控件之间的留白节奏",
+                "调整列表与控件的间距紧凑度",
                 192.0,
                 |ui, _| {
                     let opts = [
@@ -2136,10 +2445,7 @@ impl StarTrailApp {
 
             group_divider(ui, &p);
 
-            let roundness_desc = format!(
-                "调整卡片、按钮与输入框的边角弧度 · 当前：{}",
-                format_roundness(draft.corner_radius)
-            );
+            let roundness_desc = format!("当前：{}", format_roundness(draft.corner_radius));
             let active_roundness = nearest_roundness_preset(draft.corner_radius);
             setting_row(
                 ui,
@@ -2171,7 +2477,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "界面动效",
-                "偏好低干扰时可关闭过渡动画与背景动态效果",
+                "控制交互过渡与内置星轨景观的细微星光动效",
                 172.0,
                 |ui, _| {
                     let opts = [
@@ -2189,24 +2495,50 @@ impl StarTrailApp {
 
         ui.add_space(SPACE_LG);
 
-        // 3) 背景画面（无大面积彩色预览块，改为精致小缩略图 + 百分比滑块）
-        settings_group_header(ui, ctx, &p, "背景画面", |_| {});
+        // 3) 背景与壁纸（真实内置星轨山谷原画 + 自定义本地壁纸 + 关闭态实时预览与清晰说明）
+        settings_group_header(ui, ctx, &p, "背景与壁纸", |ui| {
+            let mode_badge = match draft.background {
+                BackgroundKind::Procedural if draft.motion == MotionPreference::Reduced => {
+                    "内置景观 · 静止"
+                }
+                BackgroundKind::Procedural => "内置景观 · 动态",
+                BackgroundKind::Image => "自定义壁纸",
+                BackgroundKind::None => "壁纸已关闭",
+            };
+            ui.label(TextToken::Caption.rich_text_colored(ctx, mode_badge, p.faint));
+        });
         settings_group(ui, &p, |ui| {
+            let bg_mode_desc = match draft.background {
+                BackgroundKind::Procedural => "星轨内置蓝调山谷原画，叠加受动效开关控制的柔和星光",
+                BackgroundKind::Image => "使用本地导入的 PNG / JPEG 作为全窗口壁纸",
+                BackgroundKind::None => "关闭壁纸显示，仅保留纯净主题底色",
+            };
             setting_row(
                 ui,
                 ctx,
                 &p,
-                "背景样式",
-                "启动器原生自绘背景，不依赖系统玻璃透明合成",
-                256.0,
+                "壁纸来源",
+                bg_mode_desc,
+                292.0,
                 |ui, _| {
                     let opts = [
-                        SegmentOption::text(BackgroundKind::None, "无"),
-                        SegmentOption::text(BackgroundKind::Procedural, "程序化星轨"),
-                        SegmentOption::text(BackgroundKind::Image, "本地图片"),
+                        SegmentOption::with_icon(
+                            BackgroundKind::Procedural,
+                            background_mode_label(BackgroundKind::Procedural),
+                            Icon::Spark,
+                        ),
+                        SegmentOption::with_icon(
+                            BackgroundKind::Image,
+                            background_mode_label(BackgroundKind::Image),
+                            Icon::Image,
+                        ),
+                        SegmentOption::text(
+                            BackgroundKind::None,
+                            background_mode_label(BackgroundKind::None),
+                        ),
                     ];
                     if let Some(next_bg) =
-                        segmented_control(ui, ctx, &p, "背景样式", &opts, draft.background, true)
+                        segmented_control(ui, ctx, &p, "壁纸来源", &opts, draft.background, true)
                     {
                         self.edit_appearance(ctx, |a| a.background = next_bg);
                     }
@@ -2215,61 +2547,7 @@ impl StarTrailApp {
 
             group_divider(ui, &p);
 
-            let bg_desc = match &draft.background_image {
-                Some(rel) => format!("受控目录相对路径：{rel}"),
-                None => "选择本地图片导入至受控目录，或保留原生程序化星轨画面".to_owned(),
-            };
-            let bg_image_existing = draft.background_image.clone();
-            let bg_ctrl_w = if bg_image_existing.is_some() { 316.0 } else { 232.0 };
-            setting_row_actions(
-                ui,
-                ctx,
-                &p,
-                "背景图片与缩略预览",
-                &bg_desc,
-                bg_ctrl_w,
-                |ui, _, is_rtl| {
-                    let mut pick_clicked = false;
-                    let mut clear_clicked = false;
-                    if is_rtl {
-                        if bg_image_existing.is_some()
-                            && widgets::ghost_btn(ui, &p, "清除图片", true)
-                        {
-                            clear_clicked = true;
-                        }
-                        if icons::compact_button(ui, Icon::Image, "选择图片…", &p, false, true) {
-                            pick_clicked = true;
-                        }
-                        self.draw_compact_background_swatch(ui, ctx, &p, &draft);
-                    } else {
-                        self.draw_compact_background_swatch(ui, ctx, &p, &draft);
-                        if icons::compact_button(ui, Icon::Image, "选择图片…", &p, false, true) {
-                            pick_clicked = true;
-                        }
-                        if bg_image_existing.is_some()
-                            && widgets::ghost_btn(ui, &p, "清除图片", true)
-                        {
-                            clear_clicked = true;
-                        }
-                    }
-                    if pick_clicked {
-                        self.dialogs.open_path_picker(
-                            bg_image_existing.clone().unwrap_or_default(),
-                            true,
-                            super::dialogs::PathTarget::BackgroundImage,
-                        );
-                    }
-                    if clear_clicked {
-                        self.edit_appearance(ctx, |a| {
-                            a.background_image = None;
-                            if a.background == BackgroundKind::Image {
-                                a.background = BackgroundKind::Procedural;
-                            }
-                        });
-                        self.settings_ui.background_error = None;
-                    }
-                },
-            );
+            self.draw_wallpaper_preview_row(ui, ctx, &p, &draft);
 
             if let Some(err) = self.settings_ui.background_error.clone() {
                 widgets::banner(ui, &p, BannerLevel::Error, &err);
@@ -2278,13 +2556,19 @@ impl StarTrailApp {
 
             group_divider(ui, &p);
 
+            let wallpaper_enabled = draft.background != BackgroundKind::None;
             // 背景亮度（百分比：100% 替代 1.000）
+            let br_desc = if wallpaper_enabled {
+                "调节壁纸明暗比例（默认 100%）"
+            } else {
+                "关闭壁纸时暂不生效；开启内置景观或自定义壁纸后可调"
+            };
             setting_row(
                 ui,
                 ctx,
                 &p,
                 "背景亮度",
-                "调节背景明暗比例（默认 100%），兼顾层次与可读性",
+                br_desc,
                 232.0,
                 |ui, ctrl_w| {
                     let mut br = draft.background_brightness;
@@ -2299,7 +2583,7 @@ impl StarTrailApp {
                         0.05,
                         format_percent,
                         ctrl_w,
-                        true,
+                        wallpaper_enabled,
                     ) {
                         self.edit_appearance(ctx, |a| a.background_brightness = br);
                     }
@@ -2309,12 +2593,17 @@ impl StarTrailApp {
             group_divider(ui, &p);
 
             // 背景显现度（百分比：85% 替代 0.850）
+            let op_desc = if wallpaper_enabled {
+                "控制壁纸与主题底色的融合强度（默认 85%）"
+            } else {
+                "关闭壁纸时暂不生效；开启内置景观或自定义壁纸后可调"
+            };
             setting_row(
                 ui,
                 ctx,
                 &p,
                 "背景显现度",
-                "控制背景纹理在冷灰画布上的可见强度（默认 85%）",
+                op_desc,
                 232.0,
                 |ui, ctrl_w| {
                     let mut op = draft.background_opacity;
@@ -2329,7 +2618,7 @@ impl StarTrailApp {
                         0.05,
                         format_percent,
                         ctrl_w,
-                        true,
+                        wallpaper_enabled,
                     ) {
                         self.edit_appearance(ctx, |a| a.background_opacity = op);
                     }
@@ -2340,13 +2629,13 @@ impl StarTrailApp {
         ui.add_space(SPACE_LG);
 
         // 4) 应用保存与本地 JSON 预设分享
-        settings_group_header(ui, ctx, &p, "配置应用与预设分享", |_| {});
+        settings_group_header(ui, ctx, &p, "保存与预设分享", |_| {});
         settings_group(ui, &p, |ui| {
             let feedback = self
                 .settings_ui
                 .appearance_feedback
                 .clone()
-                .unwrap_or_else(|| "修改后立即预览；点击「应用并保存」原子写入本地配置".to_owned());
+                .unwrap_or_else(|| "改动已实时预览，点击「应用并保存」写入本地配置".to_owned());
             let has_draft = self.settings_ui.appearance_draft.is_some();
             let pending_none = self.settings_ui.appearance_pending.is_none();
             let can_apply = (dirty || has_draft)
@@ -2357,7 +2646,7 @@ impl StarTrailApp {
                 ui,
                 ctx,
                 &p,
-                "外观配置操作",
+                "外观配置",
                 &feedback,
                 286.0,
                 |ui, _, is_rtl| {
@@ -2413,8 +2702,8 @@ impl StarTrailApp {
                 ui,
                 ctx,
                 &p,
-                "本地外观预设（JSON）",
-                "仅导出与导入纯数据外观字段，严禁包含账号、密钥或本地图片路径",
+                "外观预设文件（JSON）",
+                "仅导出与导入配色、布局与壁纸参数，不含账号、密钥或本地图片路径",
                 232.0,
                 |ui, _, is_rtl| {
                     let mut do_import = false;
@@ -2465,7 +2754,8 @@ impl StarTrailApp {
         });
     }
 
-    /// 主题世界预设卡片网格：克制中性表面 + 紧凑迷你程序化预览条 + 精致选中描边。
+    /// 主题预设卡片网格：展示与 R9 顶部导航一致的迷你界面配色预览（非程序化山体）+ 清晰选中描边。
+    #[allow(clippy::too_many_arguments)]
     fn draw_preset_world_grid(
         &mut self,
         ctx: &egui::Context,
@@ -2474,6 +2764,7 @@ impl StarTrailApp {
         theme_mode: ThemeMode,
         draft: &AppearanceSettings,
         avail: f32,
+        reduced_motion: bool,
     ) {
         let ppp = ctx.pixels_per_point();
         let card_gap = SPACE_SM;
@@ -2481,9 +2772,10 @@ impl StarTrailApp {
         let card_w = ((avail - card_gap * (cols - 1) as f32) / cols as f32)
             .floor()
             .max(80.0);
-        let card_h = 68.0_f32;
+        let card_h = 74.0_f32;
         let font_id = TextToken::Aux.font_id(ctx);
         let card_r = control_radius(p);
+        let preview_r = inner_radius(p);
 
         for (ri, row) in AppearancePreset::ALL.chunks(cols).enumerate() {
             if ri > 0 {
@@ -2500,11 +2792,26 @@ impl StarTrailApp {
                     let rect = snap_rect(raw_rect, ppp);
                     let pressed = resp.is_pointer_button_down_on();
                     let hovered = resp.hovered();
+                    let hover_t = if reduced_motion {
+                        if hovered { 1.0 } else { 0.0 }
+                    } else {
+                        ctx.animate_bool_with_time(
+                            resp.id.with("preset-hover"),
+                            hovered,
+                            TRANSITION_HOVER,
+                        )
+                    };
 
                     let bg = if pressed {
-                        theme::blend(p.surface_alt, p.border, 0.25)
-                    } else if hovered {
-                        p.surface_elevated
+                        p.control_pressed()
+                    } else if active {
+                        theme::blend(
+                            if p.is_dark { p.surface_elevated } else { p.surface },
+                            p.accent,
+                            if p.is_dark { 0.08 } else { 0.04 },
+                        )
+                    } else if hover_t > 0.01 {
+                        theme::blend(p.surface, p.control_hover(), hover_t)
                     } else {
                         p.surface
                     };
@@ -2523,17 +2830,11 @@ impl StarTrailApp {
                     let preview_rect = snap_rect(
                         Rect::from_min_max(
                             pos2(rect.left() + SPACE_XS, rect.top() + SPACE_XS),
-                            pos2(rect.right() - SPACE_XS, rect.top() + 38.0),
+                            pos2(rect.right() - SPACE_XS, rect.top() + 44.0),
                         ),
                         ppp,
                     );
-                    art::draw_preset_preview(painter, preview_rect, &pal);
-                    painter.rect_stroke(
-                        preview_rect,
-                        inner_radius(p),
-                        Stroke::new(0.8, p.border_subtle),
-                        StrokeKind::Inside,
-                    );
+                    draw_preset_ui_preview(painter, preview_rect, &pal, preview_r, ppp);
 
                     if active {
                         let ck = Rect::from_min_size(
@@ -2584,58 +2885,301 @@ impl StarTrailApp {
         }
     }
 
-    /// 紧凑内联背景缩略预览（112×32 px）：替代大面积彩色预览块，轻量展示当前背景与明暗比例。
-    fn draw_compact_background_swatch(
-        &self,
+    /// 壁纸实时预览与操作区：清晰区分内置原创景观（含动效开关）、自定义壁纸与关闭壁纸三种状态。
+    fn draw_wallpaper_preview_row(
+        &mut self,
         ui: &mut Ui,
         ctx: &egui::Context,
         p: &Palette,
         draft: &AppearanceSettings,
     ) {
-        let ppp = ctx.pixels_per_point();
-        let (raw_rect, resp) = ui.allocate_exact_size(vec2(112.0, 32.0), Sense::hover());
-        let rect = snap_rect(raw_rect, ppp);
-        let r = inner_radius(p);
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, r, p.bg);
-        match draft.background {
+        ui.add_space(SPACE_MD);
+        let inner_w = ui.available_width().max(1.0);
+        let stacked = inner_w < 460.0;
+        let thumb_w = if stacked {
+            inner_w.clamp(160.0, 240.0)
+        } else {
+            176.0_f32
+        };
+        let thumb_h = (thumb_w * 9.0 / 16.0).round().clamp(88.0, 128.0);
+
+        let bg_image_existing = draft.background_image.clone();
+        let (mode_title, mode_detail): (&str, String) = match draft.background {
             BackgroundKind::Procedural => {
-                painter.extend(art::background_shapes(rect, p, draft, 0.0));
+                let detail = if draft.motion == MotionPreference::Reduced {
+                    "星轨内置蓝调山谷原画，当前已开启「减少动效」，画面保持静谧静止。".to_owned()
+                } else {
+                    "星轨内置蓝调山谷原画，叠加柔和星光动效（受上方「界面动效」开关控制）。"
+                        .to_owned()
+                };
+                ("内置星轨景观", detail)
+            }
+            BackgroundKind::Image => match &bg_image_existing {
+                Some(rel) => ("自定义本地壁纸", format!("当前图片：{rel}")),
+                None => (
+                    "自定义本地壁纸",
+                    "尚未选择本地图片，点击下方按钮导入 PNG / JPEG 壁纸。".to_owned(),
+                ),
+            },
+            BackgroundKind::None => (
+                "壁纸已关闭",
+                "仅使用主题纯色画布，呈现更安静的界面与更低渲染开销。".to_owned(),
+            ),
+        };
+
+        let mut pick_clicked = false;
+        let mut clear_clicked = false;
+        let mut enable_builtin = false;
+
+        let draw_actions = |ui: &mut Ui,
+                            pick: &mut bool,
+                            clear: &mut bool,
+                            use_builtin: &mut bool| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(SPACE_SM, SPACE_SM);
+                match draft.background {
+                    BackgroundKind::Procedural => {
+                        if icons::compact_button(ui, Icon::Image, "选择自定义图片…", p, false, true)
+                        {
+                            *pick = true;
+                        }
+                        if bg_image_existing.is_some()
+                            && widgets::ghost_btn(ui, p, "清除已存图片", true)
+                        {
+                            *clear = true;
+                        }
+                    }
+                    BackgroundKind::Image => {
+                        let pick_lbl = if bg_image_existing.is_some() {
+                            "更换图片…"
+                        } else {
+                            "选择图片…"
+                        };
+                        if icons::compact_button(ui, Icon::Image, pick_lbl, p, false, true) {
+                            *pick = true;
+                        }
+                        if bg_image_existing.is_some()
+                            && widgets::ghost_btn(ui, p, "清除图片", true)
+                        {
+                            *clear = true;
+                        }
+                    }
+                    BackgroundKind::None => {
+                        if icons::compact_button(ui, Icon::Spark, "启用内置景观", p, false, true) {
+                            *use_builtin = true;
+                        }
+                        if icons::compact_button(ui, Icon::Image, "选择图片…", p, false, true) {
+                            *pick = true;
+                        }
+                    }
+                }
+            });
+        };
+
+        if stacked {
+            ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                self.draw_wallpaper_preview_frame(ui, ctx, p, draft, vec2(thumb_w, thumb_h));
+                ui.add_space(SPACE_SM);
+                draw_row_label(ui, ctx, p, mode_title, &mode_detail, inner_w);
+                ui.add_space(SPACE_SM);
+                draw_actions(ui, &mut pick_clicked, &mut clear_clicked, &mut enable_builtin);
+            });
+        } else {
+            let right_w = (inner_w - thumb_w - SPACE_LG).max(160.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                self.draw_wallpaper_preview_frame(ui, ctx, p, draft, vec2(thumb_w, thumb_h));
+                ui.add_space(SPACE_LG);
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        ui.set_max_width(right_w);
+                        draw_row_label(ui, ctx, p, mode_title, &mode_detail, right_w);
+                        ui.add_space(SPACE_MD);
+                        draw_actions(
+                            ui,
+                            &mut pick_clicked,
+                            &mut clear_clicked,
+                            &mut enable_builtin,
+                        );
+                    },
+                );
+            });
+        }
+
+        if pick_clicked {
+            self.dialogs.open_path_picker(
+                bg_image_existing.unwrap_or_default(),
+                true,
+                super::dialogs::PathTarget::BackgroundImage,
+            );
+        } else if clear_clicked {
+            self.edit_appearance(ctx, |a| {
+                a.background_image = None;
+                if a.background == BackgroundKind::Image {
+                    a.background = BackgroundKind::Procedural;
+                }
+            });
+            self.settings_ui.background_error = None;
+        } else if enable_builtin {
+            self.edit_appearance(ctx, |a| a.background = BackgroundKind::Procedural);
+        }
+        ui.add_space(SPACE_MD);
+    }
+
+    /// 16:9 壁纸预览画框：内置模式加载真实打包山谷原画并按动效开关叠加星光，自定义模式 Cover 渲染，关闭模式显示纯色示意。
+    fn draw_wallpaper_preview_frame(
+        &self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        p: &Palette,
+        draft: &AppearanceSettings,
+        size: egui::Vec2,
+    ) {
+        let ppp = ctx.pixels_per_point();
+        let (raw_outer, resp) = ui.allocate_exact_size(size, Sense::hover());
+        let outer = snap_rect(raw_outer, ppp);
+        let outer_r = control_radius(p);
+        // 外框微镶边：隔离圆角外框与内部锐利 Cover 纹理，避免方角戳出圆角
+        ui.painter().rect_filled(outer, outer_r, p.surface_alt);
+        ui.painter().rect_stroke(
+            outer,
+            outer_r,
+            Stroke::new(1.0, p.border_subtle),
+            StrokeKind::Inside,
+        );
+
+        let rect = snap_rect(outer.shrink(2.0), ppp);
+        let clipped = ui.painter().with_clip_rect(rect);
+        clipped.rect_filled(rect, CornerRadius::ZERO, p.bg);
+
+        let tag: &str = match draft.background {
+            BackgroundKind::Procedural => {
+                if let Some(tex) = builtin_wallpaper_texture(ctx) {
+                    background::paint_user_background(
+                        &clipped,
+                        rect,
+                        Some((&tex, draft.background_brightness, draft.background_opacity)),
+                        p,
+                    );
+                }
+                if draft.motion == MotionPreference::Full && draft.background_opacity > 0.01 {
+                    let time = ctx.input(|i| i.time) as f32;
+                    paint_builtin_scene_motion(&clipped, rect, time, draft.background_opacity, p);
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    "内置景观 · 动态"
+                } else {
+                    "内置景观 · 静止"
+                }
             }
             BackgroundKind::Image => {
                 if let Some(tex) = &self.settings_ui.background_texture {
                     background::paint_user_background(
-                        &painter,
+                        &clipped,
                         rect,
                         Some((tex, draft.background_brightness, draft.background_opacity)),
                         p,
                     );
-                } else {
-                    painter.text(
+                    "自定义壁纸"
+                } else if draft.background_image.is_some() {
+                    clipped.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "未选图片",
+                        "正在加载壁纸…",
+                        TextToken::Caption.font_id(ctx),
+                        p.muted,
+                    );
+                    "自定义壁纸"
+                } else {
+                    let ir = Rect::from_center_size(
+                        pos2(rect.center().x, rect.center().y - 8.0),
+                        vec2(18.0, 18.0),
+                    );
+                    icons::paint(&clipped, ir, Icon::Image, p.faint);
+                    clipped.text(
+                        pos2(rect.center().x, rect.center().y + 11.0),
+                        Align2::CENTER_CENTER,
+                        "未选择图片",
                         TextToken::Caption.font_id(ctx),
                         p.faint,
                     );
+                    ""
                 }
             }
             BackgroundKind::None => {
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "无背景",
-                    TextToken::Caption.font_id(ctx),
-                    p.faint,
+                // 纯色画布示意：极简顶部条 + 中性小卡，直观体现关闭壁纸后的静谧界面
+                let top = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 14.0));
+                clipped.rect_filled(top, CornerRadius::ZERO, p.sidebar_bg);
+                clipped.line_segment(
+                    [pos2(rect.left(), top.bottom()), pos2(rect.right(), top.bottom())],
+                    Stroke::new(0.8, p.border_subtle),
                 );
+                let mock_card = Rect::from_min_max(
+                    pos2(rect.left() + 12.0, top.bottom() + 10.0),
+                    pos2(rect.right() - 12.0, rect.bottom() - 24.0),
+                );
+                clipped.rect_filled(mock_card, CornerRadius::same(4), p.surface);
+                clipped.rect_stroke(
+                    mock_card,
+                    CornerRadius::same(4),
+                    Stroke::new(0.8, p.border_subtle),
+                    StrokeKind::Inside,
+                );
+                "壁纸已关闭"
             }
+        };
+
+        if !tag.is_empty() {
+            let tag_font = TextToken::Caption.font_id(ctx);
+            let tw = ui.fonts_mut(|f| {
+                f.layout_no_wrap(tag.to_owned(), tag_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let pill_w = (tw + 12.0).min(rect.width() - 8.0).max(24.0);
+            let pill = Rect::from_min_size(
+                pos2(rect.left() + 5.0, rect.bottom() - 21.0),
+                vec2(pill_w, 16.0),
+            );
+            let pill_bg = if draft.background == BackgroundKind::None {
+                p.surface_alt
+            } else {
+                Color32::from_rgba_unmultiplied(15, 20, 29, 185)
+            };
+            let pill_fg = if draft.background == BackgroundKind::None {
+                p.muted
+            } else {
+                Color32::from_rgb(238, 243, 250)
+            };
+            clipped.rect_filled(pill, CornerRadius::same(4), pill_bg);
+            clipped.text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                tag,
+                tag_font,
+                pill_fg,
+            );
         }
-        painter.rect_stroke(rect, r, Stroke::new(0.8, p.border_subtle), StrokeKind::Inside);
-        let summary = format!(
-            "背景预览 · 亮度 {} · 显现度 {}",
-            format_percent(draft.background_brightness),
-            format_percent(draft.background_opacity)
+
+        clipped.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(0.8, p.border_subtle),
+            StrokeKind::Inside,
         );
+
+        let summary = match draft.background {
+            BackgroundKind::None => "壁纸已关闭 · 纯色主题画布".to_owned(),
+            _ => format!(
+                "{} · 亮度 {} · 显现度 {}",
+                background_mode_label(draft.background),
+                format_percent(draft.background_brightness),
+                format_percent(draft.background_opacity),
+            ),
+        };
         let _ = resp.on_hover_text(summary);
     }
 
@@ -2687,7 +3231,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "默认 Java 路径",
-                "留空时按 Minecraft 版本需求自动选择兼容运行时",
+                "留空时按 Minecraft 版本自动选择兼容运行时",
                 inner_w,
             );
             ui.add_space(SPACE_SM);
@@ -2700,7 +3244,7 @@ impl StarTrailApp {
                 };
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut edit_buf)
-                        .hint_text("自动检测本机 Java（可手工指定 java / javaw 路径）")
+                        .hint_text("自动匹配本机 Java，或指定 java / javaw 路径")
                         .desired_width(edit_w),
                 );
                 if resp.lost_focus() && edit_buf != saved_path {
@@ -2838,15 +3382,15 @@ impl StarTrailApp {
 
         ui.add_space(SPACE_LG);
 
-        // 3) 显式安装托管 Java
-        settings_group_header(ui, ctx, &p, "显式安装托管 Java（Adoptium 官方源）", |_| {});
+        // 3) 按需安装托管 Java
+        settings_group_header(ui, ctx, &p, "按需安装 Java（Adoptium）", |_| {});
         settings_group(ui, &p, |ui| {
             let major = self.settings_ui.install_major;
             setting_row(
                 ui,
                 ctx,
                 &p,
-                "目标 Java 主版本",
+                "目标主版本",
                 java_major_description(major),
                 244.0,
                 |ui, _| {
@@ -2871,15 +3415,15 @@ impl StarTrailApp {
                 ui,
                 ctx,
                 &p,
-                "安装成功后设为默认 Java",
-                "手工指定的 Java 路径始终优先，安装完成仅在开启时写入默认项",
+                "安装后设为默认 Java",
+                "手动指定的 Java 路径始终优先",
                 64.0,
                 |ui, _| {
                     toggle_switch(
                         ui,
                         ctx,
                         &p,
-                        "安装成功后设为默认 Java",
+                        "安装后设为默认 Java",
                         &mut self.settings_ui.apply_installed,
                         true,
                         reduced_motion,
@@ -2891,12 +3435,9 @@ impl StarTrailApp {
 
             let platform_ok = cfg!(windows) && cfg!(target_arch = "x86_64");
             let install_desc = if platform_ok {
-                format!(
-                    "仅在点击时下载 Adoptium Java {} 托管运行时，不自动联网安装",
-                    self.settings_ui.install_major
-                )
+                "仅在手动点击后下载托管运行时，不会自动联网安装"
             } else {
-                "托管 Java 显式安装仅面向 Windows x64；当前平台不会发起下载，请手动安装并在上方选择路径。".to_owned()
+                "托管安装仅支持 Windows x64；当前平台请手动安装并在上方指定路径"
             };
             let btn_label = format!("显式安装 Java {}", self.settings_ui.install_major);
             let can_install = platform_ok && !self.busy(RequestKind::JavaEnsure);
@@ -2904,8 +3445,8 @@ impl StarTrailApp {
                 ui,
                 ctx,
                 &p,
-                "下载与托管安装",
-                &install_desc,
+                "安装运行时",
+                install_desc,
                 160.0,
                 |ui, _| {
                     if widgets::primary_btn(ui, &p, &btn_label, can_install) {
@@ -2940,7 +3481,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "下载并发",
-                "同时下载依赖库、资源包与游戏文件的最大并发连接数",
+                "同时下载依赖库与资源文件的最大连接数",
                 232.0,
                 |ui, ctrl_w| {
                     let mut val = conc as f32;
@@ -2979,7 +3520,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "单文件重试次数",
-                "网络抖动或校验失败时的单文件自动重试次数上限",
+                "网络波动或校验失败时的自动重试上限",
                 232.0,
                 |ui, ctrl_w| {
                     let mut val = retries as f32;
@@ -3017,7 +3558,7 @@ impl StarTrailApp {
         settings_group_header(ui, ctx, &p, "启动与内存", |_| {});
         settings_group(ui, &p, |ui| {
             let mem = self.settings.memory_mb;
-            let mem_desc = format!("新建实例默认分配的最大 JVM 堆内存（当前 {mem} MiB）");
+            let mem_desc = format!("新建实例的默认最大 JVM 内存（{mem} MiB）");
             setting_row(
                 ui,
                 ctx,
@@ -3062,7 +3603,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "游戏启动后最小化启动器",
-                "成功启动 Minecraft 进程后自动最小化主窗口以减少桌面占用",
+                "启动 Minecraft 后自动最小化主窗口",
                 64.0,
                 |ui, _| {
                     if toggle_switch(
@@ -3093,7 +3634,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "游戏退出时关闭启动器",
-                "游戏进程结束后自动关闭 StarTrail 启动器",
+                "游戏进程结束后自动退出 StarTrail",
                 64.0,
                 |ui, _| {
                     if toggle_switch(
@@ -3128,7 +3669,7 @@ impl StarTrailApp {
         let account_mode = self.account.mode;
         let account_name = self.account.display_name().map(str::to_owned);
         let mut open_account_modal = false;
-        settings_group_header(ui, ctx, &p, "账号中心（微软正版账号 / 本地离线）", |ui| {
+        settings_group_header(ui, ctx, &p, "账号中心", |ui| {
             ui.spacing_mut().item_spacing.x = SPACE_SM;
             if icons::compact_button(ui, Icon::User, "独立窗口", &p, false, true) {
                 open_account_modal = true;
@@ -3177,7 +3718,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "Microsoft Client ID",
-                "微软 OAuth 2.0 设备码登录所使用的应用客户端标识",
+                "微软设备码登录应用标识（高级项，一般保持默认）",
                 272.0,
                 |ui, ctrl_w, is_rtl| {
                     let edit_w = (ctrl_w - 80.0).clamp(110.0, 210.0);
@@ -3245,10 +3786,8 @@ impl StarTrailApp {
         settings_group(ui, &p, |ui| {
             ui.add_space(SPACE_MD);
             let inner_w = ui.available_width().max(1.0);
-            let cf_desc = format!(
-                "占位符 {PLACEHOLDER_CF_KEY} 会被显式拒绝，不会向 api.curseforge.com 发起请求。密钥仅运行时输入、掩码显示、绝不入日志。"
-            );
-            draw_row_label(ui, ctx, &p, "API Key", &cf_desc, inner_w);
+            let cf_desc = "用于访问 CurseForge 模组库；密钥以掩码输入并受本地保护，拒绝示例占位符且不写入日志。";
+            draw_row_label(ui, ctx, &p, "API Key", cf_desc, inner_w);
             ui.add_space(SPACE_SM);
             ui.add(
                 egui::TextEdit::singleline(&mut self.settings_ui.cf_key_input)
@@ -3317,7 +3856,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 "工作区统计",
-                "当前数据目录下托管的实例、游戏版本与本机检测到的 Java 数量",
+                "当前目录中的实例、已装版本与本机 Java 数量",
                 272.0,
                 |ui, _, is_rtl| {
                     let labels = [
@@ -3363,21 +3902,21 @@ impl StarTrailApp {
                 && font_report.has_genuine_weight(theme::fonts::FontScript::Cjk, *w)
         });
 
-        settings_group_header(ui, ctx, &p, "字体与渲染", |_| {});
+        settings_group_header(ui, ctx, &p, "字体与显示", |_| {});
         settings_group(ui, &p, |ui| {
             let font_summary = format!("{latin} / {cjk}");
             let weight_text = if exact_weights {
-                "真实字重 400/500/600"
+                "完整字重"
             } else {
-                "缺失字重自动回退"
+                "系统回退"
             };
             setting_row_actions(
                 ui,
                 ctx,
                 &p,
-                "本机字体栈",
-                "优先使用本机 Inter 与 MiSans / HarmonyOS Sans SC，不随启动器分发字库",
-                340.0,
+                "界面字体",
+                "优先匹配本机 Inter 与 MiSans / HarmonyOS Sans SC",
+                320.0,
                 |ui, _, is_rtl| {
                     if is_rtl {
                         widgets::badge(
@@ -3412,7 +3951,7 @@ impl StarTrailApp {
                 ctx,
                 &p,
                 &version_title,
-                "eframe/egui 0.38 · glow/OpenGL · 原生 Rust 桌面启动器",
+                "原生 Rust 轻量 Minecraft 启动器",
                 104.0,
                 |ui, _| {
                     widgets::badge(ui, &p, "原生轻量", None);
@@ -3421,17 +3960,17 @@ impl StarTrailApp {
 
             group_divider(ui, &p);
 
-            ui.add_space(SPACE_MD);
-            let w = ui.available_width().max(1.0);
-            draw_row_label(
+            setting_row(
                 ui,
                 ctx,
                 &p,
-                "架构与合规说明",
-                "原创原生 Rust 界面；不嵌入 WebView/Chromium/Node/.NET，不下载字库，不复制任何专有资产。",
-                w,
+                "运行引擎",
+                "Rust · egui 0.38 / Glow 硬件加速渲染",
+                104.0,
+                |ui, _| {
+                    ui.label(TextToken::Caption.rich_text_colored(ctx, "原创原生界面", p.faint));
+                },
             );
-            ui.add_space(SPACE_MD);
         });
     }
 }
@@ -3939,6 +4478,110 @@ mod tests {
                 }
             }
         }
+        app.closing.store(true, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_mode_labels_and_serialization_stay_compatible() {
+        assert_eq!(background_mode_label(BackgroundKind::Procedural), "内置景观");
+        assert_eq!(background_mode_label(BackgroundKind::Image), "自定义壁纸");
+        assert_eq!(background_mode_label(BackgroundKind::None), "关闭壁纸");
+
+        // 序列化值仍保持 `procedural` / `none`，与既有外观预设 JSON 完全兼容
+        let mut a = AppearanceSettings::default();
+        a.background = BackgroundKind::Procedural;
+        let bundle = AppearancePresetBundle::from_active("内置山谷", ThemeMode::Dark, &a);
+        let json = serde_json::to_string(&bundle).unwrap();
+        assert!(json.contains("\"procedural\""), "JSON must retain serialized procedural value: {json}");
+        let parsed = parse_preset_json(json.as_bytes()).unwrap();
+        assert_eq!(parsed.appearance.background, BackgroundKind::Procedural);
+
+        let none_json = r#"{"schema":"startrail.appearance.v1","name":"纯净","theme":"light","appearance":{"preset":"starport","background":"none"}}"#;
+        let parsed_none = parse_preset_json(none_json.as_bytes()).unwrap();
+        assert_eq!(parsed_none.appearance.background, BackgroundKind::None);
+    }
+
+    #[test]
+    fn wallpaper_preview_describes_all_modes_and_respects_motion_toggle() {
+        let root = std::env::temp_dir().join(format!(
+            "startrail-settings-wallpaper-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = Arc::new(Store::open(&root).unwrap());
+        let svc = Arc::new(mock_service(store));
+        let ctx = egui::Context::default();
+        let mut app = StarTrailApp::from_ctx(&ctx, svc);
+        set_settings_category(&ctx, SettingsCategory::Appearance);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1600.0));
+
+        let render_text = |app: &mut StarTrailApp, ctx: &egui::Context| -> String {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.2),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.draw_settings(ctx, ui);
+                },
+            );
+            out.textures_delta.clear();
+            let rendered: String = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(!primitives.is_empty());
+            for cp in primitives {
+                if let egui::epaint::Primitive::Mesh(mesh) = cp.primitive {
+                    assert!(mesh.is_valid());
+                    for v in &mesh.vertices {
+                        assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                    }
+                }
+            }
+            rendered
+        };
+
+        // 1) 内置景观（标准动效）：应加载真实内置壁纸并标示动态状态，不再出现旧文案「程序化星轨」
+        app.settings.appearance.background = BackgroundKind::Procedural;
+        app.settings.appearance.motion = MotionPreference::Full;
+        let txt = render_text(&mut app, &ctx);
+        assert!(txt.contains("内置景观"), "missing built-in landscape label: {txt}");
+        assert!(txt.contains("内置星轨景观"), "missing built-in preview title: {txt}");
+        assert!(txt.contains("内置景观 · 动态"), "missing animated scene badge: {txt}");
+        assert!(!txt.contains("程序化星轨"), "legacy procedural label should be replaced: {txt}");
+        let builtin_tex =
+            builtin_wallpaper_texture(&ctx).expect("bundled wallpaper texture must be loaded");
+        assert_eq!(builtin_tex.resolution(), [1672, 941]);
+
+        // 2) 内置景观（减少动效）：明确提示静谧静止状态
+        app.settings.appearance.motion = MotionPreference::Reduced;
+        let txt_reduced = render_text(&mut app, &ctx);
+        assert!(txt_reduced.contains("内置景观 · 静止"), "missing static scene badge under reduced motion: {txt_reduced}");
+        assert!(txt_reduced.contains("减少动效"), "missing reduced motion explanation: {txt_reduced}");
+
+        // 3) 自定义壁纸（未选图状态）
+        app.settings.appearance.background = BackgroundKind::Image;
+        app.settings.appearance.background_image = None;
+        let txt_custom = render_text(&mut app, &ctx);
+        assert!(txt_custom.contains("自定义本地壁纸"), "missing custom wallpaper title: {txt_custom}");
+        assert!(txt_custom.contains("未选择图片"), "missing empty custom wallpaper prompt: {txt_custom}");
+
+        // 4) 关闭壁纸：清晰展示关闭状态，同时保留百分比滑块读数
+        app.settings.appearance.background = BackgroundKind::None;
+        let txt_none = render_text(&mut app, &ctx);
+        assert!(txt_none.contains("关闭壁纸"), "missing off label: {txt_none}");
+        assert!(txt_none.contains("壁纸已关闭"), "missing off preview state: {txt_none}");
+        assert!(txt_none.contains("100%") && txt_none.contains("85%"), "sliders should retain percent readouts: {txt_none}");
+
         app.closing.store(true, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&root);
     }
