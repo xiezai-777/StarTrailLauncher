@@ -39,6 +39,11 @@ pub enum AccountAction {
     SelectOffline(String),
     /// 删除已存在的本地离线档案（经由卡片内二次确认后触发）。
     DeleteOffline(String),
+    OpenOfflineSkin(String),
+    ImportOfflineSkin { id: String, path: String, model: startrail_core::model::SkinModel },
+    ResetOfflineSkin(String),
+    ExportOfflineSkin { id: String, path: String },
+    SyncOfflineSkin { id: String, instance_id: String },
     /// 切回微软正版账号模式（保留本地已加密的正版凭据）。
     SwitchMicrosoft,
     /// 打开微软 OAuth 2.0 设备码登录流程。
@@ -1317,6 +1322,19 @@ fn draw_offline_profile_card(
                 });
             }
 
+            if !is_confirming {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label=if prof.skin.is_some() {"更换皮肤"} else {"自定义皮肤"};
+                    if draw_btn(ui,p,label,BtnStyle::Ghost,actions_enabled) {
+                        *action=Some(AccountAction::OpenOfflineSkin(prof.id.clone()));
+                    }
+                    if prof.skin.is_some() {
+                        ui.label(TextToken::Caption.rich_text_static("已保存本地皮肤").color(sub_fg));
+                    }
+                });
+            }
+
             // 就地删除二次确认条（无需嵌套模态窗，移植零阻力）
             if is_confirming {
                 ui.add_space(6.0);
@@ -2009,6 +2027,10 @@ mod tests {
             click_label(&mut ui_state, "切换使用"),
             Some(AccountAction::SelectOffline(alex.id.clone()))
         );
+
+        // Each profile's skin editor is addressed by the exact offline UUID.
+        let action=click_label(&mut ui_state,"自定义皮肤");
+        assert!(matches!(action,Some(AccountAction::OpenOfflineSkin(id)) if id==alex.id||id==steve.id));
 
         // 3. 删除需二次确认：首次点击“删除”不发 DeleteOffline，进入确认态
         assert_eq!(click_label(&mut ui_state, "删除"), None);

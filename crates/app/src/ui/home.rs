@@ -1250,12 +1250,11 @@ impl StarTrailApp {
                         ui.add_space(upper_gap + stage_top_space);
 
                         // B. 居中 Minecraft 3D 默认像素皮肤预览（支持慢转与鼠标交互）
-                        self.home.skin_preview.draw(
-                            ui,
-                            &p,
-                            skin_h,
-                            reduced_motion,
-                            player_seed.as_str(),
+                        let skin=if self.account.mode==AccountMode::Offline {
+                            self.account.active_offline.as_ref().and_then(|profile|profile.skin.as_ref())
+                        }else{None};
+                        self.home.skin_preview.draw_with_skin(
+                            ui,&p,skin_h,reduced_motion,player_seed.as_str(),skin,
                         );
 
 
@@ -6869,6 +6868,7 @@ mod tests {
             name: "StarPlayer".into(),
             uuid: "00000000-0000-3000-8000-000000000001".into(),
             created_at: 1,
+            skin: None,
         });
         app.tasks.push(TaskInfo {
             id: "t-1".into(),

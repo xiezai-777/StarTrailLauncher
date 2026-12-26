@@ -16,6 +16,12 @@
 体积预算（Windows CI 实测门限）：ZIP stretch ≤ 5 MiB、硬上限 ≤ 10 MiB；EXE ≤ 15 MiB。Linux 本地构建仅作尺寸参考，**不代表 Windows MSVC 实测值**。
 
 
+### 离线档案自定义皮肤（基于 R13）
+- 在账号中心切换到本地离线档案，点击对应玩家的「自定义皮肤 / 更换皮肤」。
+- 导入本地 64×64 PNG，可选经典四像素手臂或纤细三像素手臂；64×32 旧版皮肤支持经典模型并自动转换。按档案保存像素，不上传图片，也不保存源文件路径。
+- 导入后首页 3D 预览立即使用该档案的自定义皮肤，支持透明外层、原有旋转与鼠标交互。可恢复默认或导出标准 PNG；导出不会覆盖已有文件。
+- **游戏内显示**：原版离线 Java 游戏不会读取启动器皮肤。若你已为当前模组实例安装兼容的 CustomSkinLoader 并启用 LocalSkin，可在编辑器手动同步到该实例的 `CustomSkinLoader/LocalSkin/skins/<昵称>.png`。仅写入本地 PNG，不安装模组、不改其配置、不替换他人已有皮肤，也不提供正版身份或服务器全局皮肤服务。游戏内效果需在支持的实例中验证。参考 [CustomSkinLoader 的本地皮肤说明](https://github.com/xfl03/MCCustomSkinLoader/wiki/How-to-Use/95370c5ac988ec05a494bbfb0eb9021de72f4a41)。
+
 ### 排版与字体
 R11 保留经典双栏信息架构，主题色联动的纯色原生标题栏、白色导航、像素风加载器图标与克制的高亮。左侧采用纯 egui 网格实现的实时 3D 默认「星轨探险家」像素皮肤（原生六段立体人体、64×64 纹理、深度排序与方向光），支持慢速转动、拖拽、双击复位与减少动效；这是本地原创默认预览，不宣称拉取微软账户皮肤。实例技术参数保留在实例设置。右侧支持真实最近游玩（仅在成功启动游戏进程后记录）、官方版本清单资讯、本地更新公告及可编辑纯文本内容，任务空闲时隐藏；各模块可独立保存显示偏好，不执行外部 HTML/脚本。默认无壁纸，原有右侧可选背景、深浅主题和所有启动功能保留。
 
@@ -31,7 +37,7 @@ R7 统一语义 Typography 令牌、冷调墨色、DPI 对齐和真实中英文�
 
 启动器不内置任何账号、密钥或下载授权，也不绕过任何官方授权：
 
-1. **Microsoft Client ID**：在 Azure Portal 自行注册「移动和桌面应用程序」，开启设备码授权流程，把 Client ID 填入「设置」。默认值 `YOUR_MICROSOFT_CLIENT_ID` 是占位符，未配置时**不会发起任何认证请求**。登录走官方 `devicecode` → `token` → XBL → XSTS → Minecraft 所有权与档案验证，仅用于确认你已合法拥有 Minecraft Java 版；取消登录会真正使 `AccountService` 的 in-flight 轮询/刷新失效（`AuthProvider::cancel_device`）。不提供离线登录、任意 token 注入或授权绕过。
+1. **Microsoft Client ID**：在 Azure Portal 自行注册「移动和桌面应用程序」，开启设备码授权流程，把 Client ID 填入「设置」。默认值 `YOUR_MICROSOFT_CLIENT_ID` 是占位符，未配置时**不会发起任何认证请求**。登录走官方 `devicecode` → `token` → XBL → XSTS → Minecraft 所有权与档案验证，仅用于确认你已合法拥有 Minecraft Java 版；取消登录会真正使 `AccountService` 的 in-flight 轮询/刷新失效（`AuthProvider::cancel_device`）。本地离线档案与微软正版凭据独立；不提供伪造正版登录、任意 token 注入或授权绕过。
 2. **CurseForge API Key**：在 CurseForge 开发者门户自行申请，填入「设置」。默认 `YOUR_CURSEFORGE_API_KEY` 为占位符，未配置时不调用 CurseForge 接口；Key 只发往 `api.curseforge.com`，下载 CDN 不携带 Key。作者未授权分发的模组在官方 `download-url` 返回 403 时明确报错，**不猜测 CDN 地址、不绕过作者授权**。
 3. **Java**：仅检测本机已安装 Java；需要下载时必须在界面显式触发 Adoptium 官方安全下载（SHA-256 + size + 官方主机白名单），不隐式下载。
 

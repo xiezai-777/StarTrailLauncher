@@ -11,6 +11,7 @@
 //! - 静止时柔和缓慢自转，支持鼠标拖拽自由旋转（俯仰钳制）、双击复位与键盘方向键微调；
 //!   开启 `reduced_motion` 时停止自主旋转与呼吸摆动，但保留手动拖拽与复位交互。
 
+use startrail_core::model::{OfflineSkin,SkinModel};
 use super::theme::{self, Palette};
 use egui::epaint::Vertex;
 use egui::{
@@ -91,6 +92,13 @@ impl SkinPreview {
         height: f32,
         reduced_motion: bool,
         player_seed: &str,
+    ) {
+        self.draw_with_skin(ui,p,height,reduced_motion,player_seed,None);
+    }
+
+    pub fn draw_with_skin(
+        &mut self,ui:&mut Ui,p:&Palette,height:f32,reduced_motion:bool,
+        player_seed:&str,custom_skin:Option<&OfflineSkin>,
     ) {
         self.sanitize_angles();
 
@@ -259,8 +267,12 @@ impl SkinPreview {
         let painter = ui.painter().with_clip_rect(clip);
 
         // 1) 每个 (egui::Context, player_seed) 缓存一次 64×64 最近邻皮肤纹理。
-        let seed_hash = fnv1a_64(player_seed);
-        let atlas_data = get_or_create_atlas(&ctx, seed_hash, player_seed);
+        let atlas_data = if let Some(skin)=custom_skin {
+            let identity=format!("custom:{player_seed}:{:?}:{}",skin.model,skin.revision());
+            get_or_create_atlas_data(&ctx,fnv1a_64(&identity),||skin.rgba().unwrap_or_else(||generate_explorer_skin_atlas(player_seed)))
+        } else {
+            get_or_create_atlas(&ctx,fnv1a_64(player_seed),player_seed)
+        };
 
         // 2) 计算缩放与锚点：角色饱满居中且在任意偏航/俯仰与紧凑 800×520 下均不裁切。
         let scale = compute_scale(rect);
@@ -284,7 +296,7 @@ impl SkinPreview {
             pose.apply_pointer_follow(self.look_yaw, self.look_pitch, self.yaw);
         }
 
-        let cuboids = build_humanoid_cuboids(pose);
+        let cuboids = build_skin_base_cuboids(pose, custom_skin.map(|skin| skin.model).unwrap_or(SkinModel::Classic));
         let (ground_y, feet_mid, footprints) = collect_foot_footprints(&cuboids);
         let floor_fade = ground_plane_visibility(ground_y, self.pitch);
         if floor_fade > 0.005 {
@@ -316,10 +328,16 @@ impl SkinPreview {
             }
         }
 
-        // Render the six actual cuboids with nearest-neighbor pixel texels.
+        // R13 body geometry is unchanged for default skins. Custom skins also
+        // render the actual transparent outer layer (hat, jacket, sleeves and pants).
+        let overlay_cuboids;
+        let render_parts:&[CuboidSpec]=if let Some(skin)=custom_skin {
+            overlay_cuboids=with_skin_overlays(&cuboids,skin.model);
+            &overlay_cuboids
+        } else { &cuboids };
         let quads = build_projected_quads_for_cuboids(
             &atlas_data.rgba,
-            &cuboids,
+            render_parts,
             self.yaw,
             self.pitch,
             center,
@@ -343,7 +361,7 @@ impl SkinPreview {
             WidgetInfo::labeled(
                 Role::Button,
                 true,
-                "3D 默认探险家皮肤预览（拖拽旋转，双击复位）".to_owned(),
+                if custom_skin.is_some() {"3D 自定义离线皮肤预览（拖拽旋转，双击复位）"} else {"3D 默认探险家皮肤预览（拖拽旋转，双击复位）"}.to_owned(),
             )
         });
         let cursor = if dragging {
@@ -351,7 +369,7 @@ impl SkinPreview {
         } else {
             CursorIcon::Grab
         };
-        let _ = resp.on_hover_cursor(cursor).on_hover_text("本地玩家皮肤预览 · 拖动旋转，双击复位");
+        let _ = resp.on_hover_cursor(cursor).on_hover_text(if custom_skin.is_some() {"自定义离线皮肤 · 拖动旋转，双击复位"} else {"本地玩家皮肤预览 · 拖动旋转，双击复位"});
     }
 
     fn sanitize_angles(&mut self) {
@@ -842,6 +860,39 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
     ]
 }
 
+// Minecraft's unwrapped cube UVs in the same face order as ALL_FACES.
+fn atlas_box(u:usize,v:usize,w:usize,h:usize,d:usize)->[AtlasRect;6]{
+    [AtlasRect::new(u+d,v+d,w,h),AtlasRect::new(u+d+w+d,v+d,w,h),
+     AtlasRect::new(u,v+d,d,h),AtlasRect::new(u+d+w,v+d,d,h),
+     AtlasRect::new(u+d,v,w,d),AtlasRect::new(u+d+w,v,w,d)]
+}
+fn build_skin_base_cuboids(pose:PoseAngles,model:SkinModel)->[CuboidSpec;6]{
+    let mut base=build_humanoid_cuboids(pose);
+    if model==SkinModel::Slim{
+        base[2].min_local.x=-3.0;
+        base[2].faces=atlas_box(40,16,3,12,4);
+        base[3].max_local.x=3.0;
+        base[3].faces=atlas_box(32,48,3,12,4);
+    }
+    base
+}
+fn with_skin_overlays(base:&[CuboidSpec;6],model:SkinModel)->Vec<CuboidSpec>{
+    let mut result=base.to_vec();
+    let aw=if model==SkinModel::Slim{3}else{4};
+    let regions=[(32,0,8,8,8,0.5),(16,32,8,12,4,0.25),
+        (40,32,aw,12,4,0.25),(48,48,aw,12,4,0.25),
+        (0,32,4,12,4,0.25),(0,48,4,12,4,0.25)];
+    for (part,(u,v,w,h,d,expand)) in base.iter().zip(regions){
+        let mut outer=*part;
+        let pad=Vec3::new(expand,expand,expand);
+        outer.min_local=outer.min_local.sub(pad);
+        outer.max_local=outer.max_local.add(pad);
+        outer.faces=atlas_box(u,v,w,h,d);
+        result.push(outer);
+    }
+    result
+}
+
 impl CuboidSpec {
     fn local_to_world(&self, local: Vec3) -> Vec3 {
         let mut rotated = local
@@ -1008,7 +1059,7 @@ fn build_projected_quads(
 
 fn build_projected_quads_for_cuboids(
     atlas_rgba: &[u8],
-    cuboids: &[CuboidSpec; 6],
+    cuboids: &[CuboidSpec],
     yaw: f32,
     pitch: f32,
     center: Pos2,
@@ -1599,6 +1650,9 @@ struct AtlasCache {
 }
 
 fn get_or_create_atlas(ctx: &egui::Context, seed_hash: u64, player_seed: &str) -> CachedAtlas {
+    get_or_create_atlas_data(ctx,seed_hash,||generate_explorer_skin_atlas(player_seed))
+}
+fn get_or_create_atlas_data(ctx:&egui::Context,seed_hash:u64,make:impl FnOnce()->Vec<u8>)->CachedAtlas {
     let cache_id = Id::new(ATLAS_CACHE_KEY);
     if let Some(hit) = ctx.memory(|m| {
         m.data
@@ -1608,7 +1662,7 @@ fn get_or_create_atlas(ctx: &egui::Context, seed_hash: u64, player_seed: &str) -
         return hit;
     }
 
-    let rgba_vec = generate_explorer_skin_atlas(player_seed);
+    let rgba_vec = make();
     let color_image = ColorImage::from_rgba_unmultiplied([ATLAS_SIZE, ATLAS_SIZE], &rgba_vec);
     let tex_name = format!("startrail-skin-atlas-{seed_hash:016x}");
     let texture = ctx.load_texture(
@@ -2201,6 +2255,30 @@ mod tests {
         }
         out.textures_delta.clear();
         (out, atlas_uploads)
+    }
+
+    #[test]
+    fn custom_slim_and_overlay_geometry_stay_in_skin_atlas() {
+        let base=build_skin_base_cuboids(PoseAngles::calm_static(),SkinModel::Slim);
+        assert_eq!(base[2].max_local.x-base[2].min_local.x,3.0);
+        assert_eq!(base[3].max_local.x-base[3].min_local.x,3.0);
+        let parts=with_skin_overlays(&base,SkinModel::Slim);
+        assert_eq!(parts.len(),12);
+        for part in &parts { for face in part.faces {
+            assert!(face.u+face.w<=64 && face.v+face.h<=64 && face.w>0 && face.h>0);
+        }}
+        assert_eq!(parts[6].faces[0],AtlasRect::new(40,8,8,8));
+        assert_eq!(parts[8].faces[0],AtlasRect::new(44,36,3,12));
+        assert!(parts[6].max_local.x>base[0].max_local.x);
+        let ctx=egui::Context::default();let p=theme::for_mode(ThemeMode::Light);
+        let custom=OfflineSkin::from_rgba(SkinModel::Slim,&vec![180;OfflineSkin::PIXELS]).unwrap();
+        let mut preview=SkinPreview::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(260.0,210.0))),..Default::default()},|ui|{
+            preview.draw_with_skin(ui,&p,200.0,true,"offline-test",Some(&custom));
+        });
+        out.textures_delta.clear();
+        let meshes=ctx.tessellate(out.shapes,out.pixels_per_point);
+        assert!(meshes.iter().any(|p|matches!(&p.primitive,egui::epaint::Primitive::Mesh(m) if m.is_valid()&&m.indices.len()>1000)));
     }
 
     #[test]

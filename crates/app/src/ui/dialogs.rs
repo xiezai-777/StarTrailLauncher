@@ -30,6 +30,8 @@ pub enum PathTarget {
     BackgroundImage,
     PresetImport,
     PresetExport,
+    OfflineSkinImport,
+    OfflineSkinExport,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +107,21 @@ pub struct PathPicker {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OfflineSkinEditor {
+    pub id:String,
+    pub path:String,
+    pub model:startrail_core::model::SkinModel,
+    pub reset_confirm:bool,
+    pub preview:super::skin_preview::SkinPreview,
+}
+impl OfflineSkinEditor {
+    pub fn new(profile:&startrail_core::model::OfflineProfile)->Self{
+        Self{id:profile.id.clone(),path:String::new(),model:profile.skin.as_ref().map(|s|s.model).unwrap_or_default(),
+            reset_confirm:false,preview:Default::default()}
+    }
+}
+
 #[derive(Default)]
 pub struct Dialogs {
     pub instance_editor: Option<InstanceEditor>,
@@ -114,6 +131,7 @@ pub struct Dialogs {
     pub delete_mod: Option<LocalMod>,
     pub install_version: bool,
     pub account_center: bool,
+    pub skin_editor: Option<OfflineSkinEditor>,
     pub ms_login: bool,
     pub device_code: Option<DeviceCodeSession>,
     pub auth_error: Option<String>,
@@ -353,6 +371,8 @@ impl StarTrailApp {
         if let Some(picker) = self.dialogs.path_picker.clone() {
             let title = match picker.target {
                 PathTarget::BackgroundImage => "选择本地背景图",
+                PathTarget::OfflineSkinImport => "选择本地玩家皮肤 PNG",
+                PathTarget::OfflineSkinExport => "导出玩家皮肤 PNG",
                 PathTarget::PresetImport => "导入外观预设 JSON",
                 PathTarget::PresetExport => "导出外观预设 JSON",
                 _ => "选择本地路径",
@@ -560,6 +580,19 @@ impl StarTrailApp {
             }
             if closed {
                 self.dialogs.account_center = false;
+            }
+        }
+
+        if self.dialogs.path_picker.is_none() {
+            if let Some(mut editor)=self.dialogs.skin_editor.clone(){
+                let profile=self.account.offline_profiles.iter().find(|p|p.id==editor.id).cloned();
+                if let Some(profile)=profile{
+                    let closed=widgets::modal_window(ctx,&p,"startrail-offline-skin","离线自定义玩家皮肤",|ui,p,close|{
+                        self.draw_offline_skin_editor(ctx,ui,p,&profile,&mut editor,close);
+                    });
+                    if closed {self.dialogs.skin_editor=None;self.dialogs.account_center=true;}
+                    else{self.dialogs.skin_editor=Some(editor);}
+                }else{self.dialogs.skin_editor=None; self.dialogs.account_center=true;}
             }
         }
 
@@ -825,11 +858,83 @@ impl StarTrailApp {
         });
     }
 
+    fn draw_offline_skin_editor(
+        &mut self,ctx:&egui::Context,ui:&mut Ui,p:&Palette,
+        profile:&startrail_core::model::OfflineProfile,editor:&mut OfflineSkinEditor,close:&mut bool,
+    ){
+        use startrail_core::model::SkinModel;
+        use super::account_center::{AccountAction,FeedbackKind};
+        let busy=self.account_busy();
+        ui.set_min_width((ctx.content_rect().width()-100.0).clamp(260.0,440.0));
+        ui.label(TextToken::BodyStrong.rich_text(ctx,&profile.name).color(p.text));
+        ui.label(TextToken::Caption.rich_text(ctx,if profile.skin.is_some(){"已保存本地自定义皮肤"}else{"使用默认星轨皮肤"}).color(p.muted));
+        let reduced=self.active_appearance().motion==MotionPreference::Reduced;
+        let h=if ctx.content_rect().height()<600.0{105.0}else{140.0};
+        editor.preview.draw_with_skin(ui,p,h,reduced,&profile.id,profile.skin.as_ref());
+        ui.horizontal_wrapped(|ui|{
+            ui.label(TextToken::Body.rich_text(ctx,"手臂模型").color(p.text));
+            if widgets::choice_btn(ui,p,"经典（4 像素）",editor.model==SkinModel::Classic,!busy){editor.model=SkinModel::Classic;}
+            if widgets::choice_btn(ui,p,"纤细（3 像素）",editor.model==SkinModel::Slim,!busy){editor.model=SkinModel::Slim;}
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui|{
+            ui.add(egui::TextEdit::singleline(&mut editor.path).hint_text("本地 .png 文件").desired_width(220.0).interactive(!busy));
+            if widgets::ghost_btn(ui,p,"浏览 PNG",!busy){
+                self.dialogs.open_path_picker(editor.path.clone(),true,PathTarget::OfflineSkinImport);
+            }
+        });
+        ui.label(TextToken::Caption.rich_text(ctx,"支持 64×64、旧版 64×32（经典）。只保存本地像素，不上传。").color(p.muted));
+        ui.horizontal_wrapped(|ui|{
+            if widgets::primary_btn(ui,p,"导入并保存",!busy&&!editor.path.trim().is_empty()){
+                self.account_ui.clear_feedback();
+                self.handle_account_action(ctx,AccountAction::ImportOfflineSkin{id:profile.id.clone(),path:editor.path.trim().to_owned(),model:editor.model});
+            }
+            if profile.skin.is_some(){
+                if widgets::ghost_btn(ui,p,"导出 PNG",!busy){
+                    let dst=self.service.store.paths().root().join(format!("{}-skin.png",profile.name));
+                    self.dialogs.open_path_picker(dst.to_string_lossy().into_owned(),true,PathTarget::OfflineSkinExport);
+                }
+                if widgets::ghost_btn(ui,p,"恢复默认",!busy){editor.reset_confirm=true;}
+            }
+        });
+        if editor.reset_confirm{
+            widgets::banner(ui,p,BannerLevel::Warn,"移除该档案已保存的自定义皮肤，原始 PNG 文件不会被删除。");
+            ui.horizontal_wrapped(|ui|{
+                if widgets::danger_btn(ui,p,"确认恢复",!busy){
+                    self.account_ui.clear_feedback();
+                    self.handle_account_action(ctx,AccountAction::ResetOfflineSkin(profile.id.clone()));
+                    editor.reset_confirm=false;
+                }
+                if widgets::ghost_btn(ui,p,"取消",true){editor.reset_confirm=false;}
+            });
+        }
+        ui.add_space(8.0);
+        widgets::hairline(ui,p);
+        ui.label(TextToken::BodyStrong.rich_text(ctx,"游戏内显示").color(p.text));
+        widgets::muted(ui,p,"原版离线游戏不会自动读取此皮肤。已安装且启用 CustomSkinLoader 的 LocalSkin 时，可同步到当前实例（不安装模组、不改配置）。");
+        let target=self.selected().map(|i|(i.id.clone(),i.name.clone()));
+        if let Some((id,name))=target {
+            ui.label(TextToken::Caption.rich_text(ctx,format!("目标实例：{name}")).color(p.muted));
+            if widgets::ghost_btn(ui,p,"同步至当前实例",profile.skin.is_some()&&!busy){
+                self.account_ui.clear_feedback();
+                self.handle_account_action(ctx,AccountAction::SyncOfflineSkin{id:profile.id.clone(),instance_id:id});
+            }
+        }
+        if let Some(label)=self.account_busy_label(){widgets::muted(ui,p,label);}
+        if let Some(f)=&self.account_ui.feedback{
+            let kind=match f.kind{FeedbackKind::Error=>BannerLevel::Error,FeedbackKind::Warn=>BannerLevel::Warn,FeedbackKind::Ok=>BannerLevel::Ok,_=>BannerLevel::Info};
+            widgets::banner(ui,p,kind,&f.message);
+        }
+        if widgets::ghost_btn(ui,p,"返回账号中心",!busy){*close=true;}
+    }
+
     fn draw_path_picker(&mut self, ctx: &egui::Context, ui: &mut Ui, p: &Palette, mut pk: PathPicker) {
         widgets::muted(
             ui,
             p,
             match pk.target {
+                PathTarget::OfflineSkinImport => "请选择本地 64×64 或 64×32 PNG 皮肤。",
+                PathTarget::OfflineSkinExport => "选择目录并填写 PNG 文件名；已有文件不会覆盖。",
                 PathTarget::BackgroundImage => "仅选择你授权的本地 PNG / JPEG 图片（≤10 MiB、≤16 MP），不支持 URL。",
                 PathTarget::PresetImport => "选择本地 .json 外观预设文件（≤16 KiB，纯外观数据，读取后先预览再决定是否应用）。",
                 PathTarget::PresetExport => "填写要导出的本地 .json 文件路径（仅导出主题色/圆角/密度/亮度/动效，不含账号、密钥或图片路径）。",
@@ -844,7 +949,7 @@ impl StarTrailApp {
                 self.browse_path(ctx, PathBuf::from(pk.path_input.trim()));
             }
             let confirm_label = match pk.target {
-                PathTarget::PresetExport => "导出到此路径",
+                PathTarget::PresetExport | PathTarget::OfflineSkinExport => "导出到此路径",
                 PathTarget::PresetImport => "读取并预览",
                 _ => "选用此路径",
             };
@@ -877,8 +982,9 @@ impl StarTrailApp {
                     if icons::button(ui, icon, &label, p, false, true) {
                         let candidate = cur.join(&name);
                         if is_dir {
-                            if pk.target == PathTarget::PresetExport {
-                                pk.path_input = candidate.join("startrail-appearance.json").to_string_lossy().into_owned();
+                            if matches!(pk.target,PathTarget::PresetExport|PathTarget::OfflineSkinExport) {
+                                let filename=if pk.target==PathTarget::OfflineSkinExport{"player-skin.png"}else{"startrail-appearance.json"};
+                                pk.path_input=candidate.join(filename).to_string_lossy().into_owned();
                             } else {
                                 pk.path_input = candidate.to_string_lossy().into_owned();
                             }
@@ -913,8 +1019,9 @@ impl StarTrailApp {
     pub(super) fn path_browse_result(&mut self, dir: PathBuf, items: Vec<(String, bool, u64)>) {
         if let Some(pk) = self.dialogs.path_picker.as_mut() {
             pk.current = Some(dir.clone());
-            if pk.target == PathTarget::PresetExport {
-                pk.path_input = dir.join("startrail-appearance.json").to_string_lossy().into_owned();
+            if matches!(pk.target,PathTarget::PresetExport|PathTarget::OfflineSkinExport) {
+                let filename=if pk.target==PathTarget::OfflineSkinExport{"player-skin.png"}else{"startrail-appearance.json"};
+                pk.path_input=dir.join(filename).to_string_lossy().into_owned();
             } else {
                 pk.path_input = dir.to_string_lossy().into_owned();
             }
@@ -938,6 +1045,14 @@ impl StarTrailApp {
                             ..Default::default()
                         },
                     );
+                }
+            }
+            PathTarget::OfflineSkinImport => {
+                if let Some(editor)=self.dialogs.skin_editor.as_mut(){editor.path=path;}
+            }
+            PathTarget::OfflineSkinExport => {
+                if let Some(id)=self.dialogs.skin_editor.as_ref().map(|e|e.id.clone()){
+                    self.handle_account_action(ctx,super::account_center::AccountAction::ExportOfflineSkin{id,path});
                 }
             }
             PathTarget::ZipPath => self.download.zip_path = path,

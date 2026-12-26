@@ -772,6 +772,44 @@ fn render_collect_text(ctx: &Context, app: &mut StarTrailApp, size: [f32; 2]) ->
 }
 
 #[test]
+fn offline_skin_worker_import_export_reset_and_account_switch_are_real() {
+    use startrail_core::model::{OfflineSkin,SkinModel};
+    let (root,store)=temp_store("offline-skin-worker");
+    let steve=store.create_offline_profile("Steve").unwrap();
+    let alex=store.create_offline_profile("Alex").unwrap();
+    store.select_offline_profile(&steve.id).unwrap();
+    let raw=OfflineSkin::from_rgba(SkinModel::Classic,&vec![180;OfflineSkin::PIXELS]).unwrap();
+    let file=root.join("fixture.png");
+    std::fs::write(&file,super::offline_skin::encode(&raw).unwrap()).unwrap();
+    let (ctx,mut app,_)=account_test_app(store.clone());
+    app.handle_account_action(&ctx,AccountAction::OpenOfflineSkin(steve.id.clone()));
+    assert!(app.dialogs.skin_editor.is_some());
+    let _=render_collect_text(&ctx,&mut app,[800.0,520.0]);
+    let txt=render_collect_text(&ctx,&mut app,[800.0,520.0]);
+    assert!(txt.contains("离线自定义玩家皮肤"));
+    app.handle_account_action(&ctx,AccountAction::ImportOfflineSkin{id:steve.id.clone(),path:file.to_string_lossy().into_owned(),model:SkinModel::Classic});
+    wait_until(&ctx,&mut app,|a|!a.account_busy()&&a.account.active_offline.as_ref().is_some_and(|p|p.skin.is_some()));
+    let before=app.account.active_offline.as_ref().unwrap().skin.clone();
+    let invalid=root.join("bad.png");std::fs::write(&invalid,b"invalid").unwrap();
+    app.handle_account_action(&ctx,AccountAction::ImportOfflineSkin{id:steve.id.clone(),path:invalid.to_string_lossy().into_owned(),model:SkinModel::Classic});
+    wait_until(&ctx,&mut app,|a|!a.account_busy());
+    assert_eq!(app.account.active_offline.as_ref().unwrap().skin,before);
+    app.handle_account_action(&ctx,AccountAction::SelectOffline(alex.id.clone()));
+    wait_until(&ctx,&mut app,|a|!a.account_busy()&&a.account.active_offline.as_ref().is_some_and(|p|p.id==alex.id));
+    assert!(app.account.active_offline.as_ref().unwrap().skin.is_none());
+    let exported=root.join("exported.png");
+    app.handle_account_action(&ctx,AccountAction::ExportOfflineSkin{id:steve.id.clone(),path:exported.to_string_lossy().into_owned()});
+    wait_until(&ctx,&mut app,|a|!a.account_busy()&&exported.exists());
+    assert_eq!(super::offline_skin::import(&exported,SkinModel::Classic).unwrap(),before.unwrap());
+    app.handle_account_action(&ctx,AccountAction::ResetOfflineSkin(steve.id.clone()));
+    wait_until(&ctx,&mut app,|a|!a.account_busy()&&a.account.offline_profiles.iter().all(|p|p.skin.is_none()));
+    let reopened=Store::open(&root).unwrap();
+    assert_eq!(reopened.active_offline_profile().unwrap().id,alex.id);
+    assert!(reopened.list_offline_profiles().iter().all(|p|p.skin.is_none()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn account_worker_queue_preserves_ms_secrets_and_never_marks_offline_official() {
     let (root, store) = temp_store("account-worker-queue");
     let official_auth = StoredAuth {

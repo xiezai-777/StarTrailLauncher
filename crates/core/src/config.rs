@@ -659,6 +659,22 @@ impl Store {
         Ok(profile)
     }
 
+    /// Atomically replace/reset a single offline profile's local skin. Does not
+    /// switch the active account or touch Microsoft credentials/settings.
+    pub fn set_offline_skin(&self,id:&str,skin:Option<crate::model::OfflineSkin>)->Result<OfflineProfile>{
+        if skin.as_ref().is_some_and(|s|s.rgba().is_none()){
+            return Err(CoreError::Http("皮肤数据无效".into()));
+        }
+        let _guard=self.account_lock.lock().unwrap_or_else(|e|e.into_inner());
+        let mut next=self.offline_profiles.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        let profile=next.iter_mut().find(|p|p.id==id).ok_or_else(||CoreError::Http(MSG_OFFLINE_NOT_FOUND.into()))?;
+        profile.skin=skin;
+        let updated=profile.clone();
+        self.write_offline_profiles_inner(&next)?;
+        *self.offline_profiles.lock().unwrap_or_else(|e|e.into_inner())=next;
+        Ok(updated)
+    }
+
     /// 选择已存在的离线档案并切换到 Offline 模式；未知 ID 拒绝。
     pub fn select_offline_profile(&self, id: &str) -> Result<OfflineProfile> {
         let _guard = self.account_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1920,6 +1936,36 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["accountMode"], "microsoft");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn offline_skin_is_per_profile_persistent_and_corruption_does_not_delete_accounts() {
+        use crate::model::{OfflineSkin,SkinModel};
+        let root=temp_root("offline-skin");
+        let store=Store::open(&root).unwrap();
+        let steve=store.create_offline_profile("Steve").unwrap();
+        let alex=store.create_offline_profile("Alex").unwrap();
+        let skin=OfflineSkin::from_rgba(SkinModel::Slim,&vec![137;OfflineSkin::PIXELS]).unwrap();
+        let set=store.set_offline_skin(&steve.id,Some(skin.clone())).unwrap();
+        assert_eq!(set.skin,Some(skin.clone()));
+        assert_eq!(store.active_offline_profile().unwrap().id,alex.id);
+        assert!(store.active_offline_profile().unwrap().skin.is_none());
+        assert!(store.set_offline_skin("missing",Some(skin.clone())).is_err());
+        let reopened=Store::open(&root).unwrap();
+        let selected=reopened.select_offline_profile(&steve.id).unwrap();
+        assert_eq!(selected.skin,Some(skin));
+        // Ignore a corrupted skin without losing an otherwise valid profile.
+        let path=root.join(OFFLINE_PROFILES_FILE);
+        let mut json:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for item in json["profiles"].as_array_mut().unwrap(){if item["id"]==steve.id{item["skin"]=serde_json::json!({"model":"broken", "rgbaHex":"x"});}}
+        write_json_atomic(&path,&json).unwrap();
+        let fixed=Store::open(&root).unwrap();
+        assert_eq!(fixed.list_offline_profiles().len(),2);
+        assert!(fixed.active_offline_profile().unwrap().skin.is_none());
+        fixed.set_offline_skin(&steve.id,None).unwrap();
+        fixed.delete_offline_profile(&steve.id).unwrap();
+        assert_eq!(fixed.list_offline_profiles(),vec![alex]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -420,6 +420,49 @@ impl AccountMode {
     }
 }
 
+/// 本地皮肤的经典四像素手臂 / 纤细三像素手臂模型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SkinModel {
+    #[default]
+    Classic,
+    Slim,
+}
+
+/// Normalized 64×64 RGBA pixels, stored locally with the offline profile.
+/// No path, remote URL, account secret, or executable image metadata is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfflineSkin {
+    pub model: SkinModel,
+    rgba_hex: String,
+    revision: String,
+}
+
+impl OfflineSkin {
+    pub const PIXELS: usize = 64*64*4;
+    pub fn from_rgba(model: SkinModel, rgba: &[u8]) -> Option<Self> {
+        if rgba.len()!=Self::PIXELS { return None; }
+        use sha2::{Digest,Sha256};
+        let revision=hex::encode(Sha256::digest(rgba));
+        Some(Self { model, rgba_hex:hex::encode(rgba), revision })
+    }
+    pub fn rgba(&self)->Option<Vec<u8>> {
+        if self.rgba_hex.len()!=Self::PIXELS*2 || self.revision.len()!=64 {return None;}
+        let bytes=hex::decode(&self.rgba_hex).ok()?;
+        use sha2::{Digest,Sha256};
+        if bytes.len()!=Self::PIXELS || hex::encode(Sha256::digest(&bytes))!=self.revision {return None;}
+        Some(bytes)
+    }
+    pub fn revision(&self)->&str { &self.revision }
+}
+
+fn deserialize_offline_skin<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<OfflineSkin>,D::Error>{
+    let value=serde_json::Value::deserialize(d)?;
+    let skin=serde_json::from_value::<OfflineSkin>(value).ok().filter(|skin|skin.rgba().is_some());
+    Ok(skin)
+}
+
 /// 本地离线账号档案：不包含任何微软/XSTS/访问令牌，仅用于用户有权使用的本地游戏。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -429,6 +472,8 @@ pub struct OfflineProfile {
     pub name: String,
     pub uuid: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_offline_skin")]
+    pub skin: Option<OfflineSkin>,
 }
 
 impl OfflineProfile {
@@ -448,6 +493,7 @@ impl OfflineProfile {
             name: name.to_owned(),
             uuid,
             created_at,
+            skin: None,
         })
     }
 

@@ -10,6 +10,7 @@ mod helpers;
 mod home;
 mod icons;
 mod logs;
+pub(crate) mod offline_skin;
 mod platform;
 pub(crate) mod settings;
 mod skin_preview;
@@ -314,6 +315,11 @@ impl StarTrailApp {
                 AccountAction::SelectOffline(_) => "正在切换本地离线档案…",
                 AccountAction::DeleteOffline(_) => "正在删除本地离线档案…",
                 AccountAction::SwitchMicrosoft => "正在切回微软正版模式…",
+                AccountAction::OpenOfflineSkin(_) => "正在打开皮肤编辑器…",
+                AccountAction::ImportOfflineSkin { .. } => "正在验证和保存皮肤…",
+                AccountAction::ResetOfflineSkin(_) => "正在恢复默认皮肤…",
+                AccountAction::ExportOfflineSkin { .. } => "正在导出皮肤…",
+                AccountAction::SyncOfflineSkin { .. } => "正在同步本地皮肤…",
                 AccountAction::OpenMsLogin => "正在准备微软登录…",
                 AccountAction::LogoutMicrosoft => "正在退出微软登录…",
             });
@@ -343,7 +349,18 @@ impl StarTrailApp {
                     Ok(Payload::AccountSnapshot(svc.account_snapshot(), gen))
                 });
             }
+            AccountAction::OpenOfflineSkin(id) => {
+                if let Some(profile)=self.account.offline_profiles.iter().find(|p|p.id==id) {
+                    self.dialogs.account_center=false;
+                    self.account_ui.clear_feedback();
+                    self.dialogs.skin_editor=Some(dialogs::OfflineSkinEditor::new(profile));
+                }
+            }
             AccountAction::CreateOffline(_)
+            | AccountAction::ImportOfflineSkin { .. }
+            | AccountAction::ResetOfflineSkin(_)
+            | AccountAction::ExportOfflineSkin { .. }
+            | AccountAction::SyncOfflineSkin { .. }
             | AccountAction::SelectOffline(_)
             | AccountAction::DeleteOffline(_)
             | AccountAction::SwitchMicrosoft => {
@@ -390,11 +407,31 @@ impl StarTrailApp {
                         fell_back_to_ms: was_active,
                     }
                 }
+                AccountAction::ImportOfflineSkin{id,path,model}=>{
+                    let skin=offline_skin::import(std::path::Path::new(&path),model)?;
+                    let profile=svc.store.set_offline_skin(&id,Some(skin))?;
+                    AccountOutcome::SkinSaved(profile.name)
+                }
+                AccountAction::ResetOfflineSkin(id)=>{
+                    let profile=svc.store.set_offline_skin(&id,None)?;
+                    AccountOutcome::SkinReset(profile.name)
+                }
+                AccountAction::ExportOfflineSkin{id,path}=>{
+                    let profile=svc.store.list_offline_profiles().into_iter().find(|p|p.id==id)
+                        .ok_or_else(||startrail_core::error::CoreError::Http("离线档案不存在".into()))?;
+                    let skin=profile.skin.as_ref().ok_or_else(||startrail_core::error::CoreError::Http("尚未导入皮肤".into()))?;
+                    offline_skin::export(std::path::Path::new(&path),skin)?;
+                    AccountOutcome::SkinExported(path)
+                }
+                AccountAction::SyncOfflineSkin{id,instance_id}=>{
+                    let path=offline_skin::sync_to_instance(&svc.store,&id,&instance_id)?;
+                    AccountOutcome::SkinSynced(path.to_string_lossy().into_owned())
+                }
                 AccountAction::SwitchMicrosoft => {
                     svc.store.select_microsoft_account()?;
                     AccountOutcome::SwitchedMicrosoft
                 }
-                AccountAction::OpenMsLogin | AccountAction::LogoutMicrosoft => {
+                AccountAction::OpenMsLogin | AccountAction::LogoutMicrosoft | AccountAction::OpenOfflineSkin(_) => {
                     AccountOutcome::SwitchedMicrosoft
                 }
             };
@@ -664,6 +701,22 @@ impl StarTrailApp {
                                         "已删除本地离线档案"
                                     },
                                 );
+                            }
+                            AccountOutcome::SkinSaved(name) => {
+                                self.account_ui.feedback=Some(account_center::InlineFeedback::ok(format!("已保存「{name}」的自定义皮肤")));
+                                self.notify(BannerLevel::Ok,"本地皮肤已保存");
+                            }
+                            AccountOutcome::SkinReset(name) => {
+                                self.account_ui.feedback=Some(account_center::InlineFeedback::ok(format!("已恢复「{name}」的默认皮肤")));
+                                self.notify(BannerLevel::Ok,"已恢复默认皮肤");
+                            }
+                            AccountOutcome::SkinExported(path) => {
+                                self.account_ui.feedback=Some(account_center::InlineFeedback::ok(format!("PNG 已导出：{path}")));
+                                self.notify(BannerLevel::Ok,"皮肤 PNG 已导出");
+                            }
+                            AccountOutcome::SkinSynced(path) => {
+                                self.account_ui.feedback=Some(account_center::InlineFeedback::ok(format!("本地 CSL 皮肤已同步：{path}")));
+                                self.notify(BannerLevel::Ok,"已同步至实例的 LocalSkin 目录");
                             }
                             AccountOutcome::SwitchedMicrosoft => {
                                 self.account_ui.on_switched_microsoft(self.account.microsoft.signed_in);

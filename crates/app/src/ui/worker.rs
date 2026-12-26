@@ -73,6 +73,10 @@ pub enum AccountOutcome {
         fell_back_to_ms: bool,
     },
     SwitchedMicrosoft,
+    SkinSaved(String),
+    SkinReset(String),
+    SkinExported(String),
+    SkinSynced(String),
 }
 
 pub enum Payload {

@@ -80,6 +80,8 @@ fn parse_cases() -> Result<Vec<Case>, String> {
                     let pages: &[&'static str] = match page {
                         "Home" | "home" => &["Home"],
                         "HomePlayer" | "homeplayer" => &["HomePlayer"],
+                        "SkinHome" | "skinhome" => &["SkinHome"],
+                        "SkinEditor" | "skineditor" => &["SkinEditor"],
                         "Instances" | "instances" => &["Instances"],
                         "Account" | "account" => &["Account"],
                         "Download" | "download" => &["Download"],
@@ -196,8 +198,13 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     appearance.motion = MotionPreference::Reduced;
     store.update_settings(SettingsPatch { theme: Some(case.theme), appearance: Some(appearance), ..Default::default() })
         .map_err(|e| format!("update_settings: {e}"))?;
-    if case.page == "Account" || case.page == "HomePlayer" {
-        store.create_offline_profile("StarTrailDev").map_err(|e| e.to_string())?;
+    if matches!(case.page,"Account"|"HomePlayer"|"SkinHome"|"SkinEditor") {
+        let profile=store.create_offline_profile("StarTrailDev").map_err(|e| e.to_string())?;
+        if matches!(case.page,"SkinHome"|"SkinEditor") {
+            let source=std::env::var_os("STARTRAIL_PREVIEW_SKIN_FILE").ok_or("skin preview requires STARTRAIL_PREVIEW_SKIN_FILE")?;
+            let skin=ui::offline_skin::import(Path::new(&source),startrail_core::model::SkinModel::Slim).map_err(|e|e.to_string())?;
+            store.set_offline_skin(&profile.id,Some(skin)).map_err(|e|e.to_string())?;
+        }
         if case.page == "Account" {
             store.create_offline_profile("TestPlayer").map_err(|e| e.to_string())?;
             store.create_offline_profile("VoxelLab").map_err(|e| e.to_string())?;
@@ -214,7 +221,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
             ..Default::default()
         }).map_err(|e| format!("create_instance({name}): {e}"))?;
         // 离屏预览夹具：示例离线玩家的历史只在临时测试目录中，绝不修改用户真实实例。
-        if case.page == "HomePlayer" && idx < 3 {
+        if matches!(case.page,"HomePlayer"|"SkinHome"|"SkinEditor") && idx < 3 {
             store.record_instance_launch(&inst.id, startrail_core::tasks::now_millis().saturating_sub((idx as u64 + 1) * 86_400_000)).map_err(|e| e.to_string())?;
         }
     }
@@ -232,7 +239,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
         font_report.cjk_medium.as_ref().map(|v| v.weight_class),
         font_report.cjk_semibold.as_ref().map(|v| v.weight_class));
     app.page = match case.page {
-        "Home" | "Account" | "HomePlayer" => ui::Page::Home,
+        "Home" | "Account" | "HomePlayer" | "SkinHome" | "SkinEditor" => ui::Page::Home,
         "Instances" => ui::Page::Instances,
         "Download" => ui::Page::Download,
         "Versions" => ui::Page::Versions,
@@ -261,9 +268,16 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     let physical_h = (case.height as f32 * ppp).round() as usize;
     let mut ready_frames = 0usize;
     let mut captured = false;
+    let mut editor_opened=false;
 
     for frame in 0..max_frames {
         app.tick(&ctx);
+        if case.page=="SkinEditor"&&!editor_opened{
+            if let Some(id)=app.account.active_offline.as_ref().map(|p|p.id.clone()){
+                app.handle_account_action(&ctx,ui::account_center::AccountAction::OpenOfflineSkin(id));
+                editor_opened=true;
+            }
+        }
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(case.width as f32, case.height as f32))),
             max_texture_side: Some(4096),
@@ -273,12 +287,12 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
         let mut output = ctx.run_ui(raw, |ui| app.draw(ui));
         apply_texture_delta(&mut output.textures_delta, &mut textures)?;
 
-        if app.instances.len() == case.instances && (!matches!(case.page, "Account" | "HomePlayer") || app.account.mode == startrail_core::model::AccountMode::Offline) {
+        if app.instances.len() == case.instances && (!matches!(case.page, "Account" | "HomePlayer" | "SkinHome" | "SkinEditor") || app.account.mode == startrail_core::model::AccountMode::Offline) {
             ready_frames += 1;
         } else {
             ready_frames = 0;
         }
-        if ready_frames >= settle_frames && frame >= 3 {
+        if ready_frames >= settle_frames && frame >= 3 && (case.page!="SkinEditor"||editor_opened) {
             let scale = output.pixels_per_point;
             let primitives = ctx.tessellate(output.shapes, scale);
             let mut prim = Vec::<Value>::new();
