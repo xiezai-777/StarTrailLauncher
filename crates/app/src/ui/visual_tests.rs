@@ -101,9 +101,8 @@ fn assert_page_labels(frame: &FrameCapture, page: Page) {
         "{label}: 缺少品牌标题"
     );
     assert!(text.contains(page.label()), "{label}: 缺少页面标题 {}", page.label());
-    assert!(text.contains(page.subtitle()), "{label}: 缺少页面副标题 {}", page.subtitle());
     for nav in Page::ALL {
-        assert!(text.contains(nav.label()), "{label}: 缺少导航项 {}", nav.label());
+        assert!(text.contains(nav.nav_label()), "{label}: 缺少导航项 {}", nav.nav_label());
     }
     // 仅断言可见顶部内容：egui 会裁掉滚动区外文本 shape，靠下分区在 800x520 下不应误判。
     match page {
@@ -428,7 +427,9 @@ fn appearance_draft_persistence_and_custom_palette_in_real_meshes() {
     app.apply_appearance_now(&c, amber.clone());
     drain(&c, &mut app);
     app.page = Page::Home;
-    let amber_frame = capture(&c, VIEWPORTS[1], &mut app, "appearance-amber");
+    let _ = capture(&c, VIEWPORTS[1], &mut app, "appearance-amber-transition-start");
+    let settled = c.input(|i| i.time) + f64::from(theme::PAGE_SECS) + 0.016;
+    let amber_frame = capture_with_scale_at_time(&c, VIEWPORTS[1], 1.0, &mut app, "appearance-amber", vec![], settled);
     assert_frame(&amber_frame, Page::Home);
     assert_ne!(amber_frame.mesh_signature(), custom_sig.unwrap(), "预设切换未改变真实 mesh");
     assert!(amber_frame.has_vertex_color(theme::palette_for(ThemeMode::Dark, &amber).accent));
@@ -690,7 +691,7 @@ fn r9_top_navigation_clicks_and_window_controls_emit_native_commands() {
     let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
     let (root, _store, mut app) = fixture("r9-titlebar", 1, false, ThemeMode::Dark, &c);
     let mut time = 1.0;
-    for (label, expected) in [("实例管理", Page::Instances), ("首页", Page::Home), ("设置", Page::Settings)] {
+    for (label, expected) in [("实例", Page::Instances), ("首页", Page::Home), ("设置", Page::Settings)] {
         let f = capture_with_scale_at_time(&c, size, 1.0, &mut app, "nav-click-warmup", vec![], time);
         let r = f.text_entries.iter().find(|(t, rect)| t == label && rect.center().y < 50.0)
             .map(|(_, r)| *r).expect("顶栏真实标签");

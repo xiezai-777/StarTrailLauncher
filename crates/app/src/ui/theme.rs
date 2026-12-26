@@ -6,7 +6,7 @@ use egui::{
     Color32, CornerRadius, FontData, FontFamily, FontInsert, FontPriority, InsertFontFamily,
     Margin, Shadow, Spacing, Stroke, Style, Theme, ThemePreference, Visuals,
 };
-use startrail_core::model::{AppearancePreset, AppearanceSettings, LayoutDensity, ThemeMode};
+use startrail_core::model::{AppearancePreset, AppearanceSettings, LayoutDensity, MotionPreference, ThemeMode};
 
 #[path = "fonts.rs"]
 pub mod fonts;
@@ -27,6 +27,15 @@ pub const SPACE_LG: f32 = 16.0;
 pub const SPACE_XL: f32 = 24.0;
 #[allow(dead_code)]
 pub const SPACE_2XL: f32 = 32.0;
+
+/// R12 unified motion tokens in seconds. Accessible reduced-motion is instant.
+pub const HOVER_SECS: f32 = 0.120;
+pub const STATE_SECS: f32 = 0.180;
+pub const PAGE_SECS: f32 = 0.220;
+
+pub fn motion_secs(preference: MotionPreference, seconds: f32) -> f32 {
+    if preference == MotionPreference::Reduced { 0.0 } else { seconds }
+}
 
 /// 统一桌面控件高度尺度（严格对齐 4px 栅格，兼顾信息密度与舒适命中率）。
 #[allow(dead_code)]
@@ -168,37 +177,37 @@ fn preset_colors(preset: AppearancePreset) -> PresetColors {
     match preset {
         AppearancePreset::Starport => PresetColors {
             dark: PresetSide {
-                bg: rgb(0x11, 0x14, 0x19),
-                sidebar_bg: rgb(0x15, 0x18, 0x1e),
-                surface: rgb(0x19, 0x1d, 0x24),
-                surface_elevated: rgb(0x27, 0x2d, 0x38),
-                surface_alt: rgb(0x20, 0x25, 0x2e),
-                border: rgb(0x3a, 0x42, 0x50),
-                border_subtle: rgb(0x26, 0x2c, 0x36),
-                text: rgb(0xee, 0xf1, 0xf6),
-                muted: rgb(0xa6, 0xaf, 0xbc),
-                faint: rgb(0x87, 0x91, 0xa1),
+                bg: rgb(0x10, 0x17, 0x24),
+                sidebar_bg: rgb(0x14, 0x1d, 0x2b),
+                surface: rgb(0x19, 0x23, 0x33),
+                surface_elevated: rgb(0x25, 0x32, 0x46),
+                surface_alt: rgb(0x20, 0x2c, 0x3e),
+                border: rgb(0x38, 0x48, 0x60),
+                border_subtle: rgb(0x28, 0x36, 0x49),
+                text: rgb(0xf0, 0xf5, 0xfc),
+                muted: rgb(0xad, 0xbe, 0xd3),
+                faint: rgb(0x96, 0xa7, 0xbe),
                 ok: common_ok_dark,
                 warn: common_warn_dark,
                 danger: common_danger_dark,
             },
             light: PresetSide {
-                bg: rgb(0xf6, 0xf7, 0xfa),
-                sidebar_bg: rgb(0xf0, 0xf2, 0xf6),
+                bg: rgb(0xf5, 0xf9, 0xfe),
+                sidebar_bg: rgb(0xee, 0xf5, 0xfd),
                 surface: rgb(0xff, 0xff, 0xff),
-                surface_elevated: rgb(0xf2, 0xf4, 0xf8),
-                surface_alt: rgb(0xeb, 0xee, 0xf3),
-                border: rgb(0xc2, 0xc9, 0xd4),
-                border_subtle: rgb(0xe2, 0xe6, 0xee),
-                text: rgb(0x1d, 0x23, 0x2e),
-                muted: rgb(0x4c, 0x57, 0x67),
-                faint: rgb(0x5f, 0x6b, 0x7d),
+                surface_elevated: rgb(0xf1, 0xf7, 0xfe),
+                surface_alt: rgb(0xe9, 0xf2, 0xfc),
+                border: rgb(0xba, 0xcd, 0xe2),
+                border_subtle: rgb(0xe0, 0xea, 0xf6),
+                text: rgb(0x20, 0x2d, 0x40),
+                muted: rgb(0x4d, 0x60, 0x75),
+                faint: rgb(0x5b, 0x71, 0x89),
                 ok: common_ok_light,
                 warn: common_warn_light,
                 danger: common_danger_light,
             },
-            accent_dark: rgb(0x61, 0x94, 0xe8),
-            accent_light: rgb(0x25, 0x58, 0xb8),
+            accent_dark: rgb(0x70, 0xb5, 0xff),
+            accent_light: rgb(0x16, 0x6b, 0xc9),
             brand_bg: rgb(0x0f, 0x1c, 0x36),
             brand_fg: rgb(0xe8, 0xf1, 0xff),
             art_dark: ArtPalette {
@@ -808,6 +817,7 @@ pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode, appearance: &Appearan
                 icon_spacing: SPACE_SM,
                 ..Spacing::default()
             };
+            style.animation_time = motion_secs(appearance.motion, HOVER_SECS);
             typography::apply_text_styles_with_families(&resolved_families, style);
         });
     }
@@ -1646,6 +1656,20 @@ mod tests {
                 assert!(contrast_ratio(readable_text_on(p.danger_hover()), p.danger_hover()) >= 4.5);
                 assert!(contrast_ratio(readable_text_on(p.danger_pressed()), p.danger_pressed()) >= 4.5);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod r12_motion_tests {
+    use super::*;
+    #[test]
+    fn motion_tokens_and_reduced_motion_are_consistent() {
+        assert_eq!(motion_secs(MotionPreference::Full,HOVER_SECS),0.120);
+        assert_eq!(motion_secs(MotionPreference::Full,STATE_SECS),0.180);
+        assert_eq!(motion_secs(MotionPreference::Full,PAGE_SECS),0.220);
+        for duration in [HOVER_SECS,STATE_SECS,PAGE_SECS] {
+            assert_eq!(motion_secs(MotionPreference::Reduced,duration),0.0);
         }
     }
 }

@@ -13,7 +13,7 @@ mod logs;
 mod platform;
 pub(crate) mod settings;
 mod skin_preview;
-mod theme;
+pub(crate) mod theme;
 mod versions;
 mod widgets;
 mod worker;
@@ -49,7 +49,7 @@ use widgets::BannerLevel;
 use worker::{AccountOutcome, Payload, RequestKind, UiEvent, Worker};
 
 pub(super) const TOP_BAR_HEIGHT: f32 = 48.0;
-const NAV_TRANSITION_SECS: f32 = 0.18;
+const NAV_TRANSITION_SECS: f32 = theme::STATE_SECS;
 const WINDOW_RESIZE_EDGE: f32 = 5.0;
 const WINDOW_RESIZE_CORNER: f32 = 10.0;
 
@@ -79,6 +79,16 @@ impl Page {
             Page::Download => "下载中心",
             Page::Versions => "版本管理",
             Page::Logs => "运行日志",
+            Page::Settings => "设置",
+        }
+    }
+    pub fn nav_label(self) -> &'static str {
+        match self {
+            Page::Home => "首页",
+            Page::Instances => "实例",
+            Page::Download => "下载",
+            Page::Versions => "版本",
+            Page::Logs => "日志",
             Page::Settings => "设置",
         }
     }
@@ -925,6 +935,17 @@ impl StarTrailApp {
 
         let rendered_page = self.page;
         let is_home = rendered_page == Page::Home;
+        let reduced_motion = self.active_appearance().motion == startrail_core::model::MotionPreference::Reduced;
+        let now = ctx.input(|i| i.time);
+        let page_anim_id = egui::Id::new("startrail-r12-page-transition");
+        let page_alpha = ctx.data_mut(|d| {
+            let (previous, mut began) = d.get_temp::<(Page, f64)>(page_anim_id).unwrap_or((rendered_page, now - 1.0));
+            if previous != rendered_page { began = now; }
+            d.insert_temp(page_anim_id, (rendered_page, began));
+            let t = ((now - began) as f32 / theme::PAGE_SECS).clamp(0.0, 1.0);
+            if reduced_motion { 1.0 } else { 0.80 + 0.20 * (1.0 - (1.0 - t).powi(3)) }
+        });
+        if page_alpha < 0.999 { ctx.request_repaint(); }
 
         let window_w = full_rect.width().max(ui.available_width());
         let (bar_rect, control_rects) = self.draw_top_bar(&ctx, ui, &p);
@@ -935,6 +956,7 @@ impl StarTrailApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
+                ui.multiply_opacity(page_alpha);
                 if is_home {
                     if !self.font_installed {
                         let warn_margin = if window_w < 960.0 { 16 } else { 24 };
@@ -976,30 +998,7 @@ impl StarTrailApp {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                 );
 
-                widgets::page_header(&mut content, &p, rendered_page.label(), rendered_page.subtitle(), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if self.account.is_official_signed_in() {
-                        widgets::chip(ui, &p, true, "正版已登录");
-                    } else if self.account.mode == AccountMode::Offline {
-                        widgets::badge(
-                            ui,
-                            &p,
-                            format!("离线 · {}", self.account.display_name().unwrap_or("未选择")),
-                            Some(p.accent),
-                        );
-                    } else {
-                        widgets::chip(ui, &p, false, "未登录");
-                    }
-                    widgets::chip(
-                        ui,
-                        &p,
-                        self.cf_key.configured,
-                        if self.cf_key.configured { "CF 就绪" } else { "CF 需密钥" },
-                    );
-                    if self.active_task_count() > 0 {
-                        widgets::badge(ui, &p, format!("{} 任务", self.active_task_count()), Some(p.accent));
-                    }
-                });
+                widgets::page_header(&mut content, &p, rendered_page.label(), "", |_ui| {});
 
                 if !self.font_installed {
                     widgets::banner(
@@ -1104,32 +1103,10 @@ impl StarTrailApp {
                 let sep_pad = if compact_right { 6.0 } else { 8.0 };
                 let sep_total_w = sep_pad * 2.0 + 1.0;
 
-                let account_icon_only = bar_rect.width() < 700.0;
                 let account_raw = account_pill_label(&self.account);
-                let util_font = TextToken::Aux.font_id(ctx);
-                let max_acct_text_w = if compact_right { 84.0 } else { 112.0 };
-                let account_shown = if account_icon_only {
-                    String::new()
-                } else {
-                    account_center::elide_string(ui, &account_raw, &util_font, max_acct_text_w)
-                };
-                let account_text_w = if account_icon_only {
-                    0.0
-                } else {
-                    ui.fonts_mut(|f| {
-                        f.layout_no_wrap(account_shown.clone(), util_font.clone(), top_colors.fg_quiet)
-                            .size()
-                            .x
-                            .ceil()
-                    })
-                };
                 let util_h = 30.0_f32;
                 let util_top = theme::snap_to_pixel(cy - util_h * 0.5, ppp);
-                let account_w = if account_icon_only {
-                    30.0
-                } else {
-                    (8.0 + 14.0 + 6.0 + account_text_w + 8.0).ceil()
-                };
+                let account_w = 30.0_f32;
                 let theme_btn_w = 30.0_f32;
                 let util_gap = 4.0_f32;
                 let right_cluster_w = theme_btn_w + util_gap + account_w + sep_total_w + win_controls_w;
@@ -1141,7 +1118,6 @@ impl StarTrailApp {
                 let brand_en_font =
                     egui::FontId::new(13.0, TextToken::Button.font_id(ctx).family);
                 let nav_font = TextToken::Button.font_id(ctx);
-                let badge_font = TextToken::Badge.font_id(ctx);
                 let brand_icon_s = 24.0_f32;
 
                 let mut brand_full_job = egui::text::LayoutJob::default();
@@ -1181,45 +1157,15 @@ impl StarTrailApp {
                 let brand_icon_w = brand_icon_s;
 
                 let mut label_widths = [0.0_f32; 6];
-                let mut badge_widths = [0.0_f32; 6];
                 ui.fonts_mut(|f| {
                     for (idx, page) in Page::ALL.iter().enumerate() {
-                        label_widths[idx] = f
-                            .layout_no_wrap(page.label().to_owned(), nav_font.clone(), top_colors.fg_primary)
-                            .size()
-                            .x
-                            .ceil();
-                        let count = match page {
-                            Page::Download if active_tasks > 0 => Some(active_tasks),
-                            Page::Logs if active_procs > 0 => Some(active_procs),
-                            _ => None,
-                        };
-                        if let Some(n) = count {
-                            let cw = f
-                                .layout_no_wrap(n.to_string(), badge_font.clone(), top_colors.fg_primary)
-                                .size()
-                                .x
-                                .ceil();
-                            badge_widths[idx] = (cw + 10.0).max(18.0);
-                        }
+                        label_widths[idx] = f.layout_no_wrap(page.nav_label().to_owned(), nav_font.clone(), top_colors.fg_primary).size().x.ceil();
                     }
                 });
-
                 let nav_gap_normal = 4.0_f32;
                 let nav_gap_tight = 2.0_f32;
-                let full_tabs_w: f32 = (0..6)
-                    .map(|i| {
-                        let badge_extra = if badge_widths[i] > 0.0 {
-                            6.0 + badge_widths[i]
-                        } else {
-                            0.0
-                        };
-                        (20.0 + 14.0 + 6.0 + label_widths[i] + badge_extra).ceil()
-                    })
-                    .sum::<f32>()
-                    + nav_gap_normal * 5.0;
                 let label_tabs_w: f32 = (0..6)
-                    .map(|i| (16.0 + label_widths[i]).ceil())
+                    .map(|i| (26.0 + label_widths[i]).ceil())
                     .sum::<f32>()
                     + nav_gap_normal * 5.0;
                 let tight_label_tabs_w: f32 = (0..6)
@@ -1244,17 +1190,16 @@ impl StarTrailApp {
                 }
                 #[derive(Clone, Copy, PartialEq, Eq)]
                 enum NavMode {
-                    IconAndLabel,
                     LabelOnly,
                     CompactLabelOnly,
                     IconOnly,
                 }
 
                 let (brand_mode, brand_gap, nav_mode, nav_gap) =
-                    if brand_full_w + 24.0 + full_tabs_w <= left_budget {
-                        (BrandMode::Full, 24.0, NavMode::IconAndLabel, nav_gap_normal)
-                    } else if brand_short_w + 16.0 + full_tabs_w <= left_budget {
-                        (BrandMode::Short, 16.0, NavMode::IconAndLabel, nav_gap_normal)
+                    if brand_full_w + 28.0 + label_tabs_w <= left_budget {
+                        (BrandMode::Full, 28.0, NavMode::LabelOnly, nav_gap_normal)
+                    } else if brand_short_w + 16.0 + label_tabs_w <= left_budget {
+                        (BrandMode::Short, 16.0, NavMode::LabelOnly, nav_gap_normal)
                     } else if brand_short_w + 14.0 + label_tabs_w <= left_budget {
                         (BrandMode::Short, 14.0, NavMode::LabelOnly, nav_gap_normal)
                     } else if brand_short_w + 10.0 + tight_label_tabs_w <= left_budget {
@@ -1324,15 +1269,7 @@ impl StarTrailApp {
 
                 for (idx, page) in Page::ALL.iter().copied().enumerate() {
                     let tab_w = match nav_mode {
-                        NavMode::IconAndLabel => {
-                            let badge_extra = if badge_widths[idx] > 0.0 {
-                                6.0 + badge_widths[idx]
-                            } else {
-                                0.0
-                            };
-                            (20.0 + 14.0 + 6.0 + label_widths[idx] + badge_extra).ceil()
-                        }
-                        NavMode::LabelOnly => (16.0 + label_widths[idx]).ceil(),
+                        NavMode::LabelOnly => (26.0 + label_widths[idx]).ceil(),
                         NavMode::CompactLabelOnly => (12.0 + label_widths[idx]).ceil(),
                         NavMode::IconOnly => icon_only_tab_w,
                     };
@@ -1352,7 +1289,7 @@ impl StarTrailApp {
                     let hover_t = if reduced_motion {
                         if hovered { 1.0 } else { 0.0 }
                     } else {
-                        ctx.animate_bool_with_time(tab_id.with("hover"), hovered, NAV_TRANSITION_SECS)
+                        ctx.animate_bool_with_time(tab_id.with("hover"), hovered, theme::HOVER_SECS)
                     };
                     let active_t = if reduced_motion {
                         if active { 1.0 } else { 0.0 }
@@ -1405,52 +1342,11 @@ impl StarTrailApp {
                     }
 
                     match nav_mode {
-                        NavMode::IconAndLabel => {
-                            let ir = egui::Rect::from_min_size(
-                                egui::pos2(rect.left() + 10.0, theme::snap_to_pixel(cy - 7.0, ppp)),
-                                egui::vec2(14.0, 14.0),
-                            );
-                            icons::paint(painter, ir, page.icon(), fg);
-                            let label_x = ir.right() + 6.0;
-                            painter.text(
-                                egui::pos2(label_x, cy),
-                                egui::Align2::LEFT_CENTER,
-                                page.label(),
-                                nav_font.clone(),
-                                fg,
-                            );
-                            if badge_widths[idx] > 0.0 {
-                                let count = if page == Page::Download {
-                                    active_tasks
-                                } else {
-                                    active_procs
-                                };
-                                let pill_r = egui::Rect::from_min_size(
-                                    egui::pos2(
-                                        rect.right() - 10.0 - badge_widths[idx],
-                                        theme::snap_to_pixel(cy - 8.0, ppp),
-                                    ),
-                                    egui::vec2(badge_widths[idx], 16.0),
-                                );
-                                painter.rect_filled(
-                                    pill_r,
-                                    egui::CornerRadius::same(8),
-                                    top_colors.badge_bg,
-                                );
-                                painter.text(
-                                    pill_r.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    count.to_string(),
-                                    badge_font.clone(),
-                                    top_colors.fg_primary,
-                                );
-                            }
-                        }
                         NavMode::LabelOnly | NavMode::CompactLabelOnly => {
                             painter.text(
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
-                                page.label(),
+                                page.nav_label(),
                                 nav_font.clone(),
                                 fg,
                             );
@@ -1519,7 +1415,7 @@ impl StarTrailApp {
                 let t_hover_t = if reduced_motion {
                     if t_hovered { 1.0 } else { 0.0 }
                 } else {
-                    ctx.animate_bool_with_time(theme_id.with("hover"), t_hovered, NAV_TRANSITION_SECS)
+                    ctx.animate_bool_with_time(theme_id.with("hover"), t_hovered, theme::HOVER_SECS)
                 };
                 let t_fill = if t_pressed {
                     top_colors.tab_pressed
@@ -1575,7 +1471,7 @@ impl StarTrailApp {
                 let a_hover_t = if reduced_motion {
                     if a_hov { 1.0 } else { 0.0 }
                 } else {
-                    ctx.animate_bool_with_time(acct_id.with("hover"), a_hov, NAV_TRANSITION_SECS)
+                    ctx.animate_bool_with_time(acct_id.with("hover"), a_hov, theme::HOVER_SECS)
                 };
                 let a_fill = if a_prs {
                     top_colors.tab_pressed
@@ -1600,35 +1496,11 @@ impl StarTrailApp {
                     top_colors.fg_primary,
                     if a_prs { 1.0 } else { a_hover_t },
                 );
-                if account_icon_only {
-                    icons::paint(
-                        ui.painter(),
-                        egui::Rect::from_center_size(acct_rect.center(), egui::vec2(15.0, 15.0)),
-                        icons::Icon::User,
-                        a_fg,
-                    );
-                } else {
-                    let ir = egui::Rect::from_min_size(
-                        egui::pos2(acct_rect.left() + 8.0, theme::snap_to_pixel(cy - 7.0, ppp)),
-                        egui::vec2(14.0, 14.0),
-                    );
-                    icons::paint(ui.painter(), ir, icons::Icon::User, a_fg);
-                    ui.painter().text(
-                        egui::pos2(ir.right() + 6.0, cy),
-                        egui::Align2::LEFT_CENTER,
-                        &account_shown,
-                        util_font,
-                        a_fg,
-                    );
-                }
+                icons::paint(ui.painter(),egui::Rect::from_center_size(acct_rect.center(),egui::vec2(15.0,15.0)),icons::Icon::User,a_fg);
                 acct_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, account_raw.clone())
                 });
-                let acct_tip = if account_icon_only || account_shown != account_raw {
-                    format!("{account_raw} · 打开账号中心")
-                } else {
-                    "打开账号中心".to_owned()
-                };
+                let acct_tip = format!("{account_raw} · 打开账号中心");
                 if acct_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(acct_tip)
@@ -1682,7 +1554,7 @@ impl StarTrailApp {
                     let hover_t = if reduced_motion {
                         if hovered { 1.0 } else { 0.0 }
                     } else {
-                        ctx.animate_bool_with_time(btn_id.with("hover"), hovered, NAV_TRANSITION_SECS)
+                        ctx.animate_bool_with_time(btn_id.with("hover"), hovered, theme::HOVER_SECS)
                     };
 
                     let is_close = matches!(kind, WindowControlKind::Close);
@@ -1895,10 +1767,10 @@ impl App for StarTrailApp {
 }
 
 const TAB_HOVER_ALPHA: u8 = 20;
-const TAB_PRESSED_ALPHA: u8 = 30;
-const TAB_SELECTED_ALPHA: u8 = 36;
-const TAB_SELECTED_HOVER_ALPHA: u8 = 42;
-const TAB_SELECTED_PRESSED_ALPHA: u8 = 28;
+const TAB_PRESSED_ALPHA: u8 = 22;
+const TAB_SELECTED_ALPHA: u8 = 20;
+const TAB_SELECTED_HOVER_ALPHA: u8 = 24;
+const TAB_SELECTED_PRESSED_ALPHA: u8 = 18;
 const WIN_CTRL_HOVER_ALPHA: u8 = 24;
 const WIN_CTRL_PRESSED_ALPHA: u8 = 38;
 const WIN_CLOSE_HOVER: egui::Color32 = egui::Color32::from_rgb(0xc4, 0x2b, 0x1c);
@@ -1917,7 +1789,6 @@ struct TopBarColors {
     tab_selected: egui::Color32,
     tab_selected_hover: egui::Color32,
     tab_selected_pressed: egui::Color32,
-    badge_bg: egui::Color32,
     win_hover: egui::Color32,
     win_pressed: egui::Color32,
 }
@@ -1937,7 +1808,6 @@ impl TopBarColors {
             tab_selected: egui::Color32::from_white_alpha(TAB_SELECTED_ALPHA),
             tab_selected_hover: egui::Color32::from_white_alpha(TAB_SELECTED_HOVER_ALPHA),
             tab_selected_pressed: egui::Color32::from_white_alpha(TAB_SELECTED_PRESSED_ALPHA),
-            badge_bg: egui::Color32::from_black_alpha(76),
             win_hover: egui::Color32::from_white_alpha(WIN_CTRL_HOVER_ALPHA),
             win_pressed: egui::Color32::from_white_alpha(WIN_CTRL_PRESSED_ALPHA),
         }
@@ -1966,7 +1836,11 @@ fn saturate_darken(c: egui::Color32, amount: f32) -> egui::Color32 {
 
 fn derive_top_bar_bg(p: &Palette) -> egui::Color32 {
     // 从主题主色派生克制高饱和顶栏底色；按需压深，确保白色文字/图标、静息白字与选中轻透白层在全预设/自定义色/深色模式下均 >= 4.5:1。
-    let target_white_contrast = if p.is_dark { 7.5 } else { 6.5 };
+    // Keep the default Starport title bar vivid in both modes. User-defined accents
+    // still follow the original contrast-preserving derivation.
+    let default_dark_blue = p.is_dark && p.accent == theme::rgb(0x70, 0xb5, 0xff);
+    let seed = if default_dark_blue { theme::rgb(0x20, 0x67, 0xc5) } else { p.accent };
+    let target_white_contrast = if p.is_dark { 5.5 } else { 5.1 };
     let meets_contrast = |candidate: egui::Color32| -> bool {
         let quiet = theme::blend(candidate, egui::Color32::WHITE, 0.86);
         let selected_hover = composite_white_alpha(candidate, TAB_SELECTED_HOVER_ALPHA);
@@ -1975,20 +1849,20 @@ fn derive_top_bar_bg(p: &Palette) -> egui::Color32 {
             && theme::contrast_ratio(quiet, candidate) >= 4.5
     };
 
-    let mut base = if meets_contrast(p.accent) {
-        p.accent
+    let mut base = if meets_contrast(seed) {
+        seed
     } else {
         let mut lo = 0.0_f32;
         let mut hi = 1.0_f32;
         for _ in 0..14 {
             let mid = (lo + hi) * 0.5;
-            if meets_contrast(saturate_darken(p.accent, mid)) {
+            if meets_contrast(saturate_darken(seed, mid)) {
                 hi = mid;
             } else {
                 lo = mid;
             }
         }
-        saturate_darken(p.accent, hi)
+        saturate_darken(seed, hi)
     };
 
     if theme::relative_luminance(base) < 0.008 {

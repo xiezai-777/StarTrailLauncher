@@ -1352,13 +1352,13 @@ pub fn icon_selected(
     )
 }
 
-/// 尊重减少动态效果设置：关闭动效时 0ms 瞬时切换，否则使用 180ms 顺滑响应。
+/// 尊重减少动态效果设置：关闭动效时 0ms 瞬时切换，否则使用 120ms 顺滑响应。
 fn motion_duration(ui: &Ui) -> f32 {
     let base = ui.style().animation_time;
     if !base.is_finite() || base <= 0.0 {
         0.0
     } else {
-        0.18
+        theme::HOVER_SECS
     }
 }
 

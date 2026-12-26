@@ -207,6 +207,15 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     let ctx = egui::Context::default();
     let service = build_service(store);
     let mut app = ui::StarTrailApp::from_ctx(&ctx, service);
+    let font_report = ui::theme::fonts::system_font_report();
+    println!("[font] preferred Latin={} CJK={} installed={} Latin weights={:?}/{:?}/{:?} CJK weights={:?}/{:?}/{:?}",
+        font_report.has_preferred_latin(), font_report.has_preferred_cjk(), font_report.installed,
+        font_report.latin_regular.as_ref().map(|v| v.weight_class),
+        font_report.latin_medium.as_ref().map(|v| v.weight_class),
+        font_report.latin_semibold.as_ref().map(|v| v.weight_class),
+        font_report.cjk_regular.as_ref().map(|v| v.weight_class),
+        font_report.cjk_medium.as_ref().map(|v| v.weight_class),
+        font_report.cjk_semibold.as_ref().map(|v| v.weight_class));
     app.page = match case.page {
         "Home" | "Account" | "HomePlayer" => ui::Page::Home,
         "Instances" => ui::Page::Instances,
@@ -231,16 +240,21 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
     set_settings_category(&ctx, category);
     let max_frames = env_usize("STARTRAIL_PREVIEW_MAX_FRAMES", 80);
     let settle_frames = env_usize("STARTRAIL_PREVIEW_SETTLE_FRAMES", 3).max(1);
+    let ppp = std::env::var("STARTRAIL_PREVIEW_PPP").ok()
+        .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && (1.0..=2.0).contains(v)).unwrap_or(1.0);
+    let physical_w = (case.width as f32 * ppp).round() as usize;
+    let physical_h = (case.height as f32 * ppp).round() as usize;
     let mut ready_frames = 0usize;
     let mut captured = false;
 
     for frame in 0..max_frames {
         app.tick(&ctx);
-        let raw = egui::RawInput {
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(case.width as f32, case.height as f32))),
             max_texture_side: Some(4096),
             ..Default::default()
         };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let mut output = ctx.run_ui(raw, |ui| app.draw(ui));
         apply_texture_delta(&mut output.textures_delta, &mut textures)?;
 
@@ -250,12 +264,13 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
             ready_frames = 0;
         }
         if ready_frames >= settle_frames && frame >= 3 {
-            let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let scale = output.pixels_per_point;
+            let primitives = ctx.tessellate(output.shapes, scale);
             let mut prim = Vec::<Value>::new();
             let mut primitive_counts = BTreeMap::new();
             let mut meshes = 0usize;
             for (layer, p) in primitives.iter().enumerate() {
-                let clip = [p.clip_rect.min.x, p.clip_rect.min.y, p.clip_rect.max.x, p.clip_rect.max.y];
+                let clip = [p.clip_rect.min.x * scale, p.clip_rect.min.y * scale, p.clip_rect.max.x * scale, p.clip_rect.max.y * scale];
                 match &p.primitive {
                     Primitive::Mesh(m) => {
                         *primitive_counts.entry("mesh").or_insert(0usize) += 1;
@@ -268,7 +283,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
                             "indices": m.indices,
                             "vertices": m.vertices.iter().map(|v| {
                                 let c = v.color.to_array();
-                                json!([v.pos.x, v.pos.y, v.uv.x, v.uv.y, c[0], c[1], c[2], c[3]])
+                                json!([v.pos.x * scale, v.pos.y * scale, v.uv.x, v.uv.y, c[0], c[1], c[2], c[3]])
                             }).collect::<Vec<_>>()
                         }));
                     }
@@ -278,7 +293,7 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
                             "kind": "clear",
                             "layer": layer,
                             "clip": clip,
-                            "rect": [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
+                            "rect": [rect.min.x * scale, rect.min.y * scale, rect.max.x * scale, rect.max.y * scale]
                         }));
                     }
                     Primitive::Callback(_) => {
@@ -295,9 +310,9 @@ fn capture_case(out: &Path, case: &Case) -> Result<(), String> {
             }
             let bg = ctx.style_of(ctx.theme()).visuals.panel_fill;
             let payload = json!({
-                "size": [case.width, case.height],
+                "size": [physical_w, physical_h],
                 "background": [bg.r() as f32 / 255.0, bg.g() as f32 / 255.0, bg.b() as f32 / 255.0, bg.a() as f32 / 255.0],
-                "viewport": {"min": [0, 0], "max": [case.width, case.height]},
+                "viewport": {"min": [0, 0], "max": [physical_w, physical_h]},
                 "meta": {
                     "case": case.id(),
                     "theme": match case.theme { ThemeMode::Dark => "dark", ThemeMode::Light => "light" },

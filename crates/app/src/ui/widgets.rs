@@ -11,6 +11,62 @@ use egui::{
     Shadow, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 
+/// StarTrail's quiet orbit: a static star marker with a short, moving tail only
+/// while work is active. The entire ornament stays within the supplied rectangle.
+pub fn startrail_progress(ui: &mut Ui, p: &Palette, progress: f32, active: bool, tone: Color32) {
+    let pct = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    let width = ui.available_width().max(1.0);
+    let (r, response) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let ppp = ui.ctx().pixels_per_point();
+    let bar = Rect::from_min_max(
+        pos2(r.left(), theme::snap_to_pixel(r.center().y - 2.0, ppp)),
+        pos2((r.right() - 45.0).max(r.left()), theme::snap_to_pixel(r.center().y + 2.0, ppp)),
+    );
+    let painter = ui.painter().with_clip_rect(r);
+    painter.rect_filled(bar, CornerRadius::same(2), p.surface_alt);
+    if bar.width() > 0.5 && pct > 0.0 {
+        let filled = Rect::from_min_size(bar.min, vec2(bar.width() * pct, bar.height()));
+        painter.rect_filled(filled, CornerRadius::same(2), tone);
+        if filled.width() > 9.0 && pct < 1.0 {
+            let x = filled.right() - 2.0;
+            let y = bar.center().y;
+            let star = theme::readable_text_on(tone);
+            painter.line_segment([pos2(x - 5.0, y), pos2(x - 2.0, y)], Stroke::new(1.0, star));
+            painter.line_segment([pos2(x, y - 1.5), pos2(x, y + 1.5)], Stroke::new(1.0, star));
+        }
+    }
+    if active && pct < 1.0 && ui.style().animation_time > 0.0 && bar.width() > 8.0 {
+        let phase = (ui.ctx().input(|i| i.time) as f32 / 1.4).rem_euclid(1.0);
+        let x = bar.left() + phase * bar.width();
+        let tail = (x - 12.0).max(bar.left());
+        let shine = theme::blend(tone, p.surface, 0.5);
+        painter.line_segment([pos2(tail, bar.center().y), pos2(x, bar.center().y)], Stroke::new(1.0, shine));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    painter.text(pos2(r.right(), r.center().y), Align2::RIGHT_CENTER,
+        format!("{:.0}%", pct * 100.0), TextToken::TabularNumeric.font_id(ui.ctx()), p.muted);
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{:.0}%", pct * 100.0)));
+}
+
+/// A small orbiting star used instead of the generic loading-wheel spinner.
+/// Reduced-motion mode shows the same brand mark without rotation.
+pub fn startrail_loading(ui: &mut Ui, p: &Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(r);
+    let c = r.center();
+    let motion = ui.style().animation_time > 0.0;
+    let phase = if motion { (ui.ctx().input(|i| i.time) as f32 * 2.4).rem_euclid(std::f32::consts::TAU) } else { -0.6 };
+    let points: Vec<_> = (0..=18).map(|i| {
+        let a = phase - 1.55 + (i as f32 / 18.0) * 1.55;
+        pos2(c.x + 8.0 * a.cos(), c.y + 5.2 * a.sin())
+    }).collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.15, p.accent)));
+    let q = pos2(c.x + 8.0 * phase.cos(), c.y + 5.2 * phase.sin());
+    painter.line_segment([q - vec2(2.3, 0.0), q + vec2(2.3, 0.0)], Stroke::new(1.35, p.accent));
+    painter.line_segment([q - vec2(0.0, 2.3), q + vec2(0.0, 2.3)], Stroke::new(1.35, p.accent));
+    if motion { ui.ctx().request_repaint_after(std::time::Duration::from_millis(33)); }
+}
+
 pub fn font_id(size: f32, bold: bool) -> egui::FontId {
     TextToken::for_legacy_size(size, bold).font_id_static()
 }
@@ -815,7 +871,8 @@ pub fn toggle_switch(
 
     let hovered = effective_enabled && resp.hovered();
     let pressed = effective_enabled && resp.is_pointer_button_down_on();
-    let anim = ui.ctx().animate_bool(resp.id, *on);
+    let duration = if ui.style().animation_time > 0.0 { theme::STATE_SECS } else { 0.0 };
+    let anim = ui.ctx().animate_bool_with_time(resp.id, *on, duration);
     let ppp = ui.ctx().pixels_per_point();
     let cy = theme::snap_to_pixel(rect.center().y, ppp);
     let track_rect = Rect::from_min_size(

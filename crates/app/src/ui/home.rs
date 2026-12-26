@@ -34,13 +34,13 @@ pub const GRID_MIN_CARD: f32 = 256.0;
 pub const GRID_MAX_COLS: usize = 4;
 
 const HOME_INSTANCE_POPUP_KEY: &str = "startrail-home-panel-instance-open";
-const MAX_HOME_RIGHT_CONTENT_W: f32 = 880.0;
+const MAX_HOME_RIGHT_CONTENT_W: f32 = 740.0;
 const HOME_CUSTOM_TEXT_MAX_CHARS: usize = 2000;
 const MINECRAFT_OFFICIAL_URL: &str = "https://www.minecraft.net/";
-const ANIM_HOVER_S: f32 = 0.18;
-const ANIM_PRESS_S: f32 = 0.15;
-const ANIM_CTA_S: f32 = 0.20;
-const ANIM_TOGGLE_S: f32 = 0.20;
+const ANIM_HOVER_S: f32 = theme::HOVER_SECS;
+const ANIM_PRESS_S: f32 = theme::HOVER_SECS;
+const ANIM_CTA_S: f32 = theme::HOVER_SECS;
+const ANIM_TOGGLE_S: f32 = theme::STATE_SECS;
 
 /// 纯函数布局求解：输入为已扣除 frame padding 的净宽，输出 (列数, 每列等宽)。
 /// 列宽严格由净宽均分，永不因最小宽度钳制而超出净宽。
@@ -611,9 +611,9 @@ fn home_anim(
 
 fn light_home_card(p: &Palette) -> Frame {
     let border = if p.is_dark {
-        theme::blend(p.surface, p.border_subtle, 0.85)
+        theme::blend(p.surface, p.border_subtle, 0.76)
     } else {
-        theme::blend(p.bg, p.border_subtle, 0.72)
+        theme::blend(p.bg, p.border_subtle, 0.56)
     };
     Frame::default()
         .fill(p.surface)
@@ -621,10 +621,10 @@ fn light_home_card(p: &Palette) -> Frame {
         .corner_radius(p.card_radius())
         .inner_margin(Margin::ZERO)
         .shadow(Shadow {
-            offset: [0, 2],
-            blur: if p.is_dark { 8 } else { 10 },
+            offset: [0, 1],
+            blur: if p.is_dark { 6 } else { 8 },
             spread: 0,
-            color: Color32::from_black_alpha(if p.is_dark { 20 } else { 7 }),
+            color: Color32::from_black_alpha(if p.is_dark { 16 } else { 5 }),
         })
 }
 
@@ -651,51 +651,6 @@ fn paint_inset_hairline(ui: &mut Ui, p: &Palette, inset_x: f32) {
     let x1 = (rect.right() - inset_x).max(rect.center().x);
     ui.painter()
         .line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(1.0, p.border_subtle));
-}
-
-fn paint_section_accent_bar(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(3.5, 14.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(2), color);
-}
-
-/// 轻盈柔和的皮肤舞台光晕与地面微影：无边框、无灰底卡片，仅以极轻主题色烘托 3D 角色主体。
-fn paint_skin_stage_aura(painter: &Painter, stage_rect: Rect, p: &Palette) {
-    if !stage_rect.is_positive() || !stage_rect.width().is_finite() || !stage_rect.height().is_finite() {
-        return;
-    }
-    let min_side = stage_rect.width().min(stage_rect.height());
-    if min_side < 32.0 {
-        return;
-    }
-    let center = pos2(stage_rect.center().x, stage_rect.center().y - stage_rect.height() * 0.04);
-    let outer_r = (min_side * 0.43).clamp(24.0, 96.0);
-    let inner_r = outer_r * 0.62;
-    let [ar, ag, ab, _] = p.accent.to_array();
-    let outer_a = if p.is_dark { 18 } else { 11 };
-    let inner_a = if p.is_dark { 22 } else { 15 };
-    painter.circle_filled(
-        center,
-        outer_r,
-        Color32::from_rgba_unmultiplied(ar, ag, ab, outer_a),
-    );
-    painter.circle_filled(
-        center,
-        inner_r,
-        Color32::from_rgba_unmultiplied(ar, ag, ab, inner_a),
-    );
-    // 角色脚底极浅的椭圆投影
-    let shadow_w = (stage_rect.width() * 0.40).clamp(48.0, 88.0);
-    let shadow_h = 8.0_f32;
-    let shadow_rect = Rect::from_center_size(
-        pos2(stage_rect.center().x, stage_rect.bottom() - 7.0),
-        vec2(shadow_w, shadow_h),
-    );
-    let shadow_col = if p.is_dark {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 44)
-    } else {
-        Color32::from_rgba_unmultiplied(ar, ag, ab, 20)
-    };
-    painter.rect_filled(shadow_rect, CornerRadius::same(4), shadow_col);
 }
 
 /// 紧凑 8×8 像素风格游戏图标（无灰框底板、严格对齐物理像素栅格，呼应 Minecraft 游戏气质）。
@@ -1143,13 +1098,15 @@ impl StarTrailApp {
 
         let acct_h = if split.compact_height { 46.0 } else { 52.0 };
         let upper_gap = if split.compact_height { 6.0 } else { 10.0 };
-        let caption_h = 18.0_f32;
+        let caption_h = 0.0_f32;
         let upper_bot_pad = if split.compact_height { 6.0 } else { 10.0 };
         let skin_budget = (upper_rect.height() - pad_y - acct_h - upper_gap - caption_h - upper_bot_pad)
             .max(96.0);
         let max_skin_h = if split.compact_height { 196.0 } else { 256.0 };
         let skin_h = (skin_budget - 6.0).clamp(96.0, max_skin_h).floor();
-        let stage_top_space = ((skin_budget - skin_h - 4.0) * 0.38).clamp(0.0, 56.0).floor();
+        // Center the compact character stage in the *available upper panel*, not at a fixed y.
+        // Its actual size stays capped, so maximizing the window does not stretch the model.
+        let stage_top_space = ((skin_budget - skin_h - 4.0) * 0.46).clamp(0.0, 170.0).floor();
 
         let player_seed: String = match (self.account.mode, self.account.display_name()) {
             (AccountMode::Offline, Some(name)) if !name.trim().is_empty() => name.to_owned(),
@@ -1191,8 +1148,6 @@ impl StarTrailApp {
                         ui.add_space(upper_gap + stage_top_space);
 
                         // B. 居中 Minecraft 3D 默认像素皮肤预览（支持慢转与鼠标交互）
-                        let stage_rect = Rect::from_min_size(ui.cursor().min, vec2(inner_w, skin_h));
-                        paint_skin_stage_aura(&ui.painter().with_clip_rect(upper_rect), stage_rect, &p);
                         self.home.skin_preview.draw(
                             ui,
                             &p,
@@ -1201,17 +1156,7 @@ impl StarTrailApp {
                             player_seed.as_str(),
                         );
 
-                        ui.add_space(2.0);
-                        ui.vertical_centered(|ui| {
-                            let hint_lbl = ui.label(
-                                TextToken::Caption
-                                    .rich_text(ctx, "默认像素预览")
-                                    .color(p.faint),
-                            );
-                            let _ = hint_lbl.on_hover_text(
-                                "本地默认像素皮肤预览（不联网拉取外部皮肤），鼠标拖拽可旋转视角",
-                            );
-                        });
+
                     });
             });
 
@@ -1573,6 +1518,7 @@ impl StarTrailApp {
         );
 
         let running = self.is_running(&inst.id);
+        let exit_err = self.instance_recent_exit_error(&inst.id);
         let installed = instance_installed(&self.installed_versions, inst);
         let custom_accent = theme::parse_hex_accent(&inst.accent);
 
@@ -1611,6 +1557,8 @@ impl StarTrailApp {
         let shown_name = widgets::elide_string(ui, &inst.name, title_font.clone(), text_budget);
         let status_dot = if running {
             p.ok
+        } else if exit_err.is_some() {
+            p.danger
         } else if !installed {
             p.warn
         } else {
@@ -2278,7 +2226,9 @@ impl StarTrailApp {
                     .show(ui, |ui| {
                         let net_w = ui.available_width().max(180.0);
                         let content_w = net_w.min(MAX_HOME_RIGHT_CONTENT_W);
-                        let extra_left = ((net_w - content_w) * 0.5).floor().max(0.0);
+                        // Center in normal windows, cap the inset when maximized to avoid a
+                        // detached column floating hundreds of pixels away from the launch panel.
+                        let extra_left = ((net_w - content_w) * 0.5).clamp(0.0, 160.0).floor();
 
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -2303,7 +2253,7 @@ impl StarTrailApp {
                                     customize_btn_rect = btn_rect;
                                     toggled_customize_this_frame = clicked;
 
-                                    let section_gap = if split.compact_height { 16.0 } else { 20.0 };
+                                    let section_gap = if split.compact_height { 14.0 } else { 20.0 };
                                     ui.add_space(section_gap);
 
                                     let sections = self.settings.home_sections;
@@ -2346,7 +2296,7 @@ impl StarTrailApp {
                                             ui.add_space(section_gap);
                                         }
                                         let col_gap = 16.0_f32;
-                                        let news_w = ((content_w - col_gap) * 0.56).floor().max(260.0);
+                                        let news_w = ((content_w - col_gap) * 0.58).floor().max(260.0);
                                         let ann_w = (content_w - col_gap - news_w).max(220.0);
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -2475,7 +2425,7 @@ impl StarTrailApp {
         } else if self.instances.is_empty() {
             "创建或导入游戏实例，开启你的新冒险"
         } else {
-            "挑选心仪的世界，随时从左侧启程"
+            "在方块世界，开启下一程。"
         };
         let saving_any = (self.home.sections_pending.is_some()
             || self.home.custom_text_pending.is_some())
@@ -2508,7 +2458,7 @@ impl StarTrailApp {
                         if shown_title != greeting_title {
                             let _ = t_lbl.on_hover_text(&greeting_title);
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         let aux_font = TextToken::Aux.font_id(ctx);
                         let shown_sub =
                             widgets::elide_string(ui, greeting_sub, aux_font, title_w);
@@ -2788,6 +2738,17 @@ impl StarTrailApp {
         }
     }
 
+    fn instance_recent_exit_error(&self, id: &str) -> Option<i32> {
+        if self.is_running(id) {
+            return None;
+        }
+        self.running
+            .iter()
+            .filter(|r| r.instance_id == id && !r.running)
+            .max_by_key(|r| r.started_at)
+            .and_then(|r| r.exit_code.filter(|&code| code != 0))
+    }
+
     fn draw_right_recent_playing_section(
         &mut self,
         ctx: &egui::Context,
@@ -2801,7 +2762,6 @@ impl StarTrailApp {
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_section_accent_bar(ui, p.accent);
             ui.label(TextToken::CardTitle.rich_text(ctx, "最近游玩").color(p.text));
             if total > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2843,32 +2803,42 @@ impl StarTrailApp {
             ui.spacing_mut().item_spacing.y = 0.0;
 
             if recent.is_empty() {
-                Frame::default()
-                    .inner_margin(Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        let inner_w = (width - 32.0).max(140.0);
-                        ui.set_width(inner_w);
-                        let ppp = ctx.pixels_per_point();
-                        if let Some(sel) = selected_fallback.as_ref() {
-                            // 有实例但尚无游玩记录：如实说明尚未游玩，同时保留当前已选实例的便捷编辑入口
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(
-                                    TextToken::BodyStrong
-                                        .rich_text(ctx, "尚未游玩任何实例")
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    TextToken::Caption
-                                        .rich_text(ctx, "· 从左侧启动后将自动记录近期游玩")
-                                        .color(p.muted),
-                                );
-                            });
-                            ui.add_space(10.0);
-                            paint_inset_hairline(ui, &p, 0.0);
+                if let Some(sel) = selected_fallback.as_ref() {
+                    Frame::default()
+                        .inner_margin(Margin {
+                            left: 12,
+                            right: 12,
+                            top: 12,
+                            bottom: 10,
+                        })
+                        .show(ui, |ui| {
+                            let inner_w = (width - 24.0).max(140.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+
+                            // 有实例但尚无游玩记录：如实说明尚未游玩，无多余横线，保留当前实例便捷入口
+                            Frame::default()
+                                .inner_margin(Margin::symmetric(4, 0))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            TextToken::Aux
+                                                .rich_text(ctx, "尚未游玩任何实例")
+                                                .color(p.text),
+                                        );
+                                        ui.label(
+                                            TextToken::Caption
+                                                .rich_text(ctx, "· 从左侧启动后自动记录")
+                                                .color(p.faint),
+                                        );
+                                    });
+                                });
                             ui.add_space(8.0);
 
                             let running = self.is_running(&sel.id);
+                            let exit_err = self.instance_recent_exit_error(&sel.id);
                             let installed = instance_installed(&self.installed_versions, sel);
                             if let Some(row_act) = draw_recent_instance_row(
                                 ctx,
@@ -2876,9 +2846,8 @@ impl StarTrailApp {
                                 &p,
                                 sel,
                                 true,
-                                false,
-                                true,
                                 running,
+                                exit_err,
                                 installed,
                                 true,
                                 inner_w,
@@ -2886,7 +2855,14 @@ impl StarTrailApp {
                             ) {
                                 action = Some(row_act);
                             }
-                        } else {
+                        });
+                } else {
+                    Frame::default()
+                        .inner_margin(Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            let inner_w = (width - 32.0).max(140.0);
+                            ui.set_width(inner_w);
+                            let ppp = ctx.pixels_per_point();
                             let stacked = inner_w < 420.0;
                             let draw_copy = |ui: &mut Ui, copy_w: f32| {
                                 ui.horizontal(|ui| {
@@ -2952,36 +2928,41 @@ impl StarTrailApp {
                                     });
                                 });
                             }
-                        }
-                    });
+                        });
+                }
                 return;
             }
 
-            let recent_len = recent.len();
-            for (idx, item) in recent.iter().enumerate() {
-                if idx > 0 {
-                    paint_inset_hairline(ui, &p, 14.0);
-                }
-                let is_selected = selected_id.as_deref() == Some(item.id.as_str());
-                let running = self.is_running(&item.id);
-                let installed = instance_installed(&self.installed_versions, item);
-                if let Some(row_act) = draw_recent_instance_row(
-                    ctx,
-                    ui,
-                    &p,
-                    item,
-                    is_selected,
-                    idx == 0,
-                    idx + 1 == recent_len,
-                    running,
-                    installed,
-                    false,
-                    width,
-                    reduced_motion,
-                ) {
-                    action = Some(row_act);
-                }
-            }
+            Frame::default()
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    let inner_w = (width - 16.0).max(140.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                    for item in &recent {
+                        let is_selected = selected_id.as_deref() == Some(item.id.as_str());
+                        let running = self.is_running(&item.id);
+                        let exit_err = self.instance_recent_exit_error(&item.id);
+                        let installed = instance_installed(&self.installed_versions, item);
+                        if let Some(row_act) = draw_recent_instance_row(
+                            ctx,
+                            ui,
+                            &p,
+                            item,
+                            is_selected,
+                            running,
+                            exit_err,
+                            installed,
+                            false,
+                            inner_w,
+                            reduced_motion,
+                        ) {
+                            action = Some(row_act);
+                        }
+                    }
+                });
         });
 
         match action {
@@ -3012,9 +2993,8 @@ impl StarTrailApp {
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_section_accent_bar(ui, p.accent);
             ui.label(TextToken::CardTitle.rich_text(ctx, "游戏资讯").color(p.text));
-            draw_subtle_source_tag(ctx, ui, &p, "官方清单", Some(p.accent));
+            // 官方清单来源由卡片工具提示与入口清楚标示。
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if draw_quiet_inline_link(
@@ -3064,6 +3044,7 @@ impl StarTrailApp {
                     ui.spacing_mut().item_spacing.y = 0.0;
 
                     if summary.is_empty() {
+                        if manifest_busy { widgets::startrail_loading(ui, &p); }
                         ui.label(
                             TextToken::BodyStrong
                                 .layout_job(
@@ -3217,9 +3198,7 @@ impl StarTrailApp {
                     if !summary.recent.is_empty() {
                         ui.add_space(10.0);
                         for (idx, item) in summary.recent.iter().enumerate() {
-                            if idx > 0 {
-                                paint_inset_hairline(ui, &p, 4.0);
-                            }
+                            if idx > 0 { ui.add_space(3.0); }
                             let installed = self.version_installed(&item.id);
                             if draw_manifest_version_row(
                                 ctx,
@@ -3274,20 +3253,19 @@ impl StarTrailApp {
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_section_accent_bar(ui, p.accent);
             ui.label(TextToken::CardTitle.rich_text(ctx, "启动器公告").color(p.text));
-            draw_subtle_source_tag(ctx, ui, &p, "本地内置", None);
+            ui.label(TextToken::Caption.rich_text(ctx, "本地内置").color(p.faint));
         });
         ui.add_space(8.0);
 
         let notes: [(&str, &str); 3] = [
             (
                 "新的星轨旅程",
-                "拖动你的像素探险家，挑选喜欢的世界，随时开启下一段冒险。",
+                "从熟悉的世界启程，愿每次冒险都有新的发现。",
             ),
             (
                 "打造属于你的主页",
-                "选择关心的资讯与游玩记录，也可以写下自己的冒险小记。",
+                "在自定义主页中选择喜欢的内容。",
             ),
             (
                 "每位玩家都有自己的旅程",
@@ -3305,37 +3283,56 @@ impl StarTrailApp {
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let ppp = ctx.pixels_per_point();
 
                     for (idx, (title, body)) in notes.iter().enumerate() {
                         if idx > 0 {
-                            ui.add_space(9.0);
-                            paint_inset_hairline(ui, &p, 0.0);
-                            ui.add_space(9.0);
+                            ui.add_space(12.0);
                         }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (dr, _) = ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                pos2(dr.center().x, dr.center().y),
-                                2.6,
-                                if idx == 0 { p.accent } else { p.muted },
+                        let marker_w = 12.0_f32;
+                        let body_w = (inner_w - marker_w).max(80.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let (mr, _) = ui.allocate_exact_size(vec2(marker_w, 20.0), Sense::hover());
+                            let mx = theme::snap_to_pixel(mr.left() + 3.0, ppp);
+                            let my = theme::snap_to_pixel(mr.center().y, ppp);
+                            if idx == 0 {
+                                let pip = Rect::from_center_size(pos2(mx, my), vec2(3.0, 11.0));
+                                ui.painter().rect_filled(pip, CornerRadius::same(2), p.accent);
+                            } else {
+                                ui.painter().circle_filled(
+                                    pos2(mx, my),
+                                    2.3,
+                                    theme::blend(p.surface, p.muted, 0.60),
+                                );
+                            }
+                            ui.allocate_ui_with_layout(
+                                vec2(body_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(body_w);
+                                    ui.set_max_width(body_w);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(TextToken::BodyStrong.layout_job(ctx, *title, p.text, body_w));
+                                    ui.label(TextToken::Caption.layout_job(ctx, *body, p.muted, body_w));
+                                },
                             );
-                            let tw = (inner_w - 13.0).max(80.0);
-                            ui.label(TextToken::BodyStrong.layout_job(ctx, *title, p.text, tw));
                         });
-                        ui.add_space(2.0);
-                        ui.label(TextToken::Caption.layout_job(ctx, *body, p.muted, inner_w));
                     }
 
-                    ui.add_space(10.0);
-                    ui.label(
-                        TextToken::Caption
-                            .rich_text(
-                                ctx,
-                                format!("StarTrail v{LAUNCHER_VERSION} · 本地说明，非在线推送"),
-                            )
-                            .color(p.faint),
-                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
+                        ui.add_space(12.0);
+                        ui.label(
+                            TextToken::Caption
+                                .rich_text(
+                                    ctx,
+                                    format!("StarTrail v{LAUNCHER_VERSION}"),
+                                )
+                                .color(p.faint),
+                        );
+                    });
                 });
         });
     }
@@ -3360,9 +3357,8 @@ impl StarTrailApp {
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_section_accent_bar(ui, p.accent);
             ui.label(TextToken::CardTitle.rich_text(ctx, "自定义内容").color(p.text));
-            draw_subtle_source_tag(ctx, ui, &p, "本地纯文本", None);
+
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -3661,10 +3657,6 @@ impl StarTrailApp {
         ui.horizontal(|ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_section_accent_bar(
-                ui,
-                if active_n > 0 { p.accent } else { p.danger },
-            );
             ui.label(TextToken::CardTitle.rich_text(ctx, "任务动态").color(p.text));
             if active_n > 0 {
                 widgets::badge(ui, &p, format!("{active_n} 进行中"), Some(p.accent));
@@ -3829,33 +3821,654 @@ impl StarTrailApp {
 // 首页精炼本地基础绘图辅助（统一 4px 栅格、主题轻盈表面、150–200ms 过渡、完整焦点与无障碍）
 // ----------------------------------------------------------------------------
 
-fn draw_subtle_source_tag(
-    ctx: &egui::Context,
-    ui: &mut Ui,
-    p: &Palette,
-    text: &str,
-    accent: Option<Color32>,
+#[derive(Clone, Copy)]
+enum NewsBiome {
+    AlpineMeadow,
+    HighlandDawn,
+    TwilightSpire,
+    AuroraFrost,
+    ClassicHorizon,
+}
+
+fn cover_round_x_bounds(y: f32, rect: Rect, r: f32) -> (f32, f32) {
+    if r <= 0.5 {
+        return (rect.left(), rect.right());
+    }
+    let dy = if y < rect.top() + r {
+        (rect.top() + r) - y
+    } else if y > rect.bottom() - r {
+        y - (rect.bottom() - r)
+    } else {
+        0.0
+    };
+    if dy <= 0.0 {
+        (rect.left(), rect.right())
+    } else {
+        let dx = (r * r - dy * dy).max(0.0).sqrt();
+        let inset = (r - dx).max(0.0);
+        let lo = (rect.left() + inset).min(rect.center().x);
+        let hi = (rect.right() - inset).max(rect.center().x);
+        (lo, hi)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cover_vgrad_box(
+    mesh: &mut egui::Mesh,
+    rect: Rect,
+    r: f32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    top_c: Color32,
+    bot_c: Color32,
 ) {
-    let font_id = TextToken::Caption.font_id(ctx);
-    let tw = ui.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
-            .size()
-            .x
+    let yt = y0.clamp(rect.top(), rect.bottom());
+    let yb = y1.clamp(rect.top(), rect.bottom());
+    let xl = x0.clamp(rect.left(), rect.right());
+    let xr = x1.clamp(rect.left(), rect.right());
+    if yb <= yt + 0.05 || xr <= xl + 0.05 {
+        return;
+    }
+    let touches_corner_x = r > 0.5 && (xl < rect.left() + r + 0.25 || xr > rect.right() - r - 0.25);
+    let mut ys = [0.0_f32; 12];
+    let mut ny = 0usize;
+    let mut push_y = |v: f32| {
+        if ny < ys.len() && (ny == 0 || v > ys[ny - 1] + 0.05) {
+            ys[ny] = v;
+            ny += 1;
+        }
+    };
+    push_y(yt);
+    if touches_corner_x {
+        let top_end = (rect.top() + r).min(rect.bottom());
+        let bot_start = (rect.bottom() - r).max(rect.top());
+        if yt < top_end {
+            let seg_end = yb.min(top_end);
+            for k in 1..=4 {
+                push_y(yt + (seg_end - yt) * (k as f32 / 4.0));
+            }
+        }
+        if yb > bot_start {
+            let seg_start = yt.max(bot_start);
+            push_y(seg_start);
+            for k in 1..=4 {
+                push_y(seg_start + (yb - seg_start) * (k as f32 / 4.0));
+            }
+        }
+    }
+    push_y(yb);
+    if ny < 2 {
+        return;
+    }
+
+    let span = (yb - yt).max(0.001);
+    for pair in ys[..ny].windows(2) {
+        let (ya, yb_s) = (pair[0], pair[1]);
+        let ta = ((ya - yt) / span).clamp(0.0, 1.0);
+        let tb = ((yb_s - yt) / span).clamp(0.0, 1.0);
+        let ca = lerp_color(top_c, bot_c, ta);
+        let cb = lerp_color(top_c, bot_c, tb);
+        let (lo_a, hi_a) = cover_round_x_bounds(ya, rect, r);
+        let (lo_b, hi_b) = cover_round_x_bounds(yb_s, rect, r);
+        let xa0 = xl.clamp(lo_a, hi_a);
+        let xa1 = xr.clamp(lo_a, hi_a);
+        let xb0 = xl.clamp(lo_b, hi_b);
+        let xb1 = xr.clamp(lo_b, hi_b);
+        if xa1 <= xa0 + 0.02 && xb1 <= xb0 + 0.02 {
+            continue;
+        }
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(xa0, ya), ca);
+        mesh.colored_vertex(pos2(xa1, ya), ca);
+        mesh.colored_vertex(pos2(xb1, yb_s), cb);
+        mesh.colored_vertex(pos2(xb0, yb_s), cb);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cover_box(
+    mesh: &mut egui::Mesh,
+    rect: Rect,
+    r: f32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    color: Color32,
+) {
+    push_cover_vgrad_box(mesh, rect, r, x0, x1, y0, y1, color, color);
+}
+
+/// Original compact voxel landscape cover art: deterministic layered biome silhouettes
+/// built purely with egui Mesh/Painter (no remote images or fabricated news).
+fn paint_news_cover(
+    painter: &Painter,
+    rect: Rect,
+    release_type: &str,
+    id: &str,
+    p: &Palette,
+    ppp: f32,
+) {
+    if !rect.is_positive()
+        || !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+    {
+        return;
+    }
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+
+    let max_r = if rect.height() >= 48.0 { 6.0 } else { 4.0 };
+    let corner_r = if p.radius <= 0.5 {
+        0.0
+    } else {
+        (p.compact_radius().nw as f32).min(max_r).min(rect.height() * 0.25)
+    };
+
+    let hash = id.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
     });
-    let w = (tw + 12.0).ceil();
-    let h = 18.0_f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let fill = match accent {
-        Some(c) => theme::blend(p.bg, c, if p.is_dark { 0.18 } else { 0.11 }),
-        None => theme::blend(p.bg, p.muted, if p.is_dark { 0.14 } else { 0.08 }),
+    let biome = match release_type {
+        "snapshot" => {
+            if hash & 1 == 0 {
+                NewsBiome::TwilightSpire
+            } else {
+                NewsBiome::AuroraFrost
+            }
+        }
+        "old_beta" | "old_alpha" => NewsBiome::ClassicHorizon,
+        _ => {
+            if hash & 1 == 0 {
+                NewsBiome::AlpineMeadow
+            } else {
+                NewsBiome::HighlandDawn
+            }
+        }
     };
-    let fg = match accent {
-        Some(c) => theme::readable_on(fill, c),
-        None => p.muted,
+    let flip = (hash >> 2) & 1 == 1;
+    let shift = ((hash >> 4) % 5) as f32 * 0.032 - 0.064;
+
+    struct BiomeLook {
+        sky_top: Color32,
+        sky_mid: Color32,
+        sky_horizon: Color32,
+        celestial: Color32,
+        celestial_glow: Color32,
+        cloud_hi: Color32,
+        cloud_lo: Color32,
+        far_top: Color32,
+        far_mist: Color32,
+        far_cap: Option<Color32>,
+        water_top: Color32,
+        water_bot: Color32,
+        shimmer: Color32,
+        mid_top: Color32,
+        mid_bot: Color32,
+        mid_rim: Color32,
+        fg_cap: Color32,
+        fg_cap_hi: Color32,
+        fg_body: Color32,
+        fg_deep: Color32,
+        fg_speck: Color32,
+        is_night: bool,
+    }
+
+    let look = match biome {
+        NewsBiome::AlpineMeadow => BiomeLook {
+            sky_top: theme::rgb(0x46, 0x99, 0xe4),
+            sky_mid: theme::rgb(0x88, 0xcc, 0xf2),
+            sky_horizon: theme::rgb(0xdc, 0xf2, 0xee),
+            celestial: theme::rgb(0xff, 0xf9, 0xdf),
+            celestial_glow: theme::rgb(0xf7, 0xe7, 0xa8),
+            cloud_hi: theme::rgb(0xf9, 0xfd, 0xff),
+            cloud_lo: theme::rgb(0xc7, 0xe0, 0xee),
+            far_top: theme::rgb(0x5c, 0x89, 0xb8),
+            far_mist: theme::rgb(0xa3, 0xc7, 0xde),
+            far_cap: Some(theme::rgb(0xeb, 0xf5, 0xfc)),
+            water_top: theme::rgb(0x58, 0xa6, 0xcf),
+            water_bot: theme::rgb(0x88, 0xc9, 0xdd),
+            shimmer: theme::rgb(0xec, 0xf9, 0xff),
+            mid_top: theme::rgb(0x3b, 0x7d, 0x67),
+            mid_bot: theme::rgb(0x2a, 0x5d, 0x4f),
+            mid_rim: theme::rgb(0x69, 0xb2, 0x77),
+            fg_cap: theme::rgb(0x6d, 0xc2, 0x67),
+            fg_cap_hi: theme::rgb(0x94, 0xdc, 0x80),
+            fg_body: theme::rgb(0x57, 0x42, 0x31),
+            fg_deep: theme::rgb(0x39, 0x2a, 0x1f),
+            fg_speck: theme::rgb(0x74, 0x59, 0x43),
+            is_night: false,
+        },
+        NewsBiome::HighlandDawn => BiomeLook {
+            sky_top: theme::rgb(0x4a, 0x87, 0xd4),
+            sky_mid: theme::rgb(0x98, 0xbe, 0xde),
+            sky_horizon: theme::rgb(0xf8, 0xd9, 0xb6),
+            celestial: theme::rgb(0xff, 0xf3, 0xd0),
+            celestial_glow: theme::rgb(0xf7, 0xc9, 0x8b),
+            cloud_hi: theme::rgb(0xff, 0xf7, 0xed),
+            cloud_lo: theme::rgb(0xd9, 0xc5, 0xbe),
+            far_top: theme::rgb(0x74, 0x82, 0xaa),
+            far_mist: theme::rgb(0xc8, 0xb7, 0xbf),
+            far_cap: Some(theme::rgb(0xf5, 0xe1, 0xc8)),
+            water_top: theme::rgb(0x6e, 0x97, 0xb8),
+            water_bot: theme::rgb(0xb8, 0xb5, 0xc0),
+            shimmer: theme::rgb(0xff, 0xeb, 0xd1),
+            mid_top: theme::rgb(0x6a, 0x7b, 0x57),
+            mid_bot: theme::rgb(0x4b, 0x5a, 0x43),
+            mid_rim: theme::rgb(0x9d, 0xb2, 0x6d),
+            fg_cap: theme::rgb(0x88, 0xb5, 0x5c),
+            fg_cap_hi: theme::rgb(0xb0, 0xd3, 0x79),
+            fg_body: theme::rgb(0x7a, 0x53, 0x3c),
+            fg_deep: theme::rgb(0x50, 0x35, 0x26),
+            fg_speck: theme::rgb(0x9c, 0x6d, 0x4f),
+            is_night: false,
+        },
+        NewsBiome::TwilightSpire => BiomeLook {
+            sky_top: theme::rgb(0x18, 0x24, 0x49),
+            sky_mid: theme::rgb(0x36, 0x44, 0x7a),
+            sky_horizon: theme::rgb(0x7e, 0x6b, 0x9f),
+            celestial: theme::rgb(0xee, 0xf5, 0xff),
+            celestial_glow: theme::rgb(0x95, 0xb0, 0xe8),
+            cloud_hi: theme::rgb(0x9a, 0x8e, 0xba),
+            cloud_lo: theme::rgb(0x5c, 0x58, 0x85),
+            far_top: theme::rgb(0x3d, 0x45, 0x74),
+            far_mist: theme::rgb(0x6a, 0x60, 0x8e),
+            far_cap: Some(theme::rgb(0x94, 0x9c, 0xca)),
+            water_top: theme::rgb(0x28, 0x36, 0x60),
+            water_bot: theme::rgb(0x4b, 0x4c, 0x7f),
+            shimmer: theme::rgb(0xbc, 0xcc, 0xf5),
+            mid_top: theme::rgb(0x2d, 0x33, 0x59),
+            mid_bot: theme::rgb(0x1e, 0x23, 0x40),
+            mid_rim: theme::rgb(0x61, 0x6a, 0x9e),
+            fg_cap: theme::rgb(0x60, 0x73, 0xa8),
+            fg_cap_hi: theme::rgb(0x8b, 0xa3, 0xd9),
+            fg_body: theme::rgb(0x24, 0x28, 0x43),
+            fg_deep: theme::rgb(0x16, 0x18, 0x2d),
+            fg_speck: theme::rgb(0x3b, 0x43, 0x6b),
+            is_night: true,
+        },
+        NewsBiome::AuroraFrost => BiomeLook {
+            sky_top: theme::rgb(0x10, 0x21, 0x3a),
+            sky_mid: theme::rgb(0x1e, 0x41, 0x5e),
+            sky_horizon: theme::rgb(0x46, 0x7b, 0x84),
+            celestial: theme::rgb(0xe8, 0xf8, 0xff),
+            celestial_glow: theme::rgb(0x73, 0xd9, 0xcd),
+            cloud_hi: theme::rgb(0x74, 0xdc, 0xc7),
+            cloud_lo: theme::rgb(0x3c, 0x8c, 0x94),
+            far_top: theme::rgb(0x2c, 0x4f, 0x68),
+            far_mist: theme::rgb(0x4d, 0x77, 0x84),
+            far_cap: Some(theme::rgb(0xd8, 0xf0, 0xf8)),
+            water_top: theme::rgb(0x1b, 0x3e, 0x55),
+            water_bot: theme::rgb(0x31, 0x64, 0x72),
+            shimmer: theme::rgb(0x98, 0xe6, 0xda),
+            mid_top: theme::rgb(0x23, 0x42, 0x54),
+            mid_bot: theme::rgb(0x16, 0x2e, 0x3e),
+            mid_rim: theme::rgb(0xb4, 0xde, 0xea),
+            fg_cap: theme::rgb(0xcc, 0xe7, 0xf3),
+            fg_cap_hi: theme::rgb(0xef, 0xfa, 0xff),
+            fg_body: theme::rgb(0x27, 0x3a, 0x4b),
+            fg_deep: theme::rgb(0x18, 0x24, 0x31),
+            fg_speck: theme::rgb(0x3f, 0x57, 0x6c),
+            is_night: true,
+        },
+        NewsBiome::ClassicHorizon => BiomeLook {
+            sky_top: theme::rgb(0x58, 0xa8, 0xe8),
+            sky_mid: theme::rgb(0x99, 0xd3, 0xf5),
+            sky_horizon: theme::rgb(0xdb, 0xf2, 0xe8),
+            celestial: theme::rgb(0xff, 0xf9, 0xd6),
+            celestial_glow: theme::rgb(0xf2, 0xe4, 0x9c),
+            cloud_hi: theme::rgb(0xff, 0xff, 0xff),
+            cloud_lo: theme::rgb(0xd0, 0xe5, 0xf3),
+            far_top: theme::rgb(0x6c, 0xa3, 0x78),
+            far_mist: theme::rgb(0xa1, 0xce, 0xa7),
+            far_cap: None,
+            water_top: theme::rgb(0x56, 0xa3, 0xd4),
+            water_bot: theme::rgb(0x88, 0xc9, 0xe7),
+            shimmer: theme::rgb(0xeb, 0xf8, 0xff),
+            mid_top: theme::rgb(0x49, 0x90, 0x52),
+            mid_bot: theme::rgb(0x36, 0x6f, 0x40),
+            mid_rim: theme::rgb(0x78, 0xc2, 0x66),
+            fg_cap: theme::rgb(0x64, 0xbf, 0x52),
+            fg_cap_hi: theme::rgb(0x8d, 0xe1, 0x6d),
+            fg_body: theme::rgb(0x75, 0x52, 0x33),
+            fg_deep: theme::rgb(0x52, 0x37, 0x21),
+            fg_speck: theme::rgb(0x8f, 0x67, 0x43),
+            is_night: false,
+        },
     };
-    ui.painter().rect_filled(rect, p.compact_radius(), fill);
-    ui.painter()
-        .text(rect.center(), Align2::CENTER_CENTER, text, font_id, fg);
+
+    let mut mesh = egui::Mesh::default();
+    let w = rect.width();
+    let h = rect.height();
+    let ux = |u: f32| -> f32 {
+        let uu = if flip { 1.0 - u } else { u };
+        theme::snap_to_pixel(rect.left() + w * uu.clamp(0.0, 1.0), ppp)
+    };
+    let uy = |v: f32| -> f32 {
+        theme::snap_to_pixel(rect.top() + h * v.clamp(0.0, 1.0), ppp)
+    };
+    let box_uv = |m: &mut egui::Mesh, u0: f32, u1: f32, v0: f32, v1: f32, c: Color32| {
+        let a = ux(u0);
+        let b = ux(u1);
+        push_cover_box(m, rect, corner_r, a.min(b), a.max(b), uy(v0), uy(v1), c);
+    };
+
+    // 1) Smooth multi-stop atmospheric sky gradient
+    let y_mid = uy(0.45);
+    let y_hor = uy(0.75);
+    push_cover_vgrad_box(&mut mesh, rect, corner_r, rect.left(), rect.right(), rect.top(), y_mid, look.sky_top, look.sky_mid);
+    push_cover_vgrad_box(&mut mesh, rect, corner_r, rect.left(), rect.right(), y_mid, y_hor, look.sky_mid, look.sky_horizon);
+    push_cover_box(&mut mesh, rect, corner_r, rect.left(), rect.right(), y_hor, rect.bottom(), look.water_bot);
+
+    // 2) Celestial anchor, clouds, or aurora & starlight
+    let cel_u = (0.24 + shift * 0.5).clamp(0.16, 0.34);
+    let cel_v = 0.23_f32;
+    let cel_s = (h * 0.11).clamp(3.0, 7.0);
+    let cel_x = ux(cel_u);
+    let cel_y = uy(cel_v);
+
+    if matches!(biome, NewsBiome::AuroraFrost) {
+        for k in 0..7usize {
+            let t = k as f32 / 6.0;
+            let u0 = 0.14 + t * 0.62;
+            let u1 = u0 + 0.085;
+            let wave = (t * 4.2 + shift * 8.0).sin() * 0.055;
+            let top_v = 0.11 + wave.abs() * 0.6;
+            let bot_v = 0.42 + wave;
+            let mid_v = (top_v + bot_v) * 0.52;
+            let a = ux(u0);
+            let b = ux(u1);
+            let aurora_col = if k % 2 == 0 {
+                premul_scale(look.cloud_hi, 0.34)
+            } else {
+                premul_scale(look.celestial_glow, 0.28)
+            };
+            push_cover_vgrad_box(&mut mesh, rect, corner_r, a.min(b), a.max(b), uy(top_v), uy(mid_v), Color32::TRANSPARENT, aurora_col);
+            push_cover_vgrad_box(&mut mesh, rect, corner_r, a.min(b), a.max(b), uy(mid_v), uy(bot_v), aurora_col, Color32::TRANSPARENT);
+        }
+    }
+
+    if look.is_night {
+        // Subtle crisp starlight dots + faint StarTrail glint
+        for &(su, sv, bright) in &[
+            (0.12, 0.14, 0.85_f32),
+            (0.46, 0.12, 0.72),
+            (0.62, 0.20, 0.90),
+            (0.79, 0.14, 0.78),
+            (0.88, 0.26, 0.64),
+            (0.36, 0.29, 0.55),
+        ] {
+            let star_s = if h >= 48.0 { 1.6 } else { 1.2 };
+            let sx = ux((su + shift * 0.4).clamp(0.06, 0.94));
+            let sy = uy(sv);
+            push_cover_box(
+                &mut mesh,
+                rect,
+                corner_r,
+                sx,
+                sx + star_s,
+                sy,
+                sy + star_s,
+                premul_scale(look.celestial, bright),
+            );
+        }
+        if matches!(biome, NewsBiome::TwilightSpire) {
+            // Subtle stepped shooting-star trail accent
+            for step in 0..4usize {
+                let f = step as f32 / 3.0;
+                let tx = ux(0.54 + f * 0.12);
+                let ty = uy(0.24 - f * 0.05);
+                let ts = if h >= 48.0 { 1.4 } else { 1.0 };
+                push_cover_box(
+                    &mut mesh,
+                    rect,
+                    corner_r,
+                    tx,
+                    tx + ts * 1.4,
+                    ty,
+                    ty + ts,
+                    premul_scale(look.celestial, 0.22 + 0.58 * f),
+                );
+            }
+        }
+        // Crisp square voxel moon with subtle phase shadow
+        let glow_pad = cel_s * 0.45;
+        push_cover_box(
+            &mut mesh,
+            rect,
+            corner_r,
+            cel_x - cel_s * 0.5 - glow_pad,
+            cel_x + cel_s * 0.5 + glow_pad,
+            cel_y - cel_s * 0.5 - glow_pad,
+            cel_y + cel_s * 0.5 + glow_pad,
+            premul_scale(look.celestial_glow, 0.20),
+        );
+        push_cover_box(
+            &mut mesh,
+            rect,
+            corner_r,
+            cel_x - cel_s * 0.5,
+            cel_x + cel_s * 0.5,
+            cel_y - cel_s * 0.5,
+            cel_y + cel_s * 0.5,
+            look.celestial,
+        );
+        push_cover_box(
+            &mut mesh,
+            rect,
+            corner_r,
+            cel_x,
+            cel_x + cel_s * 0.5,
+            cel_y - cel_s * 0.5,
+            cel_y + cel_s * 0.05,
+            theme::blend(look.sky_top, look.sky_mid, 0.55),
+        );
+    } else {
+        // Square voxel sun with single soft warm bloom (no concentric rings)
+        let glow_pad = cel_s * 0.52;
+        push_cover_box(
+            &mut mesh,
+            rect,
+            corner_r,
+            cel_x - cel_s * 0.5 - glow_pad,
+            cel_x + cel_s * 0.5 + glow_pad,
+            cel_y - cel_s * 0.5 - glow_pad,
+            cel_y + cel_s * 0.5 + glow_pad,
+            premul_scale(look.celestial_glow, 0.28),
+        );
+        push_cover_box(
+            &mut mesh,
+            rect,
+            corner_r,
+            cel_x - cel_s * 0.5,
+            cel_x + cel_s * 0.5,
+            cel_y - cel_s * 0.5,
+            cel_y + cel_s * 0.5,
+            look.celestial,
+        );
+        // Two crisp 2-tier voxel clouds
+        box_uv(&mut mesh, 0.44, 0.66, 0.17, 0.23, look.cloud_hi);
+        box_uv(&mut mesh, 0.48, 0.62, 0.13, 0.18, look.cloud_hi);
+        box_uv(&mut mesh, 0.44, 0.66, 0.22, 0.25, look.cloud_lo);
+
+        box_uv(&mut mesh, 0.74, 0.91, 0.29, 0.34, look.cloud_hi);
+        box_uv(&mut mesh, 0.74, 0.91, 0.33, 0.36, look.cloud_lo);
+    }
+
+    // 3) Far stepped voxel mountain silhouette (smooth harmonic peaks quantized cleanly)
+    let cols = if w >= 64.0 { 18usize } else { 14usize };
+    let v_steps = if h >= 48.0 { 18.0_f32 } else { 14.0_f32 };
+    let q_v = |v: f32| -> f32 { (v * v_steps).round() / v_steps };
+    let far_base_y = uy(0.73);
+
+    for c in 0..cols {
+        let u0 = c as f32 / cols as f32;
+        let u1 = (c + 1) as f32 / cols as f32;
+        let t = (u0 + u1) * 0.5;
+        let p1 = (-((t - (0.28 + shift * 0.6)) / 0.20).powi(2)).exp();
+        let p2 = (-((t - (0.76 - shift * 0.5)) / 0.25).powi(2)).exp();
+        let ridge = (0.31 * p1 + 0.22 * p2).clamp(0.04, 0.35);
+        let top_v = q_v(0.71 - ridge);
+        let x0 = ux(u0);
+        let x1 = ux(u1);
+        let y_top = uy(top_v);
+        push_cover_vgrad_box(&mut mesh, rect, corner_r, x0.min(x1), x0.max(x1), y_top, far_base_y, look.far_top, look.far_mist);
+        if let Some(cap_col) = look.far_cap {
+            if top_v <= 0.49 {
+                let cap_bot = uy((top_v + 1.0 / v_steps).min(0.72));
+                push_cover_box(&mut mesh, rect, corner_r, x0.min(x1), x0.max(x1), y_top, cap_bot, cap_col);
+            }
+        }
+    }
+
+    // 4) Calm reflective valley water basin with subtle celestial shimmer
+    let water_top_y = uy(0.71);
+    let water_bot_y = uy(0.87);
+    push_cover_vgrad_box(&mut mesh, rect, corner_r, rect.left(), rect.right(), water_top_y, water_bot_y, look.water_top, look.water_bot);
+    for &(du, dv, span, alpha) in &[
+        (-0.07, 0.745, 0.14, 0.58_f32),
+        (-0.04, 0.785, 0.10, 0.42),
+        (-0.02, 0.822, 0.06, 0.30),
+    ] {
+        let s0 = (cel_u + du).clamp(0.05, 0.90);
+        let s1 = (s0 + span).clamp(0.08, 0.95);
+        box_uv(&mut mesh, s0, s1, dv, dv + 0.022, premul_scale(look.shimmer, alpha));
+    }
+
+    // 5) Mid-ground asymmetric voxel slope descending toward the water
+    for c in 0..cols {
+        let u0 = c as f32 / cols as f32;
+        let u1 = (c + 1) as f32 / cols as f32;
+        let t = (u0 + u1) * 0.5;
+        if t > 0.58 {
+            continue;
+        }
+        let slope = ((0.58 - t) / 0.58).powf(1.25);
+        let top_v = q_v(0.74 - 0.19 * slope);
+        let x0 = ux(u0);
+        let x1 = ux(u1);
+        let y_top = uy(top_v);
+        let y_bot = uy(0.84);
+        push_cover_vgrad_box(&mut mesh, rect, corner_r, x0.min(x1), x0.max(x1), y_top, y_bot, look.mid_top, look.mid_bot);
+        let rim_bot = uy((top_v + 0.75 / v_steps).min(0.84));
+        push_cover_box(&mut mesh, rect, corner_r, x0.min(x1), x0.max(x1), y_top, rim_bot, look.mid_rim);
+    }
+
+    // 6) Foreground terraced voxel headland with lit grass/snow/basalt bevel
+    let step_h = 1.0 / v_steps;
+    for c in 0..cols {
+        let u0 = c as f32 / cols as f32;
+        let u1 = (c + 1) as f32 / cols as f32;
+        let t = (u0 + u1) * 0.5;
+        let bluff = if t >= 0.48 {
+            let k = ((t - 0.48) / 0.52).clamp(0.0, 1.0);
+            0.86 - 0.16 * (k.powf(0.75))
+        } else {
+            0.88 - 0.05 * ((0.48 - t) / 0.48).powi(2)
+        };
+        let top_v = q_v(bluff);
+        let x0 = ux(u0);
+        let x1 = ux(u1);
+        let xa = x0.min(x1);
+        let xb = x0.max(x1);
+        let y_top = uy(top_v);
+        let y_cap = uy((top_v + step_h * 1.15).min(1.0));
+        push_cover_vgrad_box(&mut mesh, rect, corner_r, xa, xb, y_cap, rect.bottom(), look.fg_body, look.fg_deep);
+        let cap_col = if t >= 0.62 && c % 2 == 0 { look.fg_cap_hi } else { look.fg_cap };
+        push_cover_box(&mut mesh, rect, corner_r, xa, xb, y_top, y_cap, cap_col);
+        // Subtle deterministic cliff block facet
+        if (c * 5 + (hash as usize % 7)) % 4 == 0 && top_v + step_h * 2.5 < 0.98 {
+            let sy0 = uy(top_v + step_h * 1.7);
+            let sy1 = uy((top_v + step_h * 2.6).min(0.99));
+            push_cover_box(&mut mesh, rect, corner_r, xa, xb, sy0, sy1, look.fg_speck);
+        }
+    }
+
+    // 7) Iconic crisp foreground voxel silhouette anchored on the headland
+    let anchor_base = q_v(0.73);
+    match biome {
+        NewsBiome::AlpineMeadow => {
+            // Tall sunlit voxel spruce + companion sapling
+            box_uv(&mut mesh, 0.72, 0.76, anchor_base - 0.11, anchor_base + 0.02, theme::rgb(0x4b, 0x35, 0x24));
+            box_uv(&mut mesh, 0.65, 0.83, anchor_base - 0.18, anchor_base - 0.09, theme::rgb(0x27, 0x59, 0x3d));
+            box_uv(&mut mesh, 0.65, 0.75, anchor_base - 0.18, anchor_base - 0.10, theme::rgb(0x3f, 0x82, 0x50));
+            box_uv(&mut mesh, 0.68, 0.80, anchor_base - 0.27, anchor_base - 0.17, theme::rgb(0x2d, 0x67, 0x44));
+            box_uv(&mut mesh, 0.68, 0.74, anchor_base - 0.27, anchor_base - 0.18, theme::rgb(0x5f, 0xa8, 0x5e));
+            box_uv(&mut mesh, 0.71, 0.77, anchor_base - 0.34, anchor_base - 0.26, theme::rgb(0x6d, 0xb8, 0x67));
+
+            // Smaller pine on the inner ridge
+            box_uv(&mut mesh, 0.56, 0.59, anchor_base - 0.02, anchor_base + 0.06, theme::rgb(0x4a, 0x35, 0x25));
+            box_uv(&mut mesh, 0.52, 0.63, anchor_base - 0.11, anchor_base - 0.01, theme::rgb(0x2e, 0x68, 0x46));
+            box_uv(&mut mesh, 0.54, 0.61, anchor_base - 0.18, anchor_base - 0.10, theme::rgb(0x52, 0x99, 0x58));
+        }
+        NewsBiome::HighlandDawn => {
+            // Stepped stone beacon lookout with warm glowing window + highland oak
+            box_uv(&mut mesh, 0.72, 0.83, anchor_base - 0.27, anchor_base + 0.02, theme::rgb(0x58, 0x61, 0x73));
+            box_uv(&mut mesh, 0.72, 0.77, anchor_base - 0.27, anchor_base + 0.02, theme::rgb(0x88, 0x93, 0xa6));
+            box_uv(&mut mesh, 0.70, 0.85, anchor_base - 0.32, anchor_base - 0.26, theme::rgb(0x6c, 0x76, 0x8a));
+            box_uv(&mut mesh, 0.70, 0.75, anchor_base - 0.36, anchor_base - 0.31, theme::rgb(0x9a, 0xa5, 0xb8));
+            box_uv(&mut mesh, 0.80, 0.85, anchor_base - 0.36, anchor_base - 0.31, theme::rgb(0x63, 0x6c, 0x80));
+            box_uv(&mut mesh, 0.76, 0.80, anchor_base - 0.21, anchor_base - 0.15, theme::rgb(0xff, 0xdf, 0x86));
+
+            box_uv(&mut mesh, 0.59, 0.62, anchor_base - 0.07, anchor_base + 0.05, theme::rgb(0x59, 0x3e, 0x29));
+            box_uv(&mut mesh, 0.53, 0.67, anchor_base - 0.16, anchor_base - 0.06, theme::rgb(0x46, 0x7d, 0x47));
+            box_uv(&mut mesh, 0.55, 0.65, anchor_base - 0.21, anchor_base - 0.14, theme::rgb(0x73, 0xab, 0x5b));
+        }
+        NewsBiome::TwilightSpire => {
+            // Luminous twin amethyst-prismarine crystal spires
+            box_uv(&mut mesh, 0.71, 0.81, anchor_base - 0.30, anchor_base + 0.02, theme::rgb(0x66, 0x55, 0xa3));
+            box_uv(&mut mesh, 0.71, 0.76, anchor_base - 0.30, anchor_base + 0.02, theme::rgb(0x9f, 0x8c, 0xdc));
+            box_uv(&mut mesh, 0.73, 0.78, anchor_base - 0.38, anchor_base - 0.29, theme::rgb(0xc8, 0xe9, 0xff));
+            box_uv(&mut mesh, 0.71, 0.735, anchor_base - 0.28, anchor_base - 0.08, theme::rgb(0xd4, 0xf0, 0xff));
+
+            box_uv(&mut mesh, 0.61, 0.68, anchor_base - 0.14, anchor_base + 0.05, theme::rgb(0x55, 0x4b, 0x8f));
+            box_uv(&mut mesh, 0.61, 0.645, anchor_base - 0.19, anchor_base - 0.03, theme::rgb(0x9a, 0xc7, 0xeb));
+            box_uv(&mut mesh, 0.84, 0.88, anchor_base - 0.20, anchor_base - 0.14, theme::rgb(0xe3, 0xf4, 0xff));
+        }
+        NewsBiome::AuroraFrost => {
+            // Snow-laden frost spruce + cozy warm-lit cabin silhouette
+            box_uv(&mut mesh, 0.60, 0.64, anchor_base - 0.04, anchor_base + 0.05, theme::rgb(0x3a, 0x2f, 0x2b));
+            box_uv(&mut mesh, 0.54, 0.70, anchor_base - 0.14, anchor_base - 0.03, theme::rgb(0x21, 0x4d, 0x4c));
+            box_uv(&mut mesh, 0.56, 0.68, anchor_base - 0.23, anchor_base - 0.13, theme::rgb(0x34, 0x6f, 0x67));
+            box_uv(&mut mesh, 0.59, 0.65, anchor_base - 0.30, anchor_base - 0.22, theme::rgb(0xd9, 0xf2, 0xfa));
+            box_uv(&mut mesh, 0.56, 0.61, anchor_base - 0.22, anchor_base - 0.19, theme::rgb(0xc8, 0xe8, 0xf5));
+
+            box_uv(&mut mesh, 0.74, 0.89, anchor_base - 0.14, anchor_base + 0.01, theme::rgb(0x2c, 0x26, 0x2b));
+            box_uv(&mut mesh, 0.72, 0.91, anchor_base - 0.20, anchor_base - 0.13, theme::rgb(0x49, 0x5d, 0x70));
+            box_uv(&mut mesh, 0.75, 0.88, anchor_base - 0.23, anchor_base - 0.19, theme::rgb(0xd9, 0xf0, 0xf8));
+            box_uv(&mut mesh, 0.79, 0.84, anchor_base - 0.09, anchor_base - 0.03, theme::rgb(0xff, 0xd4, 0x78));
+        }
+        NewsBiome::ClassicHorizon => {
+            // Classic blocky Minecraft oak tree silhouette
+            box_uv(&mut mesh, 0.72, 0.77, anchor_base - 0.13, anchor_base + 0.02, theme::rgb(0x66, 0x47, 0x2c));
+            box_uv(&mut mesh, 0.63, 0.86, anchor_base - 0.26, anchor_base - 0.12, theme::rgb(0x37, 0x7e, 0x3b));
+            box_uv(&mut mesh, 0.63, 0.77, anchor_base - 0.26, anchor_base - 0.14, theme::rgb(0x57, 0xa9, 0x4c));
+            box_uv(&mut mesh, 0.67, 0.82, anchor_base - 0.34, anchor_base - 0.24, theme::rgb(0x7c, 0xc9, 0x62));
+        }
+    }
+
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    }
+    let frame_col = if p.is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    } else {
+        Color32::from_rgba_unmultiplied(18, 36, 68, 22)
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(corner_r.round() as u8),
+        Stroke::new(1.0, frame_col),
+        StrokeKind::Inside,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3871,92 +4484,86 @@ fn draw_manifest_spotlight_tile(
     width: f32,
     reduced_motion: bool,
 ) -> bool {
-    let height = 62.0_f32;
+    let height = 78.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
-    let press_t = home_anim(ctx, anim_id.with("press"), pressed, reduced_motion, ANIM_PRESS_S);
+    let hover = home_anim(ctx, anim_id.with("hover"), resp.hovered(), reduced_motion, ANIM_HOVER_S);
+    let press = home_anim(ctx, anim_id.with("press"), resp.is_pointer_button_down_on(), reduced_motion, ANIM_PRESS_S);
 
-    let rest_fill = theme::blend(p.surface, tone, if p.is_dark { 0.11 } else { 0.055 });
-    let hover_fill = theme::blend(p.surface, tone, if p.is_dark { 0.18 } else { 0.10 });
-    let press_fill = theme::blend(p.surface, tone, if p.is_dark { 0.24 } else { 0.14 });
-    let fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), press_fill, press_t);
-    let tone_fg = theme::readable_on(fill, tone);
+    let rest_fill = theme::blend(p.surface, p.surface_alt, if p.is_dark { 0.40 } else { 0.44 });
+    let hover_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.11 } else { 0.055 });
+    let press_fill = theme::blend(rest_fill, p.accent, if p.is_dark { 0.18 } else { 0.095 });
+    let fill = theme::blend(theme::blend(rest_fill, hover_fill, hover), press_fill, press);
+
+    let rest_border = theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.65 } else { 0.56 });
+    let hover_border = theme::blend(rest_border, tone, if p.is_dark { 0.42 } else { 0.30 });
+    let border = theme::blend(rest_border, hover_border, hover.max(press));
     let radius = p.control_radius();
     let ppp = ctx.pixels_per_point();
 
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, radius, fill);
-    if hover_t > 0.05 {
-        let stroke_col = theme::blend(fill, tone, 0.42 * hover_t);
-        painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
-    }
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect.expand(1.2),
-            radius,
-            widgets::focus_stroke(p, &resp),
-            StrokeKind::Outside,
+    let clip = ui.clip_rect().intersect(rect);
+    if clip.is_positive() {
+        let cover_w = if rect.width() >= 224.0 {
+            84.0
+        } else if rect.width() >= 170.0 {
+            62.0
+        } else {
+            46.0
+        };
+        let cover = Rect::from_min_size(
+            pos2(
+                theme::snap_to_pixel(rect.left() + 8.0, ppp),
+                theme::snap_to_pixel(rect.top() + 8.0, ppp),
+            ),
+            vec2(cover_w, 62.0),
         );
-    }
+        let x = cover.right() + 10.0;
+        let budget = (rect.right() - x - 8.0).max(16.0);
+        let label_font = TextToken::Caption.font_id(ctx);
+        let title_font = TextToken::CardTitle.font_id(ctx);
+        let label = widgets::elide_string(ui, eyebrow, label_font.clone(), (budget - 10.0).max(12.0));
+        let name = widgets::elide_string(ui, &item.id, title_font.clone(), budget);
+        let meta = if installed {
+            "已安装"
+        } else {
+            item.release_date.as_deref().unwrap_or("官方版本")
+        };
+        let date = widgets::elide_string(ui, meta, label_font.clone(), budget);
+        let tone_fg = theme::readable_on(fill, tone);
+        let meta_fg = if installed {
+            theme::readable_on(fill, p.ok)
+        } else {
+            p.muted
+        };
 
-    // 左侧轻盈色条，取代厚重整圈边框
-    let bar = Rect::from_min_max(
-        pos2(rect.left() + 4.0, rect.top() + 10.0),
-        pos2(rect.left() + 7.0, rect.bottom() - 10.0),
-    );
-    painter.rect_filled(bar, CornerRadius::same(2), tone);
-
-    let left_x = rect.left() + 14.0;
-    let right_x = rect.right() - 12.0;
-    let budget = (right_x - left_x).max(40.0);
-
-    let eye_font = TextToken::Caption.font_id(ctx);
-    let ver_font = TextToken::CardTitle.font_id(ctx);
-    let top_y = theme::snap_to_pixel(rect.top() + 19.0, ppp);
-    let bot_y = theme::snap_to_pixel(rect.bottom() - 19.0, ppp);
-
-    painter.text(pos2(left_x, top_y), Align2::LEFT_CENTER, eyebrow, eye_font.clone(), tone_fg);
-    if installed {
-        painter.text(
-            pos2(right_x, top_y),
-            Align2::RIGHT_CENTER,
-            "已安装",
-            eye_font.clone(),
-            theme::readable_on(fill, p.ok),
-        );
-    } else if let Some(date) = item.release_date.as_deref() {
-        painter.text(
-            pos2(right_x, top_y),
-            Align2::RIGHT_CENTER,
-            date,
-            eye_font.clone(),
-            p.faint,
-        );
-    }
-
-    let date_reserve = if installed && item.release_date.is_some() { 76.0 } else { 0.0 };
-    let shown_id = widgets::elide_string(
-        ui,
-        &item.id,
-        ver_font.clone(),
-        (budget - date_reserve).max(44.0),
-    );
-    painter.text(pos2(left_x, bot_y), Align2::LEFT_CENTER, &shown_id, ver_font, p.text);
-    if installed {
-        if let Some(date) = item.release_date.as_deref() {
-            painter.text(pos2(right_x, bot_y), Align2::RIGHT_CENTER, date, eye_font, p.faint);
+        let painter = ui.painter().with_clip_rect(clip);
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+        if resp.has_focus() {
+            painter.rect_stroke(rect, radius, widgets::focus_stroke(p, &resp), StrokeKind::Inside);
         }
+        paint_news_cover(&painter, cover, &item.release_type, &item.id, p, ppp);
+
+        let y1 = theme::snap_to_pixel(rect.top() + 20.0, ppp);
+        let y2 = theme::snap_to_pixel(rect.top() + 39.0, ppp);
+        let y3 = theme::snap_to_pixel(rect.top() + 58.0, ppp);
+        painter.circle_filled(pos2(theme::snap_to_pixel(x + 2.5, ppp), y1), 2.4, tone_fg);
+        painter.text(pos2(x + 9.0, y1), Align2::LEFT_CENTER, label, label_font.clone(), tone_fg);
+        painter.text(pos2(x, y2), Align2::LEFT_CENTER, name, title_font, p.text);
+        painter.text(pos2(x, y3), Align2::LEFT_CENTER, date, label_font, meta_fg);
     }
 
-    let tip = match item.release_date.as_deref() {
-        Some(d) => format!("{eyebrow}：Minecraft {}（发布于 {d}）\n点击前往版本管理", item.id),
-        None => format!("{eyebrow}：Minecraft {}\n点击前往版本管理", item.id),
-    };
+    let tip = format!(
+        "Mojang 官方版本清单 · {eyebrow}：Minecraft {}{}",
+        item.id,
+        item.release_date
+            .as_deref()
+            .map(|d| format!("（{d}）"))
+            .unwrap_or_default()
+    );
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{eyebrow} {}", item.id)));
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
-    resp.clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3970,102 +4577,85 @@ fn draw_manifest_version_row(
     width: f32,
     reduced_motion: bool,
 ) -> bool {
-    let row_h = 32.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    let hover_t = home_anim(ctx, anim_id.with("hover"), hovered, reduced_motion, ANIM_HOVER_S);
-
-    let fill = if pressed {
-        p.control_pressed()
-    } else if hover_t > 0.01 {
-        lerp_color(Color32::TRANSPARENT, p.control_hover(), hover_t)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let radius = p.compact_radius();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
+    let hover = home_anim(ctx, anim_id.with("hover"), resp.hovered(), reduced_motion, ANIM_HOVER_S);
+    let press = home_anim(ctx, anim_id.with("press"), resp.is_pointer_button_down_on(), reduced_motion, ANIM_PRESS_S);
+    let hover_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.10 } else { 0.05 });
+    let press_bg = theme::blend(p.surface, p.accent, if p.is_dark { 0.16 } else { 0.09 });
+    let fill = theme::blend(theme::blend(p.surface, hover_bg, hover), press_bg, press);
     let ppp = ctx.pixels_per_point();
-    let cy = theme::snap_to_pixel(rect.center().y, ppp);
+    let kind = release_type_label(&item.release_type);
 
-    let painter = ui.painter().clone();
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect, radius, fill);
-    }
-    if resp.has_focus() {
-        painter.rect_stroke(
-            rect,
-            radius,
-            widgets::focus_stroke(p, &resp),
-            StrokeKind::Inside,
+    let clip = ui.clip_rect().intersect(rect);
+    if clip.is_positive() {
+        let cover = Rect::from_min_size(
+            pos2(
+                theme::snap_to_pixel(rect.left() + 6.0, ppp),
+                theme::snap_to_pixel(rect.top() + 6.0, ppp),
+            ),
+            vec2(50.0, 36.0),
         );
-    }
+        let x = cover.right() + 10.0;
+        let budget = (rect.right() - x - 20.0).max(20.0);
+        let font = TextToken::BodyStrong.font_id(ctx);
+        let shown = widgets::elide_string(ui, &format!("Minecraft {}", item.id), font.clone(), budget);
+        let meta = if installed {
+            format!("{kind} · 已安装")
+        } else if let Some(date) = item.release_date.as_deref() {
+            format!("{kind} · {date}")
+        } else {
+            kind.to_owned()
+        };
+        let meta_font = TextToken::Caption.font_id(ctx);
+        let meta = widgets::elide_string(ui, &meta, meta_font.clone(), budget);
+        let meta_col = if installed {
+            theme::readable_on(fill, p.ok)
+        } else {
+            p.muted
+        };
+        let chev_col = theme::blend(p.faint, p.muted, hover);
 
-    let is_release = item.release_type == "release";
-    let dot_col = if is_release { p.accent } else { p.muted };
-    let left_x = rect.left() + 6.0;
-    painter.circle_filled(pos2(left_x + 3.0, cy), 2.5, dot_col);
-
-    let right_x = rect.right() - 6.0;
-    let cap_font = TextToken::Caption.font_id(ctx);
-    let date_text = item.release_date.as_deref().unwrap_or("—");
-    let date_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(date_text.to_owned(), cap_font.clone(), p.faint)
-            .size()
-            .x
-    });
-    let type_lbl = release_type_label(&item.release_type);
-    let type_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(type_lbl.to_owned(), cap_font.clone(), p.muted)
-            .size()
-            .x
-    });
-    let inst_w = if installed { 42.0 } else { 0.0 };
-
-    let id_left = left_x + 12.0;
-    let id_budget = (right_x - date_w - type_w - inst_w - 24.0 - id_left).max(40.0);
-    let id_font = TextToken::Numeric.font_id(ctx);
-    let shown_id = widgets::elide_string(ui, &item.id, id_font.clone(), id_budget);
-    painter.text(pos2(id_left, cy), Align2::LEFT_CENTER, &shown_id, id_font, p.text);
-
-    painter.text(pos2(right_x, cy), Align2::RIGHT_CENTER, date_text, cap_font.clone(), p.faint);
-    let type_right = right_x - date_w - 10.0;
-    if type_right > id_left + 44.0 {
-        painter.text(
-            pos2(type_right, cy),
-            Align2::RIGHT_CENTER,
-            type_lbl,
-            cap_font.clone(),
-            if is_release {
-                theme::readable_on(p.surface, p.accent)
-            } else {
-                p.muted
-            },
-        );
-    }
-    if installed {
-        let inst_right = type_right - type_w - 8.0;
-        if inst_right > id_left + 44.0 {
-            painter.text(
-                pos2(inst_right, cy),
-                Align2::RIGHT_CENTER,
-                "已装",
-                cap_font,
-                theme::readable_on(p.surface, p.ok),
+        let painter = ui.painter().with_clip_rect(clip);
+        if hover > 0.01 || press > 0.01 {
+            painter.rect_filled(rect, p.compact_radius(), fill);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                p.compact_radius(),
+                widgets::focus_stroke(p, &resp),
+                StrokeKind::Inside,
             );
         }
+        paint_news_cover(&painter, cover, &item.release_type, &item.id, p, ppp);
+        painter.text(
+            pos2(x, theme::snap_to_pixel(rect.top() + 16.0, ppp)),
+            Align2::LEFT_CENTER,
+            shown,
+            font,
+            p.text,
+        );
+        painter.text(
+            pos2(x, theme::snap_to_pixel(rect.top() + 33.0, ppp)),
+            Align2::LEFT_CENTER,
+            meta,
+            meta_font,
+            meta_col,
+        );
+        icons::paint(
+            &painter,
+            Rect::from_center_size(pos2(rect.right() - 9.0, rect.center().y), vec2(12.0, 12.0)),
+            Icon::ChevronRight,
+            chev_col,
+        );
     }
 
     resp.widget_info(|| {
-        WidgetInfo::labeled(
-            Role::Button,
-            true,
-            format!("查看版本 {}（{type_lbl}）", item.id),
-        )
+        WidgetInfo::labeled(Role::Button, true, format!("查看版本 {}（{kind}）", item.id))
     });
-    let resp = resp
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("前往版本管理查看 {}", item.id));
-    resp.clicked()
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Mojang 官方版本清单 · {}", item.id))
+        .clicked()
 }
 
 /// 左侧启动面板无框轻量化次级按钮（静息极轻柔、悬停显露主题微tint，告别灰色矩形感）。
@@ -4308,7 +4898,7 @@ fn draw_customize_trigger_btn(
         p.control_border_selected()
     } else {
         lerp_color(
-            theme::blend(p.bg, p.border_subtle, 0.72),
+            theme::blend(p.bg, p.border_subtle, 0.56),
             p.border,
             hover_t.max(press_t),
         )
@@ -4500,17 +5090,16 @@ fn draw_recent_instance_row(
     p: &Palette,
     inst: &Instance,
     is_selected: bool,
-    is_first: bool,
-    is_last: bool,
     running: bool,
+    exit_error: Option<i32>,
     installed: bool,
     unplayed_selected_hint: bool,
     width: f32,
     reduced_motion: bool,
 ) -> Option<RecentInstanceAction> {
-    let row_h = 54.0_f32;
+    let row_h = 52.0_f32;
     let action_btn_w = 28.0_f32;
-    let action_right_pad = if unplayed_selected_hint { 2.0 } else { 12.0 };
+    let action_right_pad = 8.0_f32;
     let main_w = (width - action_btn_w - action_right_pad - 6.0).max(120.0);
     let ppp = ctx.pixels_per_point();
 
@@ -4535,16 +5124,31 @@ fn draw_recent_instance_row(
     let hover_t = home_anim(ctx, row_id.with("hover"), row_hovered, reduced_motion, ANIM_HOVER_S);
     let press_t = home_anim(ctx, row_id.with("press"), row_pressed, reduced_motion, ANIM_PRESS_S);
 
-    let rest_fill = if is_selected && !unplayed_selected_hint {
-        theme::blend(p.surface, p.accent, if p.is_dark { 0.08 } else { 0.04 })
+    let active_tint = is_selected && !unplayed_selected_hint;
+    let rest_opaque = if active_tint {
+        theme::blend(p.surface, p.accent, if p.is_dark { 0.13 } else { 0.065 })
+    } else if unplayed_selected_hint {
+        theme::blend(p.surface, p.surface_alt, if p.is_dark { 0.45 } else { 0.52 })
     } else {
-        Color32::TRANSPARENT
+        p.surface
     };
-    let hover_fill = theme::blend(p.surface, p.accent, if p.is_dark { 0.11 } else { 0.055 });
-    let row_fill = lerp_color(lerp_color(rest_fill, hover_fill, hover_t), p.control_pressed(), press_t);
+    let hover_opaque = theme::blend(rest_opaque, p.accent, if p.is_dark { 0.10 } else { 0.05 });
+    let press_opaque = theme::blend(rest_opaque, p.accent, if p.is_dark { 0.17 } else { 0.095 });
+    let row_opaque = theme::blend(theme::blend(rest_opaque, hover_opaque, hover_t), press_opaque, press_t);
+    let draw_fill = active_tint || unplayed_selected_hint || hover_t > 0.01 || press_t > 0.01;
+    let border_col = if active_tint {
+        let rest_b = theme::blend(p.surface, p.accent, if p.is_dark { 0.34 } else { 0.24 });
+        let hov_b = theme::blend(p.surface, p.accent, if p.is_dark { 0.52 } else { 0.40 });
+        Some(theme::blend(rest_b, hov_b, hover_t))
+    } else if hover_t > 0.02 || press_t > 0.02 {
+        let b = theme::blend(p.surface, p.border_subtle, if p.is_dark { 0.80 } else { 0.68 });
+        Some(theme::blend(row_opaque, b, hover_t.max(press_t)))
+    } else {
+        None
+    };
 
-    let emb_side = 26.0_f32;
-    let left_pad = if unplayed_selected_hint { 4.0 } else { 14.0 };
+    let emb_side = 28.0_f32;
+    let left_pad = 10.0_f32;
     let emb_rect = Rect::from_min_size(
         pos2(
             theme::snap_to_pixel(row_rect.left() + left_pad, ppp),
@@ -4554,19 +5158,25 @@ fn draw_recent_instance_row(
     );
 
     let (status_word, status_dot, status_fg) = if running {
-        ("运行中", p.ok, theme::readable_on(p.surface, p.ok))
+        ("运行中", p.ok, theme::readable_on(row_opaque, p.ok))
+    } else if exit_error.is_some() {
+        ("异常退出", p.danger, theme::readable_on(row_opaque, p.danger))
     } else if !installed {
-        ("未安装", p.warn, p.muted)
+        ("未安装", p.warn, theme::readable_on(row_opaque, p.warn))
     } else {
-        ("已就绪", theme::blend(p.faint, p.ok, 0.65), p.muted)
+        ("", Color32::TRANSPARENT, p.muted)
     };
     let status_font = TextToken::Caption.font_id(ctx);
-    let status_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(status_word.to_owned(), status_font.clone(), status_fg)
-            .size()
-            .x
-    });
-    let status_block_w = status_w + 14.0;
+    let status_w = if status_word.is_empty() {
+        0.0
+    } else {
+        ui.fonts_mut(|f| {
+            f.layout_no_wrap(status_word.to_owned(), status_font.clone(), status_fg)
+                .size()
+                .x
+        })
+    };
+    let status_block_w = if status_word.is_empty() { 0.0 } else { status_w + 14.0 };
     let status_right = edit_rect.left() - 10.0;
 
     let text_left = emb_rect.right() + 12.0;
@@ -4574,83 +5184,26 @@ fn draw_recent_instance_row(
 
     let name_font = TextToken::BodyStrong.font_id(ctx);
     let sub_font = TextToken::Caption.font_id(ctx);
-    let tag_text = if unplayed_selected_hint {
-        Some("当前已选 · 尚未游玩")
-    } else if is_selected {
-        Some("当前")
-    } else {
-        None
-    };
-    let tag_w = tag_text.map_or(0.0, |t| {
-        let tw = ui.fonts_mut(|f| {
-            f.layout_no_wrap(t.to_owned(), sub_font.clone(), p.accent_soft_text)
-                .size()
-                .x
-        });
-        (tw + 12.0).ceil()
-    });
-    let badge_reserve = if tag_w > 0.0 { tag_w + 6.0 } else { 0.0 };
-    let shown_name = widgets::elide_string(
-        ui,
-        &inst.name,
-        name_font.clone(),
-        (text_budget - badge_reserve).max(36.0),
-    );
-    let shown_name_w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(shown_name.clone(), name_font.clone(), p.text)
-            .size()
-            .x
-    });
-
+    let shown_name = widgets::elide_string(ui, &inst.name, name_font.clone(), text_budget);
     let meta = if let Some(date) = inst.last_played.and_then(short_date_ms) {
-        format!(
-            "MC {} · {} · 最近游玩 {date}",
-            inst.version_id,
-            loader_label(inst.loader),
-        )
+        format!("MC {} · {} · {date}", inst.version_id, loader_label(inst.loader))
     } else {
         format!("MC {} · {}", inst.version_id, loader_label(inst.loader))
     };
     let shown_meta = widgets::elide_string(ui, &meta, sub_font.clone(), text_budget);
 
+    let row_r = p.control_radius();
     let painter = ui.painter();
-    if row_fill != Color32::TRANSPARENT {
-        let cr = if unplayed_selected_hint {
-            p.compact_radius().nw
-        } else {
-            p.card_radius().nw.saturating_sub(1)
-        };
-        let row_r = if unplayed_selected_hint {
-            CornerRadius::same(cr)
-        } else {
-            CornerRadius {
-                nw: if is_first { cr } else { 0 },
-                ne: if is_first { cr } else { 0 },
-                sw: if is_last { cr } else { 0 },
-                se: if is_last { cr } else { 0 },
-            }
-        };
-        let fill_rect = if unplayed_selected_hint {
-            row_rect
-        } else {
-            Rect::from_min_max(
-                pos2(row_rect.left() + 1.0, row_rect.top() + if is_first { 1.0 } else { 0.0 }),
-                pos2(row_rect.right() - 1.0, row_rect.bottom() - if is_last { 1.0 } else { 0.0 }),
-            )
-        };
-        painter.rect_filled(fill_rect, row_r, row_fill);
+    if draw_fill {
+        painter.rect_filled(row_rect, row_r, row_opaque);
     }
-    if is_selected && !unplayed_selected_hint {
-        let bar = Rect::from_min_max(
-            pos2(row_rect.left() + 2.0, row_rect.top() + 11.0),
-            pos2(row_rect.left() + 5.0, row_rect.bottom() - 11.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    if let Some(bc) = border_col {
+        painter.rect_stroke(row_rect, row_r, Stroke::new(1.0, bc), StrokeKind::Inside);
     }
     if main_resp.has_focus() {
         painter.rect_stroke(
             main_rect.shrink(1.0),
-            p.compact_radius(),
+            row_r,
             widgets::focus_stroke(p, &main_resp),
             StrokeKind::Inside,
         );
@@ -4661,47 +5214,29 @@ fn draw_recent_instance_row(
 
     let name_y = theme::snap_to_pixel(row_rect.center().y - 8.5, ppp);
     let meta_y = theme::snap_to_pixel(row_rect.center().y + 8.5, ppp);
-    painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, p.text);
-
-    if let Some(tag) = tag_text {
-        let tag_x = text_left + shown_name_w + 6.0;
-        let tag_r = Rect::from_min_size(
-            pos2(tag_x, theme::snap_to_pixel(name_y - 8.5, ppp)),
-            vec2(tag_w, 17.0),
-        );
-        if tag_r.right() <= status_right - status_block_w {
-            let (tag_bg, tag_fg) = if unplayed_selected_hint {
-                (p.surface_alt, p.muted)
-            } else {
-                (p.accent_soft, p.accent_soft_text)
-            };
-            painter.rect_filled(tag_r, p.compact_radius(), tag_bg);
-            painter.text(
-                tag_r.center(),
-                Align2::CENTER_CENTER,
-                tag,
-                TextToken::Caption.font_id(ctx),
-                tag_fg,
-            );
-        }
-    }
-
+    let name_col = theme::readable_on(row_opaque, p.text);
+    painter.text(pos2(text_left, name_y), Align2::LEFT_CENTER, &shown_name, name_font, name_col);
     painter.text(pos2(text_left, meta_y), Align2::LEFT_CENTER, &shown_meta, sub_font, p.muted);
 
-    // 右侧状态点 + 文字
+    // 仅在运行中 / 异常退出 / 未安装时呈现克制状态点与文案，零冗余徽章
     let cy = theme::snap_to_pixel(row_rect.center().y, ppp);
-    painter.text(
-        pos2(status_right, cy),
-        Align2::RIGHT_CENTER,
-        status_word,
-        status_font,
-        status_fg,
-    );
-    painter.circle_filled(pos2(status_right - status_w - 6.0, cy), 2.6, status_dot);
+    if !status_word.is_empty() {
+        painter.text(pos2(status_right, cy), Align2::RIGHT_CENTER, status_word, status_font, status_fg);
+        painter.circle_filled(
+            pos2(theme::snap_to_pixel(status_right - status_w - 6.0, ppp), cy),
+            2.6,
+            status_dot,
+        );
+    }
 
-    // 右侧编辑快捷图标按钮
+    // 右侧实例设置快捷图标：静息柔和低存在感，悬停/聚焦平滑显露，始终键盘可达
     let edit_hov = edit_resp.hovered();
     let edit_prs = edit_resp.is_pointer_button_down_on();
+    let edit_reveal = if edit_hov || edit_prs || edit_resp.has_focus() {
+        1.0
+    } else {
+        0.48 + 0.52 * hover_t
+    };
     let edit_fill = if edit_prs {
         p.control_pressed()
     } else if edit_hov {
@@ -4709,7 +5244,8 @@ fn draw_recent_instance_row(
     } else {
         Color32::TRANSPARENT
     };
-    let edit_fg = if edit_hov || edit_prs { p.text } else { p.faint };
+    let edit_base_fg = if edit_hov || edit_prs { p.text } else { p.muted };
+    let edit_fg = theme::blend(row_opaque, edit_base_fg, edit_reveal);
     let btn_r = p.compact_radius();
     if edit_fill != Color32::TRANSPARENT {
         painter.rect_filled(edit_rect, btn_r, edit_fill);
@@ -4724,11 +5260,21 @@ fn draw_recent_instance_row(
     }
     icons::paint(painter, edit_rect.shrink(7.0), Icon::Edit, edit_fg);
 
-    main_resp.widget_info(|| {
-        WidgetInfo::labeled(Role::Button, true, format!("选择实例 {}", inst.name))
-    });
+    let main_accessible = if let Some(code) = exit_error {
+        format!("选择实例 {}（异常退出，退出码 {code}）", inst.name)
+    } else if !status_word.is_empty() {
+        format!("选择实例 {}（{status_word}）", inst.name)
+    } else {
+        format!("选择实例 {}", inst.name)
+    };
+    main_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, main_accessible.clone()));
     let main_resp = main_resp.on_hover_cursor(CursorIcon::PointingHand);
-    if shown_name != inst.name || shown_meta != meta {
+    if let Some(code) = exit_error {
+        let _ = main_resp.clone().on_hover_text(format!(
+            "{}\n{}\n最近一次进程异常退出（退出码 {code}）",
+            inst.name, meta
+        ));
+    } else if shown_name != inst.name || shown_meta != meta {
         let _ = main_resp.clone().on_hover_text(format!("{}\n{}", inst.name, meta));
     }
     if main_resp.clicked() {
@@ -4832,35 +5378,7 @@ fn draw_home_task_row(
             });
 
             if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
-                let pct = task.progress.clamp(0.0, 100.0);
-                ui.horizontal(|ui| {
-                    ui.set_width(inner_w);
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let bar_w = (inner_w - 46.0).max(64.0);
-                    let (slot_r, _) = ui.allocate_exact_size(vec2(bar_w, 16.0), Sense::hover());
-                    let bar_cy = theme::snap_to_pixel(slot_r.center().y, ctx.pixels_per_point());
-                    let bar_r = Rect::from_min_max(
-                        pos2(slot_r.left(), bar_cy - 2.5),
-                        pos2(slot_r.right(), bar_cy + 2.5),
-                    );
-                    let br = CornerRadius::same(3);
-                    ui.painter().rect_filled(bar_r, br, p.surface_alt);
-                    let fill_w = (bar_r.width() * (pct / 100.0)).max(0.0);
-                    if fill_w > 0.5 {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(bar_r.min, vec2(fill_w, bar_r.height())),
-                            br,
-                            tone,
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            TextToken::TabularNumeric
-                                .rich_text(ctx, format!("{pct:.0}%"))
-                                .color(p.muted),
-                        );
-                    });
-                });
+                widgets::startrail_progress(ui, p, task.progress / 100.0, true, tone);
             }
 
             let detail = if task.total_bytes > 0 {
@@ -5640,12 +6158,7 @@ impl StarTrailApp {
                                 if task.status == TaskStatus::Running || task.status == TaskStatus::Done {
                                     ui.add_space(4.0);
                                     let pct = task.progress.clamp(0.0, 100.0) / 100.0;
-                                    ui.add(
-                                        egui::ProgressBar::new(pct)
-                                            .desired_width(f32::INFINITY)
-                                            .fill(color)
-                                            .show_percentage(),
-                                    );
+                                    widgets::startrail_progress(ui, &p, pct, task.status == TaskStatus::Running, color);
                                 }
                                 let detail = if task.total_bytes > 0 {
                                     format!(
@@ -6161,7 +6674,7 @@ mod tests {
                 assert!(texts.iter().any(|t| t == "创建第一个实例"), "空态缺少主 CTA: {texts:?}");
                 assert!(texts.iter().any(|t| t == "导入整合包"), "空态缺少导入入口: {texts:?}");
                 assert!(texts.iter().any(|t| t == "官方版本"), "空态缺少官方版本入口: {texts:?}");
-                assert!(texts.iter().any(|t| t == "默认像素预览"), "左侧缺少默认皮肤预览提示: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "默认像素预览"), "R12 不显示常驻预览提示: {texts:?}");
                 assert!(texts.iter().any(|t| t == "自定义主页"), "右侧缺少自定义入口: {texts:?}");
                 assert!(texts.iter().any(|t| t == "最近游玩"), "右侧缺少最近游玩模块: {texts:?}");
                 assert!(texts.iter().any(|t| t == "游戏资讯"), "右侧缺少游戏资讯模块: {texts:?}");

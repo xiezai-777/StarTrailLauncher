@@ -25,13 +25,13 @@ const ATLAS_SIZE: usize = 64;
 const MAX_CACHED_ATLASES: usize = 8;
 
 /// 默认三七分探险家站姿角度（微侧身 + 轻微俯视）。
-const DEFAULT_YAW: f32 = 0.36;
-const DEFAULT_PITCH: f32 = 0.14;
+const DEFAULT_YAW: f32 = 0.27;
+const DEFAULT_PITCH: f32 = 0.09;
 const MIN_PITCH: f32 = -0.65;
 const MAX_PITCH: f32 = 0.75;
 
-const AUTO_ROTATE_RAD_PER_SEC: f32 = 0.42;
-const IDLE_SWAY_RAD_PER_SEC: f32 = 1.35;
+const AUTO_ROTATE_RAD_PER_SEC: f32 = 0.16;
+const IDLE_SWAY_RAD_PER_SEC: f32 = 0.85;
 const MAX_FRAME_DT: f32 = 0.1;
 const REPAINT_INTERVAL_MS: u64 = 33;
 
@@ -52,6 +52,8 @@ pub struct SkinPreview {
     yaw: f32,
     pitch: f32,
     pose_phase: f32,
+    look_yaw: f32,
+    look_pitch: f32,
     last_time: Option<f64>,
 }
 
@@ -61,6 +63,8 @@ impl Default for SkinPreview {
             yaw: DEFAULT_YAW,
             pitch: DEFAULT_PITCH,
             pose_phase: 0.0,
+            look_yaw: 0.0,
+            look_pitch: 0.0,
             last_time: None,
         }
     }
@@ -160,12 +164,37 @@ impl SkinPreview {
         let dt = self.step_time(now);
         if !reduced_motion && !dragging {
             if dt > 0.0 {
-                self.yaw = wrap_angle(self.yaw + dt * AUTO_ROTATE_RAD_PER_SEC);
+                if !resp.hovered() {
+                    self.yaw = wrap_angle(self.yaw + dt * AUTO_ROTATE_RAD_PER_SEC);
+                }
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let (target_yaw, target_pitch) =
+                    if let Some(pt) = pointer.filter(|pt| rect.contains(*pt)) {
+                        (
+                            ((pt.x - rect.center().x) / rect.width() * 0.42).clamp(-0.20, 0.20),
+                            ((pt.y - rect.center().y) / rect.height() * 0.32).clamp(-0.14, 0.14),
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                let ease = 1.0 - (-dt / 0.11).exp();
+                self.look_yaw += (target_yaw - self.look_yaw) * ease;
+                self.look_pitch += (target_pitch - self.look_pitch) * ease;
                 self.pose_phase = (self.pose_phase + dt * IDLE_SWAY_RAD_PER_SEC).rem_euclid(TAU);
             }
             ctx.request_repaint_after(Duration::from_millis(REPAINT_INTERVAL_MS));
-        } else if user_rotated || dragging {
-            ctx.request_repaint();
+        } else {
+            if reduced_motion {
+                self.look_yaw = 0.0;
+                self.look_pitch = 0.0;
+            } else if dt > 0.0 {
+                let ease = 1.0 - (-dt / 0.09).exp();
+                self.look_yaw += (0.0 - self.look_yaw) * ease;
+                self.look_pitch += (0.0 - self.look_pitch) * ease;
+            }
+            if user_rotated || dragging {
+                ctx.request_repaint();
+            }
         }
 
         let clip = ui.clip_rect().intersect(rect);
@@ -185,25 +214,55 @@ impl SkinPreview {
         }
         let center = pos2(rect.center().x, rect.center().y - rect.height() * 0.02);
 
-        // 3) 极克制的主题环境微光（不绘制大灰框/卡片底板）。
-        if let Some(glow) = build_ambient_glow_mesh(rect, center, scale, p) {
-            painter.add(Shape::Mesh(Arc::new(glow)));
-        }
-
-        // 4) 脚底柔和环境投影（随俯仰角自然微调扁率）。
-        if let Some(shadow) = build_ground_shadow_mesh(rect, center, scale, self.pitch, p) {
-            painter.add(Shape::Mesh(Arc::new(shadow)));
-        }
-
-        // 5) 构建 6 个关节长方体，透视投影、背面剔除、深度排序并输出单次绘制纹理网格。
-        let pose = if reduced_motion {
+        // 仅呈现自然柔和环境光与贴合鞋底的真实 3D 地面接触影，无同心光环或多余默认预览文字。
+        let mut pose = if reduced_motion {
             PoseAngles::calm_static()
         } else {
             PoseAngles::idle_animated(self.pose_phase)
         };
-        let quads = build_projected_quads(
+        if !reduced_motion && !dragging {
+            let front_facing = self.yaw.cos().max(0.0);
+            pose.head_yaw += self.look_yaw * front_facing;
+            pose.head_pitch += self.look_pitch * (0.25 + 0.75 * front_facing);
+            pose.head_roll += self.look_yaw * front_facing * 0.08;
+        }
+
+        let cuboids = build_humanoid_cuboids(pose);
+        let (ground_y, feet_mid, footprints) = collect_foot_footprints(&cuboids);
+        let floor_fade = ground_plane_visibility(ground_y, self.pitch);
+        if floor_fade > 0.005 {
+            if let Some(shadow) = build_ground_shadow_mesh(
+                rect,
+                center,
+                scale,
+                self.yaw,
+                self.pitch,
+                feet_mid,
+                floor_fade,
+                p,
+            ) {
+                painter.add(Shape::Mesh(Arc::new(shadow)));
+            }
+            for foot in &footprints {
+                if let Some(contact) = build_foot_contact_shadow_mesh(
+                    rect,
+                    center,
+                    scale,
+                    self.yaw,
+                    self.pitch,
+                    foot,
+                    floor_fade,
+                    p,
+                ) {
+                    painter.add(Shape::Mesh(Arc::new(contact)));
+                }
+            }
+        }
+
+        // Render the six actual cuboids with nearest-neighbor pixel texels.
+        let quads = build_projected_quads_for_cuboids(
             &atlas_data.rgba,
-            pose,
+            &cuboids,
             self.yaw,
             self.pitch,
             center,
@@ -235,7 +294,7 @@ impl SkinPreview {
         } else {
             CursorIcon::Grab
         };
-        let _ = resp.on_hover_cursor(cursor);
+        let _ = resp.on_hover_cursor(cursor).on_hover_text("本地玩家皮肤预览 · 拖动旋转，双击复位");
     }
 
     fn sanitize_angles(&mut self) {
@@ -252,11 +311,23 @@ impl SkinPreview {
         if !self.pose_phase.is_finite() {
             self.pose_phase = 0.0;
         }
+        if !self.look_yaw.is_finite() {
+            self.look_yaw = 0.0;
+        } else {
+            self.look_yaw = self.look_yaw.clamp(-0.20, 0.20);
+        }
+        if !self.look_pitch.is_finite() {
+            self.look_pitch = 0.0;
+        } else {
+            self.look_pitch = self.look_pitch.clamp(-0.14, 0.14);
+        }
     }
 
     fn reset_view(&mut self) {
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
+        self.look_yaw = 0.0;
+        self.look_pitch = 0.0;
     }
 
     fn apply_drag(&mut self, dx: f32, dy: f32) {
@@ -449,30 +520,39 @@ struct CuboidSpec {
 struct PoseAngles {
     head_yaw: f32,
     head_pitch: f32,
-    arm_swing: f32,
-    leg_swing: f32,
+    head_roll: f32,
+    right_arm_pitch: f32,
+    left_arm_pitch: f32,
     arm_flare: f32,
+    leg_stance: f32,
 }
 
 impl PoseAngles {
     const fn calm_static() -> Self {
         Self {
-            head_yaw: -0.05,
-            head_pitch: -0.01,
-            arm_swing: 0.04,
-            leg_swing: 0.03,
-            arm_flare: 0.045,
+            head_yaw: -0.075,
+            head_pitch: 0.014,
+            head_roll: 0.015,
+            right_arm_pitch: 0.030,
+            left_arm_pitch: -0.040,
+            arm_flare: 0.046,
+            leg_stance: 0.016,
         }
     }
 
     fn idle_animated(phase: f32) -> Self {
-        let sway = phase.sin();
+        let breath = phase.sin();
+        let drift = (phase * 0.5).sin();
+        let inhale = 0.5 - 0.5 * phase.cos();
         Self {
-            head_yaw: -0.05 + 0.045 * (phase * 0.5).sin(),
-            head_pitch: -0.015 + 0.018 * phase.cos(),
-            arm_swing: 0.075 * sway,
-            leg_swing: 0.05 * sway,
-            arm_flare: 0.045 + 0.01 * phase.cos(),
+            head_yaw: -0.075 + 0.032 * drift,
+            head_pitch: 0.014 + 0.014 * phase.cos(),
+            head_roll: 0.015 + 0.008 * (phase * 0.5 + 0.7).sin(),
+            right_arm_pitch: 0.030 + 0.016 * breath,
+            left_arm_pitch: -0.040 - 0.014 * (phase + 0.35).sin(),
+            arm_flare: 0.046 + 0.010 * inhale,
+            // 站立呼吸时双足始终稳稳踏地，不做悬空摆腿。
+            leg_stance: 0.016,
         }
     }
 }
@@ -481,15 +561,15 @@ impl PoseAngles {
 /// 顺序：`[Head, Torso, RightArm, LeftArm, RightLeg, LeftLeg]`。
 fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
     [
-        // 头：8 × 8 × 8（颈部关节点 y = +8.06）
+        // 头：8 × 8 × 8（颈部关节点 y = +8.04，紧凑自然衔接躯干顶部）
         CuboidSpec {
             part: BodyPart::Head,
-            pivot: Vec3::new(0.0, 8.06, 0.0),
+            pivot: Vec3::new(0.0, 8.04, 0.0),
             min_local: Vec3::new(-4.0, 0.0, -4.0),
             max_local: Vec3::new(4.0, 8.0, 4.0),
             rot_x: pose.head_pitch,
             rot_y: pose.head_yaw,
-            rot_z: 0.0,
+            rot_z: pose.head_roll,
             faces: [
                 AtlasRect::new(8, 8, 8, 8),   // Front (+Z)
                 AtlasRect::new(24, 8, 8, 8),  // Back (-Z)
@@ -517,15 +597,15 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
                 AtlasRect::new(28, 16, 8, 4),  // Bottom
             ],
         },
-        // 右臂（角色右侧 / 观察者左侧）：4 × 12 × 4
+        // 右臂（角色右侧 / 观察者左侧，自然放松垂落）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::RightArm,
-            pivot: Vec3::new(-4.08, 7.6, 0.0),
+            pivot: Vec3::new(-4.06, 7.6, 0.0),
             min_local: Vec3::new(-4.0, -11.6, -2.0),
             max_local: Vec3::new(0.0, 0.4, 2.0),
-            rot_x: pose.arm_swing,
+            rot_x: pose.right_arm_pitch,
             rot_y: 0.0,
-            rot_z: -pose.arm_flare,
+            rot_z: -pose.arm_flare * 0.90,
             faces: [
                 AtlasRect::new(44, 20, 4, 12), // Front
                 AtlasRect::new(52, 20, 4, 12), // Back
@@ -538,12 +618,12 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
         // 左臂（角色左侧 / 观察者右侧，采用标准 64×64 独立区域）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::LeftArm,
-            pivot: Vec3::new(4.08, 7.6, 0.0),
+            pivot: Vec3::new(4.06, 7.6, 0.0),
             min_local: Vec3::new(0.0, -11.6, -2.0),
             max_local: Vec3::new(4.0, 0.4, 2.0),
-            rot_x: -pose.arm_swing,
+            rot_x: pose.left_arm_pitch,
             rot_y: 0.0,
-            rot_z: pose.arm_flare,
+            rot_z: pose.arm_flare * 1.05,
             faces: [
                 AtlasRect::new(36, 52, 4, 12), // Front
                 AtlasRect::new(44, 52, 4, 12), // Back
@@ -553,15 +633,15 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
                 AtlasRect::new(40, 48, 4, 4),  // Bottom
             ],
         },
-        // 右腿：4 × 12 × 4
+        // 右腿（微错步 + 自然微外展脚尖，稳实踏地）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::RightLeg,
-            pivot: Vec3::new(-2.04, -4.04, 0.0),
+            pivot: Vec3::new(-2.08, -4.05, 0.0),
             min_local: Vec3::new(-2.0, -12.0, -2.0),
             max_local: Vec3::new(2.0, 0.0, 2.0),
-            rot_x: -pose.leg_swing,
-            rot_y: 0.0,
-            rot_z: 0.0,
+            rot_x: -pose.leg_stance,
+            rot_y: -0.022,
+            rot_z: -0.010,
             faces: [
                 AtlasRect::new(4, 20, 4, 12),  // Front
                 AtlasRect::new(12, 20, 4, 12), // Back
@@ -571,15 +651,15 @@ fn build_humanoid_cuboids(pose: PoseAngles) -> [CuboidSpec; 6] {
                 AtlasRect::new(8, 16, 4, 4),   // Bottom
             ],
         },
-        // 左腿（采用标准 64×64 独立区域）：4 × 12 × 4
+        // 左腿（采用标准 64×64 独立区域，柔和自然外展站姿）：4 × 12 × 4
         CuboidSpec {
             part: BodyPart::LeftLeg,
-            pivot: Vec3::new(2.04, -4.04, 0.0),
+            pivot: Vec3::new(2.08, -4.05, 0.0),
             min_local: Vec3::new(-2.0, -12.0, -2.0),
             max_local: Vec3::new(2.0, 0.0, 2.0),
-            rot_x: pose.leg_swing,
-            rot_y: 0.0,
-            rot_z: 0.0,
+            rot_x: pose.leg_stance,
+            rot_y: 0.038,
+            rot_z: 0.010,
             faces: [
                 AtlasRect::new(20, 52, 4, 12), // Front
                 AtlasRect::new(28, 52, 4, 12), // Back
@@ -663,26 +743,45 @@ struct ProjectedQuad {
     depth_sq: f32,
 }
 
-/// 依据相机空间外法线计算方向光 + 柔和环境补光 + 克制主题边缘润色。
-fn face_shade_color(normal_cam: Vec3, p: &Palette) -> Color32 {
-    let key_light = Vec3::new(-0.34, 0.54, 0.77).normalize();
-    let fill_light = Vec3::new(0.55, -0.15, 0.45).normalize();
+/// 极克制的关节内侧结构环境遮蔽（增强肩腋、颈底与双腿内侧体积感，绝不压暗外露面部）。
+fn part_face_ao(part: BodyPart, dir: FaceDir) -> f32 {
+    match (part, dir) {
+        (BodyPart::Torso, FaceDir::Top) => 0.93,
+        (BodyPart::Head, FaceDir::Bottom) => 0.95,
+        (BodyPart::RightArm, FaceDir::Left) | (BodyPart::LeftArm, FaceDir::Right) => 0.93,
+        (BodyPart::RightLeg, FaceDir::Left) | (BodyPart::LeftLeg, FaceDir::Right) => 0.93,
+        (BodyPart::Torso, FaceDir::Right) | (BodyPart::Torso, FaceDir::Left) => 0.96,
+        (BodyPart::RightLeg | BodyPart::LeftLeg, FaceDir::Bottom) => 0.92,
+        _ => 1.0,
+    }
+}
 
-    let ndotl = normal_cam.dot(key_light).max(0.0);
-    let fill = normal_cam.dot(fill_light).max(0.0);
-    let top_bias = if normal_cam.y > 0.25 {
-        0.03 * normal_cam.y
-    } else if normal_cam.y < -0.25 {
-        0.06 * normal_cam.y
-    } else {
-        0.0
-    };
-    let lit = (0.58 + 0.37 * ndotl + 0.08 * fill + top_bias).clamp(0.54, 1.0);
+/// 依据相机空间外法线计算柔和工作室自然光照：
+/// 包裹式主光 + 对侧柔和环境补光 + 连续天顶/地面半球过渡，避免暗面死黑与彩色卡通光晕。
+fn face_shade_color(normal_cam: Vec3, part: BodyPart, dir: FaceDir, p: &Palette) -> Color32 {
+    let key_light = Vec3::new(-0.42, 0.58, 0.70).normalize();
+    let fill_light = Vec3::new(0.72, 0.22, 0.54).normalize();
 
-    // 掠射角叠加极轻的主题主色微边光，使角色自然融入当前主题预设而不喧宾夺主。
-    let rim = (1.0 - normal_cam.z.max(0.0)).powf(2.2);
-    let rim_strength = if p.is_dark { 0.08 } else { 0.045 } * rim;
-    let tint = theme::blend(Color32::WHITE, p.accent, rim_strength);
+    let key_wrap = ((normal_cam.dot(key_light) + 0.36) / 1.36).clamp(0.0, 1.0);
+    let fill_wrap = ((normal_cam.dot(fill_light) + 0.42) / 1.42).clamp(0.0, 1.0);
+    let hemi = (normal_cam.y * 0.5 + 0.5).clamp(0.0, 1.0);
+
+    // 深色模式下于极掠射边缘给予极轻的自然轮廓分离，避免饱和主色卡通光晕。
+    let grazing = (1.0 - normal_cam.z.max(0.0)).powf(2.6);
+    let soft_rim_lift = if p.is_dark { 0.025 * grazing } else { 0.0 };
+
+    let base = if p.is_dark { 0.66 } else { 0.69 };
+    let min_lit = if p.is_dark { 0.70 } else { 0.73 };
+    let ao = part_face_ao(part, dir);
+    let lit = ((base + 0.23 * key_wrap + 0.075 * fill_wrap + 0.075 * hemi + soft_rim_lift) * ao)
+        .clamp(min_lit, 1.0);
+
+    // 温暖中性的自然主光与随主题呼吸的柔和天光补色，忠实保留像素皮肤原色。
+    let key_tint = Color32::from_rgb(0xff, 0xfd, 0xf9);
+    let env_sky = if p.is_dark { p.celestial } else { p.sky_mid };
+    let env_mix = (0.04 + 0.08 * (1.0 - key_wrap) + if p.is_dark { 0.03 * grazing } else { 0.0 })
+        .clamp(0.0, 0.15);
+    let tint = theme::blend(key_tint, env_sky, env_mix);
 
     let r = ((tint.r() as f32) * lit).round().clamp(0.0, 255.0) as u8;
     let g = ((tint.g() as f32) * lit).round().clamp(0.0, 255.0) as u8;
@@ -717,6 +816,7 @@ fn is_face_visible(cam_corners: &[Vec3; 4], screen_corners: &[Pos2; 4]) -> Optio
 
 /// 投影 6 个关节长方体的全部可见面，按像素单元切分并共享精确顶点避免接缝，
 /// 最后按相机距离降序（由远及近）排序输出。
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_projected_quads(
     atlas_rgba: &[u8],
     pose: PoseAngles,
@@ -727,11 +827,23 @@ fn build_projected_quads(
     p: &Palette,
 ) -> Vec<ProjectedQuad> {
     let cuboids = build_humanoid_cuboids(pose);
+    build_projected_quads_for_cuboids(atlas_rgba, &cuboids, yaw, pitch, center, scale, p)
+}
+
+fn build_projected_quads_for_cuboids(
+    atlas_rgba: &[u8],
+    cuboids: &[CuboidSpec; 6],
+    yaw: f32,
+    pitch: f32,
+    center: Pos2,
+    scale: f32,
+    p: &Palette,
+) -> Vec<ProjectedQuad> {
     let mut quads = Vec::with_capacity(832);
     let mut grid_cam: Vec<Vec3> = Vec::with_capacity(13 * 9);
     let mut grid_scr: Vec<Pos2> = Vec::with_capacity(13 * 9);
 
-    for cuboid in &cuboids {
+    for cuboid in cuboids {
         for (face_idx, &dir) in ALL_FACES.iter().enumerate() {
             let local = cuboid.face_local_corners(dir);
             let cam = [
@@ -750,7 +862,7 @@ fn build_projected_quads(
                 continue;
             };
 
-            let shade = face_shade_color(normal, p);
+            let shade = face_shade_color(normal, cuboid.part, dir, p);
             let region = cuboid.faces[face_idx];
             let cols = region.w;
             let rows = region.h;
@@ -874,7 +986,7 @@ fn build_skin_mesh(
 }
 
 // ============================================================================
-// 柔和地面环境影与克制主题微光（无大灰框/硬边框）
+// 真实 3D 地面环境影与贴合鞋底的透视接触影（无同心光环、无漂浮椭圆）
 // ============================================================================
 
 fn premul_rgba(rgb: Color32, alpha: f32) -> Color32 {
@@ -887,114 +999,302 @@ fn premul_rgba(rgb: Color32, alpha: f32) -> Color32 {
     )
 }
 
-fn build_radial_ellipse_mesh(
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0;
+    if !span.is_finite() || span.abs() <= 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 相机相对地面平面 `y = ground_y` 的俯视可见度（仰视穿入地面以下时平滑淡出，避免底部倒影漂浮）。
+fn ground_plane_visibility(ground_y: f32, pitch: f32) -> f32 {
+    let sin_elev = pitch.sin() - ground_y / CAM_DIST;
+    smoothstep(0.02, 0.18, sin_elev)
+}
+
+fn floor_shadow_rgb(p: &Palette) -> Color32 {
+    if p.is_dark {
+        theme::blend(Color32::from_rgb(0x02, 0x05, 0x0b), p.bg, 0.12)
+    } else {
+        theme::blend(p.text, p.surface, 0.06)
+    }
+}
+
+fn key_cast_dir_world(yaw: f32) -> Vec3 {
+    // 相机空间主光来自左前上 (-0.42, +0.58, +0.70)，对应地面柔影微偏右后方，反旋转 -yaw 对齐世界地面。
+    Vec3::new(0.46, 0.0, -0.58).normalize().rotate_y(-yaw)
+}
+
+fn superellipse_unit(ca: f32, sa: f32, power: f32) -> (f32, f32) {
+    let exp = 2.0 / power.max(2.0);
+    let ux = ca.signum() * ca.abs().powf(exp);
+    let vy = sa.signum() * sa.abs().powf(exp);
+    (ux, vy)
+}
+
+fn project_floor_point(
+    world_pt: Vec3,
+    yaw: f32,
+    pitch: f32,
+    center: Pos2,
+    scale: f32,
+    bounds: Rect,
+) -> Option<Pos2> {
+    let cam = world_to_camera(world_pt, yaw, pitch);
+    let pt = project_camera_point(cam, center, scale);
+    if pt.x.is_finite() && pt.y.is_finite() {
+        Some(pos2(
+            pt.x.clamp(bounds.left(), bounds.right()),
+            pt.y.clamp(bounds.top(), bounds.bottom()),
+        ))
+    } else {
+        None
+    }
+}
+
+struct FootSoleFootprint {
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    avg_lift: f32,
+}
+
+/// 从左右腿真实 3D 底面四角投影提取地面高度 `ground_y` 与双足精确足底朝向基底。
+fn collect_foot_footprints(cuboids: &[CuboidSpec; 6]) -> (f32, Vec3, [FootSoleFootprint; 2]) {
+    let mut leg_corners = [[Vec3::new(0.0, -16.05, 0.0); 4]; 2];
+    let mut leg_idx = 0usize;
+    let mut ground_y = f32::INFINITY;
+
+    for cuboid in cuboids {
+        if matches!(cuboid.part, BodyPart::RightLeg | BodyPart::LeftLeg) && leg_idx < 2 {
+            let local = cuboid.face_local_corners(FaceDir::Bottom);
+            for (i, &c) in local.iter().enumerate() {
+                let w = cuboid.local_to_world(c);
+                leg_corners[leg_idx][i] = w;
+                if w.y.is_finite() && w.y < ground_y {
+                    ground_y = w.y;
+                }
+            }
+            leg_idx += 1;
+        }
+    }
+    if !ground_y.is_finite() {
+        ground_y = -16.05;
+    }
+
+    let make_footprint = |corners: [Vec3; 4]| -> FootSoleFootprint {
+        let p0 = Vec3::new(corners[0].x, ground_y, corners[0].z);
+        let p1 = Vec3::new(corners[1].x, ground_y, corners[1].z);
+        let p2 = Vec3::new(corners[2].x, ground_y, corners[2].z);
+        let p3 = Vec3::new(corners[3].x, ground_y, corners[3].z);
+        let origin = p0.add(p1).add(p2).add(p3).scale(0.25);
+        let u_axis = p1.sub(p0).add(p2.sub(p3)).scale(0.25);
+        let v_axis = p0.sub(p3).add(p1.sub(p2)).scale(0.25);
+        let avg_y = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25;
+        let avg_lift = (avg_y - ground_y).max(0.0);
+        FootSoleFootprint {
+            origin,
+            u_axis,
+            v_axis,
+            avg_lift,
+        }
+    };
+
+    let right_foot = make_footprint(leg_corners[0]);
+    let left_foot = make_footprint(leg_corners[1]);
+    let feet_mid = right_foot.origin.add(left_foot.origin).scale(0.5);
+    (ground_y, feet_mid, [right_foot, left_foot])
+}
+
+struct FloorShadowRing {
+    scale_u: f32,
+    scale_v: f32,
+    power: f32,
+    world_offset: Vec3,
+    color: Color32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_floor_shadow_rings_mesh(
     bounds: Rect,
     center: Pos2,
-    rx: f32,
-    ry: f32,
+    scale: f32,
+    yaw: f32,
+    pitch: f32,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
     center_color: Color32,
-    mid_color: Color32,
+    rings: &[FloorShadowRing],
     segments: usize,
 ) -> Option<Mesh> {
     if !bounds.is_positive()
-        || !center.x.is_finite()
-        || !center.y.is_finite()
-        || !rx.is_finite()
-        || !ry.is_finite()
-        || rx < 1.0
-        || ry < 0.8
-        || segments < 6
+        || !scale.is_finite()
+        || scale <= 0.05
+        || rings.is_empty()
+        || segments < 8
     {
         return None;
     }
-
-    let clamp_pt = |pt: Pos2| {
-        pos2(
-            pt.x.clamp(bounds.left(), bounds.right()),
-            pt.y.clamp(bounds.top(), bounds.bottom()),
-        )
-    };
-
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(clamp_pt(center), center_color);
-
-    for i in 0..segments {
-        let ang = TAU * (i as f32 / segments as f32);
-        let (sa, ca) = ang.sin_cos();
-        let mid_pt = clamp_pt(pos2(center.x + rx * 0.52 * ca, center.y + ry * 0.52 * sa));
-        mesh.colored_vertex(mid_pt, mid_color);
+    if u_axis.length_sq() < 1e-6 || v_axis.length_sq() < 1e-6 {
+        return None;
     }
-    for i in 0..segments {
-        let ang = TAU * (i as f32 / segments as f32);
-        let (sa, ca) = ang.sin_cos();
-        let out_pt = clamp_pt(pos2(center.x + rx * ca, center.y + ry * sa));
-        mesh.colored_vertex(out_pt, Color32::TRANSPARENT);
+
+    let origin_scr = project_floor_point(origin, yaw, pitch, center, scale, bounds)?;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(1 + rings.len() * segments);
+    mesh.indices
+        .reserve((segments + rings.len().saturating_sub(1) * segments * 2) * 3);
+    mesh.colored_vertex(origin_scr, center_color);
+
+    for ring in rings {
+        let ring_origin = origin.add(ring.world_offset);
+        for i in 0..segments {
+            let ang = TAU * (i as f32 / segments as f32);
+            let (sa, ca) = ang.sin_cos();
+            let (ux, vy) = superellipse_unit(ca, sa, ring.power);
+            let world_pt = ring_origin
+                .add(u_axis.scale(ux * ring.scale_u))
+                .add(v_axis.scale(vy * ring.scale_v));
+            let scr_pt = project_floor_point(world_pt, yaw, pitch, center, scale, bounds)?;
+            mesh.colored_vertex(scr_pt, ring.color);
+        }
     }
 
     let seg_u32 = segments as u32;
-    let mid_start = 1_u32;
-    let out_start = 1 + seg_u32;
     for i in 0..seg_u32 {
         let next = (i + 1) % seg_u32;
-        mesh.add_triangle(0, mid_start + i, mid_start + next);
-        mesh.add_triangle(mid_start + i, out_start + i, out_start + next);
-        mesh.add_triangle(mid_start + i, out_start + next, mid_start + next);
+        mesh.add_triangle(0, 1 + i, 1 + next);
     }
-    Some(mesh)
+    for r in 1..rings.len() {
+        let prev_base = 1 + ((r - 1) as u32) * seg_u32;
+        let curr_base = 1 + (r as u32) * seg_u32;
+        for i in 0..seg_u32 {
+            let next = (i + 1) % seg_u32;
+            mesh.add_triangle(prev_base + i, curr_base + i, curr_base + next);
+            mesh.add_triangle(prev_base + i, curr_base + next, prev_base + next);
+        }
+    }
+
+    (!mesh.indices.is_empty()).then_some(mesh)
 }
 
-fn build_ambient_glow_mesh(rect: Rect, center: Pos2, scale: f32, p: &Palette) -> Option<Mesh> {
-    let glow_center = pos2(center.x, center.y - 1.5 * scale);
-    let max_rx = (rect.width() * 0.44).max(0.0);
-    let max_ry = (rect.height() * 0.42).max(0.0);
-    let rx = (11.5 * scale).min(max_rx);
-    let ry = (14.5 * scale).min(max_ry);
-    let hue = theme::blend(p.accent, p.trail, 0.35);
-    let peak = if p.is_dark { 0.095 } else { 0.06 };
-    build_radial_ellipse_mesh(
-        rect,
-        glow_center,
-        rx,
-        ry,
-        premul_rgba(hue, peak),
-        premul_rgba(hue, peak * 0.42),
-        20,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_ground_shadow_mesh(
     rect: Rect,
     center: Pos2,
     scale: f32,
+    yaw: f32,
     pitch: f32,
+    feet_mid: Vec3,
+    floor_fade: f32,
     p: &Palette,
 ) -> Option<Mesh> {
-    let foot_cam = world_to_camera(Vec3::new(0.0, -16.2, 0.0), 0.0, pitch);
-    let foot_scr = project_camera_point(foot_cam, center, scale);
-    let shadow_center = pos2(
-        center.x,
-        (foot_scr.y + 0.3 * scale).clamp(rect.top() + 2.0, rect.bottom() - 2.0),
-    );
-    let max_rx = (rect.width() * 0.42).max(0.0);
-    let max_ry = ((rect.bottom() - shadow_center.y).min(shadow_center.y - rect.top())).max(0.0);
-    let rx = (8.4 * scale).min(max_rx);
-    let flatness = (0.24 + 0.20 * pitch.abs().sin()).clamp(0.20, 0.42);
-    let ry = (rx * flatness).min(max_ry);
+    let shadow_rgb = floor_shadow_rgb(p);
+    let peak = (if p.is_dark { 0.17 } else { 0.085 }) * floor_fade;
+    if peak <= 0.002 {
+        return None;
+    }
 
-    let shadow_rgb = if p.is_dark {
-        Color32::from_rgb(0x04, 0x07, 0x0e)
-    } else {
-        theme::blend(p.text, p.accent, 0.14)
-    };
-    let peak = if p.is_dark { 0.34 } else { 0.16 };
-    build_radial_ellipse_mesh(
+    let cast_dir = key_cast_dir_world(yaw);
+    let origin = feet_mid.add(cast_dir.scale(0.55));
+    let rings = [
+        FloorShadowRing {
+            scale_u: 3.6,
+            scale_v: 2.4,
+            power: 2.2,
+            world_offset: cast_dir.scale(0.20),
+            color: premul_rgba(shadow_rgb, peak * 0.62),
+        },
+        FloorShadowRing {
+            scale_u: 5.8,
+            scale_v: 4.0,
+            power: 2.0,
+            world_offset: cast_dir.scale(0.50),
+            color: premul_rgba(shadow_rgb, peak * 0.22),
+        },
+        FloorShadowRing {
+            scale_u: 8.0,
+            scale_v: 5.6,
+            power: 2.0,
+            world_offset: cast_dir.scale(0.85),
+            color: Color32::TRANSPARENT,
+        },
+    ];
+    build_floor_shadow_rings_mesh(
         rect,
-        shadow_center,
-        rx,
-        ry,
+        center,
+        scale,
+        yaw,
+        pitch,
+        origin,
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
         premul_rgba(shadow_rgb, peak),
-        premul_rgba(shadow_rgb, peak * 0.48),
-        20,
+        &rings,
+        24,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_foot_contact_shadow_mesh(
+    rect: Rect,
+    center: Pos2,
+    scale: f32,
+    yaw: f32,
+    pitch: f32,
+    foot: &FootSoleFootprint,
+    floor_fade: f32,
+    p: &Palette,
+) -> Option<Mesh> {
+    let shadow_rgb = floor_shadow_rgb(p);
+    let contact_tightness = (1.0 / (1.0 + foot.avg_lift * 0.45)).clamp(0.45, 1.0);
+    let peak = (if p.is_dark { 0.44 } else { 0.22 }) * floor_fade * contact_tightness;
+    if peak <= 0.002 {
+        return None;
+    }
+
+    let cast_dir = key_cast_dir_world(yaw);
+    let rings = [
+        // 内核紧贴 4×4 鞋底方正圆角轮廓，封住鞋底与地面的接触缝隙。
+        FloorShadowRing {
+            scale_u: 0.98,
+            scale_v: 0.98,
+            power: 3.8,
+            world_offset: Vec3::new(0.0, 0.0, 0.0),
+            color: premul_rgba(shadow_rgb, peak * 0.88),
+        },
+        // 紧邻鞋底边缘的柔和环境遮蔽折影，微向背光侧延展。
+        FloorShadowRing {
+            scale_u: 1.26,
+            scale_v: 1.26,
+            power: 3.0,
+            world_offset: cast_dir.scale(0.22),
+            color: premul_rgba(shadow_rgb, peak * 0.34),
+        },
+        // 外圈羽化过渡至透明，自然融入地面柔影。
+        FloorShadowRing {
+            scale_u: 1.78,
+            scale_v: 1.78,
+            power: 2.2,
+            world_offset: cast_dir.scale(0.56),
+            color: Color32::TRANSPARENT,
+        },
+    ];
+    build_floor_shadow_rings_mesh(
+        rect,
+        center,
+        scale,
+        yaw,
+        pitch,
+        foot.origin,
+        foot.u_axis,
+        foot.v_axis,
+        premul_rgba(shadow_rgb, peak),
+        &rings,
+        24,
     )
 }
 
@@ -1769,6 +2069,50 @@ mod tests {
         };
         assert!(mean_idx(BodyPart::LeftArm) < mean_idx(BodyPart::Torso));
         assert!(mean_idx(BodyPart::Torso) < mean_idx(BodyPart::RightArm));
+    }
+
+    #[test]
+    fn r12_contact_shadow_tracks_real_sole_plane_and_fades_below_floor() {
+        for pose in [PoseAngles::calm_static(), PoseAngles::idle_animated(1.3), PoseAngles::idle_animated(3.4)] {
+            let cuboids=build_humanoid_cuboids(pose);
+            let (ground, midpoint, feet)=collect_foot_footprints(&cuboids);
+            let expected=cuboids.iter().filter(|c| matches!(c.part,BodyPart::RightLeg|BodyPart::LeftLeg))
+                .flat_map(|c| c.face_local_corners(FaceDir::Bottom).into_iter().map(|v| c.local_to_world(v).y))
+                .fold(f32::INFINITY,f32::min);
+            assert!((ground-expected).abs()<0.0001);
+            assert!((midpoint.y-ground).abs()<0.0001);
+            for foot in &feet {
+                assert!((foot.origin.y-ground).abs()<0.0001);
+                assert!(foot.avg_lift>=0.0);
+                assert!((foot.u_axis.length_sq()-4.0).abs()<0.10);
+                assert!((foot.v_axis.length_sq()-4.0).abs()<0.10);
+                assert!(foot.u_axis.dot(foot.v_axis).abs()<0.10);
+            }
+            assert!(ground_plane_visibility(ground,0.4)>0.99);
+            assert!(ground_plane_visibility(ground,-0.6)<0.01);
+        }
+    }
+
+    #[test]
+    fn pointer_follow_is_gentle_and_disabled_by_reduce_motion() {
+        let p = theme::for_mode(ThemeMode::Light);
+        let ctx = Context::default();
+        let mut preview = SkinPreview::default();
+        let size = [260.0, 180.0];
+        let _ = run_preview_frame(&ctx,&mut preview,&p,size,180.0,false,"R12",0.0,vec![]);
+        for idx in 1..=4 {
+            let _ = run_preview_frame(&ctx,&mut preview,&p,size,180.0,false,"R12",idx as f64*0.05,vec![Event::PointerMoved(pos2(215.0,60.0))]);
+        }
+        assert!(preview.look_yaw > 0.04 && preview.look_yaw <= 0.20);
+        assert!(preview.look_pitch < 0.0 && preview.look_pitch >= -0.14);
+        let yaw = preview.look_yaw;
+        for idx in 5..=7 {
+            let _ = run_preview_frame(&ctx,&mut preview,&p,size,180.0,false,"R12",idx as f64*0.05,vec![Event::PointerGone]);
+        }
+        assert!(preview.look_yaw.abs() < yaw);
+        let _ = run_preview_frame(&ctx,&mut preview,&p,size,180.0,true,"R12",0.45,vec![Event::PointerMoved(pos2(215.0,60.0))]);
+        assert_eq!(preview.look_yaw,0.0);
+        assert_eq!(preview.look_pitch,0.0);
     }
 
     #[test]

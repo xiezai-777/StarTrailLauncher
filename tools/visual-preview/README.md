@@ -49,6 +49,7 @@ STARTRAIL_PREVIEW_STRICT=1 \
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `STARTRAIL_PREVIEW_SIZE` | `800x520,1160x760,1600x900` | 逗号分隔 `WxH`，200..4096 |
+| `STARTRAIL_PREVIEW_PPP` | `1.0` | 设备像素比例 1.0..2.0；不同 DPI 使用不同输出目录 |
 | `STARTRAIL_PREVIEW_THEME` | `dark,light` | `dark` / `light` |
 | `STARTRAIL_PREVIEW_PRESETS` | `starport` | `starport,aomori,amber,twilight`（独立原生配色，预览测试固定减少动效） |
 | `STARTRAIL_PREVIEW_INSTANCES` | `0,1,3,5,5-long` | 实例数；`-long` 使用 63–64 字中文/ASCII 长名与长备注 |
@@ -80,7 +81,7 @@ STARTRAIL_PREVIEW_STRICT=1 \
 
 - **软件光栅化近似**：按 egui_glow 的 premultiplied sRGBA + `ONE / ONE_MINUS_SRC_ALPHA` 在 sRGB 空间混合，未做 GPU sRGB 线性化、MSAA、各向异性过滤或非平凡 `TextureOptions`（如 mipmap/repeat）；颜色与抗锯齿边缘可能与真机 OpenGL 有轻微差异，但布局/边界/图层判定一致。
 - **不渲染 `PaintCallback`**：若生产 UI 引入 `Shape::Callback`，`report.json` 会记录并警告，需另由真实 GPU 宿主验证。
-- **无原生窗口/输入**：不含窗口装饰、DPI/HiDPI 缩放、`pixels_per_point != 1`、系统透明/玻璃合成，也不模拟鼠标点击、滚动、文本输入或动画时序；仅验证从 `StarTrailApp::draw` 出发的稳态帧。
+- **无原生窗口/输入**：不含系统原生窗口装饰或系统透明/玻璃合成（支持离屏 DPI 缩放），也不模拟鼠标点击、滚动、文本输入或动画时序；仅验证从 `StarTrailApp::draw` 出发的稳态帧。
 - **字体依赖本机**：Linux 预览用本机系统 CJK 字体（egui `system_fonts`），与 Windows 微软雅黑等字形宽度不同；最终字体呈现须在目标平台复核。
 - **数据为本地夹具**：实例名、备注与离线清单为确定性测试夹具；不测试真实登录、下载、Java 检测或网络异常路径（预置本地 `version_manifest_v2.json` 缓存以避免 bootstrap 发起网络请求）。
 - **QA 主机工具**：`run_preview.sh` 内部使用 `python3`/`numpy`/`Pillow` 生成 PNG 与报告，这些依赖只在 QA 主机运行，不进入 StarTrail 二进制或 ZIP。
